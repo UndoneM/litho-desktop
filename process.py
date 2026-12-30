@@ -3,6 +3,9 @@
 标准图形按所选方向最差单线 CD 判定，自绘按全图最大 EPE 判定。
 found 表示至少有一格可测。超差仍保留计量值，失效格误差为 inf。
 DOF 只计最佳剂量下包含最佳点的连续合格采样段，不跨越失效点或外推。
+limits_interp 在该段两侧按相对误差线性插值，dof_interp 为两端之差（nm）。
+触及扫描边界（clipped）或紧邻缺测点时，该侧只计到合格采样端点。
+无合格点时两种 limits 均为 None，两种焦深均为 0.0。
 """
 from __future__ import annotations
 
@@ -28,6 +31,32 @@ def window(axis, passed, i):
     while b+1 < len(axis) and passed[b+1]:
         b += 1
     return a, b
+
+
+def _interpolate_limits(focus, errors, segment, tolerance):
+    """仅在相邻样点夹住容差时求交点。返回区间和未插值侧的原因。"""
+    if segment is None:
+        return None, "无合格点"
+
+    notes = []
+
+    def crossing(k, neighbor, side):
+        x = float(focus[k])
+        if not 0 <= neighbor < len(focus):
+            notes.append(side + "侧扫描截断")
+            return x
+        inside, outside = float(errors[k]), float(errors[neighbor])
+        if not math.isfinite(outside):
+            notes.append(side + "侧邻点缺测")
+            return x
+        if inside == tolerance:
+            return x
+        fraction = (tolerance-inside)/(outside-inside)
+        return x + fraction*(float(focus[neighbor])-x)
+
+    left, right = segment
+    limits = crossing(left, left-1, "左"), crossing(right, right+1, "右")
+    return limits, "、".join(notes)
 
 
 def _directions(c):
@@ -407,13 +436,17 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     i, j = best[1]
     w = window(focus, passed[:, j], i)
     limits = None if w is None else tuple(float(focus[k]) for k in w)
+    limits_interp, note = _interpolate_limits(focus, result["error"][:, j], w, _criteria(cfg)[1])
     result.update(focus=focus, dose=dose, images=images, best=(i, j),
                   found=bool(np.isfinite(result["error"][i, j])), passed=passed,
                   dof=limits[1]-limits[0] if limits else 0., limits=limits,
+                  limits_interp=limits_interp,
+                  dof_interp=limits_interp[1]-limits_interp[0] if limits_interp else 0.,
                   clipped=bool(w and (w[0] == 0 or w[1] == nf-1)))
     count = int(passed.sum())
     detail = (f"最佳离焦 {focus[i]:+.10g} nm   剂量 {dose[j]:.12g} mJ/cm²"
               if result["found"] else "无可测点")
     report(1., f"工艺窗口计算完成   合格 {count}/{nf*nd}   {detail}   "
-               f"采样焦深 {result['dof']:.10g} nm")
+               f"采样焦深 {result['dof']:.10g} nm   插值焦深 {result['dof_interp']:.10g} nm"
+               + (f"（{note}）" if note else ""))
     return result

@@ -7,6 +7,7 @@ if '--smoke-test' in sys.argv: os.environ.setdefault('QT_QPA_PLATFORM','offscree
 from PySide6 import QtWidgets as W, QtGui as G, QtCore as C
 from PySide6.QtCore import Qt
 import numpy as np
+import sampling
 import layout,source,zernike,config,process,resist,optimize,optics
 from viewer import Viewer
 from analysis_ui import Analysis
@@ -187,12 +188,12 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.1');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.2');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.1'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.2'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -218,7 +219,7 @@ class Window(W.QMainWindow):
         splitter.setChildrenCollapsible(False);splitter.setSizes([337,1080]);splitter.setStretchFactor(1,1)
         quick=W.QHBoxLayout()
         self.editables=[]
-        for t,f in [('示例配置',self.example),('理想光路',self.ideal)]:
+        for t,f in [('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
             btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
         quick.addStretch()
         self.gridlabel=label('','muted');quick.addWidget(self.gridlabel)
@@ -262,6 +263,8 @@ class Window(W.QMainWindow):
         self.nav.currentChanged.connect(self.switch)
         self.scanTabs.currentChanged.connect(self.sync_scan)
         self.switch(0);self.mark()
+    def diagnose(self):
+        W.QMessageBox.information(self,'采样与资源检查','\n\n'.join(sampling.diagnostics(self.settings.get())) or '当前配置未发现明显的采样风险。仍需进行收敛检查。')
     def log(self,t):
         self.logs.appendPlainText(time.strftime('%H:%M:%S')+'   '+str(t))
     def save_log(self):
@@ -401,6 +404,7 @@ class Window(W.QMainWindow):
         self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
         self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {c['source']}")
         self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
+        for note in sampling.diagnostics(c):self.log(note)
         self.enable(False);self.progress.setValue(0);self.status.setText('准备曝光计算…')
         w=self.worker=Worker(c,kind,self)
         w.tick.connect(self.progress_update);w.finished.connect(self.complete);w.start()
@@ -455,6 +459,8 @@ class Window(W.QMainWindow):
         self.values[-1].setStyleSheet('color:'+('#00776e' if v['passed'] else '#ba490c'))
         a,b=r['best']
         msg=(f"最佳采样点   {r['focus'][a]:+.2f} nm   /   {r['dose'][b]:.3f} mJ/cm²" if r['found'] else '无可测点') if rec['kind']!='single' else '单点曝光'
+        if r.get('limits_interp') and not r['clipped']:
+            msg+=f"   ·   插值 DOF ≈ {r['dof_interp']:.2f} nm"
         self.summary.setText(msg+'    ·    '+('单次随机显示，窗口按无噪声计算' if c['stochastic_on'] else 'DOF 取最佳剂量下的连续合格区间')+'    ·    '+('自绘按 EPE 判定' if c['pattern']=='custom' else f"CD 公差 ±{100*c['tolerance']:.1f}%"))
     def closeEvent(self,event):
         if self.scan_busy():

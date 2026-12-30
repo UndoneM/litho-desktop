@@ -32,7 +32,7 @@ class ProcessTest(unittest.TestCase):
         out = process.run({}, mask)
         self.assertEqual(set(out), {"focus", "dose", "images", "best", "found", "cd",
                                     "ler", "lwr", "epe", "passed", "error", "dof",
-                                    "limits", "clipped"})
+                                    "limits", "clipped", "dof_interp", "limits_interp"})
         np.testing.assert_array_equal(out["focus"], np.arange(-80, 81, 20))
         self.assertTrue((np.diff(out["dose"]) > 0).all())
         self.assertTrue(out["passed"][out["best"]])
@@ -274,6 +274,44 @@ class ProcessTest(unittest.TestCase):
         self.assertTrue(v["passed"])
         self.assertTrue(np.isnan(v["ler"]) and np.isnan(v["lwr"]))
 
+    def test_dof_interp_two_crossings(self):
+        # CD 容差 2 nm。左侧在 -16 与 -6 的中点，右侧在 14 到 24 的 1/3 处。
+        r = self.simulate([self.profile(w) for w in (13, 15, 16, 17, 20)],
+                          focus=4, focus_span=20, focus_steps=5, tolerance=.125,
+                          dose_mode="range", dose_min=30, dose_max=50, dose_steps=3)
+        self.assertEqual(r["best"], (2, 1))
+        self.assertEqual(r["limits"], (-6., 14.))
+        self.assertEqual(r["dof"], 20.)
+        self.assertFalse(r["clipped"])
+        np.testing.assert_allclose(r["limits_interp"], (-11., 14+10/3))
+        self.assertAlmostEqual(r["dof_interp"], 25+10/3)
+        self.assertIsInstance(r["dof_interp"], float)
+
+    def test_dof_interp_single_pass_and_exact_boundary(self):
+        for tol, width in ((.125, 10.), (0., 0.)):
+            r = self.simulate([self.profile(w) for w in (12, 16, 20)],
+                              focus_span=10, focus_steps=3, dose=40, tolerance=tol)
+            self.assertEqual(r["dof"], 0.)
+            self.assertEqual(r["limits_interp"], (-width/2, width/2))
+            self.assertEqual(r["dof_interp"], width)
+
+    def test_dof_interp_missing_neighbor(self):
+        # 失效点外还有超差点，不得跨过失效点寻找交点。
+        images = [self.profile(12), self.mask*0, self.profile(16),
+                  self.profile(17), self.profile(19)]
+        for sign in (1, -1):
+            log = []
+            with patch("process.Optics") as engine:
+                engine.return_value.image.side_effect = images[::sign]
+                r = process.run(dict(self.c, focus_span=20, focus_steps=5,
+                                     dose=40, tolerance=.125), self.mask,
+                                lambda f, msg: log.append(msg))
+            self.assertFalse(r["clipped"])
+            self.assertEqual(r["dof"], 10.)
+            self.assertEqual(r["limits_interp"], tuple(sorted((0., sign*15.))))
+            self.assertEqual(r["dof_interp"], 15.)
+            self.assertIn("左侧邻点缺测" if sign == 1 else "右侧邻点缺测", log[-1])
+
     def test_dof_contiguous_and_clipped(self):
         r = self.simulate([self.profile(w) for w in (16, 17, 19, 17, 17, 17, 17)],
                           focus=4, focus_span=30, focus_steps=7, dose_mode="fixed")
@@ -281,10 +319,14 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(r["limits"], (-26., -16.))
         self.assertEqual(r["dof"], 10.)
         self.assertTrue(r["clipped"])
+        np.testing.assert_allclose(r["limits_interp"], (-26., -13.))
+        self.assertAlmostEqual(r["dof_interp"], 13.)
         self.assertEqual(process.window(r["focus"], r["passed"][:, 0], 4), (3, 6))
         self.assertIsNone(process.window(r["focus"], r["passed"][:, 0], 2))
         r = self.simulate([self.profile(16)], focus=7, focus_steps=1, focus_span=20, dose=40)
         self.assertEqual(r["limits"], (7., 7.))
+        self.assertEqual(r["limits_interp"], (7., 7.))
+        self.assertEqual(r["dof_interp"], 0.)
         self.assertEqual(r["dof"], 0.)
 
     def test_unmeasurable_and_out_of_tolerance(self):
@@ -294,6 +336,8 @@ class ProcessTest(unittest.TestCase):
             self.assertFalse(r["found"] or r["passed"].any() or r["clipped"])
             self.assertEqual(r["focus"][r["best"][0]], 0.)
             self.assertIsNone(r["limits"])
+            self.assertIsNone(r["limits_interp"])
+            self.assertEqual(r["dof_interp"], 0.)
             self.assertEqual(r["dof"], 0.)
             self.assertTrue(np.isinf(r["error"]).all() and np.isnan(r["cd"]).all())
         r = self.simulate([self.profile(20)], dose_mode="fixed")
@@ -301,6 +345,8 @@ class ProcessTest(unittest.TestCase):
         self.assertFalse(r["passed"].any())
         self.assertEqual(r["error"][0, 0], .25)
         self.assertIsNone(r["limits"])
+        self.assertIsNone(r["limits_interp"])
+        self.assertEqual(r["dof_interp"], 0.)
 
     def test_cancellation(self):
         with patch("process.Optics") as engine, self.assertRaises(InterruptedError):
