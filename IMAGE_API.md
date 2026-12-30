@@ -1,4 +1,4 @@
-# 扫描曝光 V1.2 · 晶圆曝光接口
+# 扫描曝光 V1.3 · 晶圆曝光接口
 
 先用 `plan = scan.run(c)` 生成[轨迹规划结果](SCAN_API.md)，再用 `wafer_imaging.run` 计算地图，或用 `wafer_imaging.local` 复核片内单点。
 

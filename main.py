@@ -188,12 +188,12 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.2');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.3');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.2'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.3'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -204,7 +204,7 @@ class Window(W.QMainWindow):
         self.pages=W.QStackedWidget();outer.addWidget(self.pages,1)
         frame=W.QWidget();row=line(frame,9);self.pages.addWidget(frame)
         self.scanTabs=W.QTabWidget();self.pages.addWidget(self.scanTabs)
-        self.mode=-1;self.results={};self.plan=self.wafer=None
+        self.mode=-1;self.results={};self.positions={};self.plan=self.wafer=None
         self.logs=W.QPlainTextEdit();self.logs.setReadOnly(True);self.logs.setMaximumBlockCount(10000)
         self.logs.setStyleSheet('background:#112d43;color:#d0eee9;padding:5px')
         self.dock=W.QDockWidget('计算日志',self);self.dock.setWidget(self.logs)
@@ -219,7 +219,7 @@ class Window(W.QMainWindow):
         splitter.setChildrenCollapsible(False);splitter.setSizes([337,1080]);splitter.setStretchFactor(1,1)
         quick=W.QHBoxLayout()
         self.editables=[]
-        for t,f in [('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
+        for t,f in [('整版导航',lambda:self.editor('reticle')),('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
             btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
         quick.addStretch()
         self.gridlabel=label('','muted');quick.addWidget(self.gridlabel)
@@ -282,13 +282,15 @@ class Window(W.QMainWindow):
             self.capture_scan()
             self.wafer.base=copy.deepcopy(self.settings.get());self.wafer.settings_changed()
     def scan_busy(self):
-        return self.wafer is not None and self.wafer.job is not None
+        return self.wafer is not None and (self.wafer.job is not None or self.plan.busy)
     def switch(self,i):
         if self.worker or self.scan_busy():
             with C.QSignalBlocker(self.nav):self.nav.setCurrentIndex(self.mode)
             return
         if self.mode==2:self.capture_scan()
-        elif self.mode>=0:self.results[self.mode]=(self.record,self.stale)
+        elif self.mode>=0:
+            self.results[self.mode]=(self.record,self.stale)
+            self.positions[self.mode]=([w.value() for w in self.sliders],self.tabs.currentIndex())
         self.mode=i;self.export_btn.setVisible(i!=2)
         if i==2:
             import scan_ui,wafer_ui
@@ -315,7 +317,9 @@ class Window(W.QMainWindow):
         self.display(bool(self.record));self.enable(True)
         if self.record:
             self.present(self.record)
-            if old:self.mark()
+            pos,tab=self.positions[i];self.pick(*pos);self.tabs.setCurrentIndex(tab)
+            if old:
+                self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
         else:
             self.status.setText('就绪');self.progress.setValue(0)
             self.empty.setText('选择版图和照明，运行扫焦或单点曝光' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
@@ -326,6 +330,7 @@ class Window(W.QMainWindow):
         for k,(rec,_) in self.results.items():self.results[k]=(rec,True)
         c=self.settings.get()
         self.gridlabel.setText(f"{c['n']}²   ·   {c['size']/c['n']:.3g} nm/px")
+        if self.plan and self.mode!=2:self.plan.changed()
         if self.record is not None:
             self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
     def example(self):self.settings.load(config.defaults());self.reset_scan()
@@ -401,6 +406,7 @@ class Window(W.QMainWindow):
         if self.worker:return
         try:c=config.validate(self.settings.get())
         except Exception as e:return self.error(e)
+        self.log_start=self.logs.document().blockCount()
         self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
         self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {c['source']}")
         self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
@@ -417,7 +423,9 @@ class Window(W.QMainWindow):
             if w.error:
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
-            else:self.present(w.output)
+            else:
+                self.present(w.output)
+                w.output['log']='\n'.join(self.logs.toPlainText().splitlines()[max(0,self.log_start-1):])+'\n'+self.status.text()
         except Exception:self.error(traceback.format_exc())
         finally:self.log(w.error or self.status.text());self.enable(True);w.deleteLater()
     def present(self,record):
@@ -464,7 +472,8 @@ class Window(W.QMainWindow):
         self.summary.setText(msg+'    ·    '+('单次随机显示，窗口按无噪声计算' if c['stochastic_on'] else 'DOF 取最佳剂量下的连续合格区间')+'    ·    '+('自绘按 EPE 判定' if c['pattern']=='custom' else f"CD 公差 ±{100*c['tolerance']:.1f}%"))
     def closeEvent(self,event):
         if self.scan_busy():
-            self.wafer.stop();event.ignore();return
+            if self.wafer.job:self.wafer.stop()
+            event.ignore();return
         if self.worker:
             self.interrupt();event.ignore();return
         event.accept()
@@ -474,8 +483,12 @@ class Window(W.QMainWindow):
         dest=W.QFileDialog.getExistingDirectory(self,'选择目录，将创建独立结果文件夹')
         if not dest:return
         try:
-            p=Path(dest)/time.strftime('Litho_%Y%m%d_%H%M%S');p.mkdir()
+            p=Path(dest)/(time.strftime('Litho_%Y%m%d_%H%M%S_')+str(time.time_ns()%1000000000));p.mkdir()
             a=self.record;r=a['result']
+            import hashlib
+            (p/'run.log').write_text(a.get('log',''),'utf8')
+            fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
+            (p/'summary.json').write_text(dump(dict(version='1.3',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             (p/'exposure.json').write_text(dump(a['c']),'utf8')
             np.savez_compressed(p/'arrays.npz',mask=a['mask'],goal=a['goal'],images=r['images'],focus_nm=r['focus'],dose=r['dose'],selected_nm=self.current_focus,selected_dose=self.current_dose,**self.dev)
@@ -506,7 +519,8 @@ def smoke(q,w):
         assert w.current_img.shape==(256,256) and np.isfinite(w.current_img).all()
     w.nav.setCurrentIndex(2);w.scanTabs.setCurrentIndex(1);q.processEvents()
     assert w.wafer and w.plan
-    import scan
+    import reticle,scan
+    assert reticle.tile(c)['mag']==c['mag']
     assert scan.run(dict(c,scan12c={'extent':'single'})) is not None
     w.close()
 if __name__=='__main__':

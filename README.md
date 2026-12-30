@@ -1,6 +1,8 @@
-# 计算光刻工具 V1.2 · Windows 
+# 计算光刻工具 V1.3 · Windows 
 
-解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。首次启动会计算示例。程序在本地运行，不连接或控制实机。
+[下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
+
+安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。首次启动会计算示例。程序在本地运行，不连接或控制实机。
 
 ## 三个主界面
 
@@ -78,3 +80,11 @@ python -B main.py
 ## 计算日志与精度
 
 点击顶部「计算日志」展开实时记录，支持浮动查看及保存。界面保留最近一万行。计算前可运行「采样诊断」，检查图案边界、空间采样和内存需求。焦深主值为合格采样点跨度。若两端均能求出公差交点，另列线性插值估计值，需缩小焦面步长再复核。
+
+## 整版与局部计算
+
+在「曝光成像」或「光源与掩模优化」点击「整版导航」。默认模型采用 152.4 mm 方形基板，4 倍缩小下图形区 104 × 132 mm，可自行修改。点击位置后放置当前局部版图，可多次放置。双击实例定位，或输入毫米坐标。保存整版后用配置文件保存所有实例。取样前请先保存原设计，提取窗口会替换当前局部版图。橙色窗口按掩模侧尺寸绘制，局部 CAD 使用晶圆侧 nm。图形以二值栅格存储，提取采用最近邻，坐标方向平行，重叠取并集。整版导航不会替代整场计算，晶圆曝光仍在各采样点重复同一局部图案。
+
+## 复核与构建
+
+导出曝光和优化结果后，summary.json 记录所选焦面、剂量、最佳索引、焦深边界及 settings.json 的 SHA256，run.log 保存本次日志。重新载入 settings.json 可复算。使用 Python 3.13 和依赖清单，依次运行 build.ps1、python collect_licenses.py 和 build-installer.ps1 生成 Windows 安装程序。许可说明见 THIRD_PARTY.md。
