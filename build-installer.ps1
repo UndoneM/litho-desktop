@@ -3,7 +3,7 @@
 param()
 $ErrorActionPreference = 'Stop'
 $work = Join-Path $PSScriptRoot 'tmp\installer'
-$app = Join-Path $PSScriptRoot 'dist\计算光刻工具\计算光刻工具.exe'
+$app = Join-Path $PSScriptRoot 'dist-v14\计算光刻工具\计算光刻工具.exe'
 $scriptFile = Join-Path $PSScriptRoot 'installer.iss'
 $package = Join-Path $work 'innosetup-7.1.1-x64.exe'
 $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'

@@ -1,4 +1,4 @@
-"""Collect notices for the existing Windows onedir release, without building it."""
+﻿"""Collect notices for the existing Windows onedir release, without building it."""
 import ast
 import json
 import re
@@ -8,7 +8,7 @@ from email.parser import BytesHeaderParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP = ROOT / "dist" / "计算光刻工具"
+APP = ROOT / "dist-v14" / "计算光刻工具"
 INTERNAL = APP / "_internal"
 OUT = APP / "licenses"
 WORK = ROOT / "tmp/build/work/LithoDesktop"

@@ -41,6 +41,7 @@ class Optimization(unittest.TestCase):
         json.dumps(r["history"], allow_nan=False)
 
     def test_joint(self):
+        self.c["mask_rule"]="free"
         log = []
         old = self.a.copy()
         cfg = self.c.copy()
@@ -90,7 +91,7 @@ class Optimization(unittest.TestCase):
         a[15:64, 25:40] = 1
         a[25:35, 30:36] = 0
         a[58, :] = .45
-        c = dict(self.c, pattern="custom", target="V", focus=-13, opt_df=20,
+        c = dict(self.c, mask_rule="free", pattern="custom", target="V", focus=-13, opt_df=20,
                  opt_de=.08, source="point", smo_expand=False, stochastic_on=True, rounds=1)
         r = optimize.run(c, a, None, None)
         self.verify(c, a, r)
@@ -139,7 +140,7 @@ class Optimization(unittest.TestCase):
                 optimize.run(dict(c, smo_expand=False), self.a, None, None)
 
     def test_opc_ends(self):
-        c = dict(n=128, source="point", opc_on=True, rounds=1)
+        c = dict(n=128, source="point", opc_on=True, rounds=1, mask_rule="free")
         line = np.zeros_like(self.a)
         line[30:98, 59:69] = 1
         square = np.zeros_like(line)

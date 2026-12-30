@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.3 参考资料
+# 计算光刻工具 V1.4 参考资料
 
 以下文献按三个主界面排列，供查阅物理背景和评价方法。计算步骤与符号见 [模型手册](HANDBOOK.md)，算法、阈值和默认参数以本地实现为准。
 
@@ -18,6 +18,8 @@
 7. De Bisschop，2022，*Empirical correlator for stochastic local CD uniformity in extreme ultraviolet lithography*，DOI 10.1117/1.JMM.21.3.033201。用于区分重复图形之间的局部尺寸离散与单条线沿长度方向的起伏。像素泊松抽样只覆盖光子计数波动。
 
 ## 光源与掩模优化
+
+规则锤头、严格矩形和自由探索是本程序的候选生成方式。掩模侧 40、32、20 nm 分别是主图形最小宽度、最小间距和辅助图形最小宽度的换算示例。下列文献讨论方法背景，具体制造限值需查实际工艺规则。换算与适用范围见 [模型手册](HANDBOOK.md)。
 
 8. Rosenbluth 等，2002，*Optimum mask and source patterns to print a given shape*，DOI 10.1117/1.1448500。讨论从目标图形反求掩模和照明。桌面版在有限方向上调权，可试加零权重点和预设方向。候选分组、试加权重比例与接受条件由程序设定。
 9. Rosenbluth 与 Seong，2006，*Global optimization of the illumination distribution to maximize integrated process window*。用于区分工艺窗口优化与有限工况下的轮廓拟合。后者的损失下降不能证明焦深增加。

@@ -1,5 +1,7 @@
 """计算光刻工具 · desktop entry point."""
 from pathlib import Path
+from fractions import Fraction
+from math import ceil
 import os,sys,json,csv,copy,time,traceback,threading,importlib
 ROOT=Path(__file__).resolve().parent
 if not getattr(sys,'frozen',False): sys.path.insert(0,str(ROOT/'.deps'))
@@ -145,6 +147,12 @@ class Settings(W.QScrollArea):
                         w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
                     w.setMinimumWidth(110);form.addRow(desc,w)
                 self.items[key]=w;w.setObjectName(key)
+                if key=='mask_min_bar':
+                    self.rule_preview=label('','maskRulePreview')
+                    self.rule_preview.setWordWrap(True)
+                    self.rule_preview.setTextFormat(Qt.PlainText)
+                    self.rule_preview.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    form.addRow(self.rule_preview)
 
             v.addWidget(panel)
             def toggle(on,w=panel,b=fold):
@@ -161,8 +169,24 @@ class Settings(W.QScrollArea):
     def touch(self,*args):
         if self.filling:return
         self.sync();self.changed.emit()
+    def sync_rules(self,c):
+        free=c['mask_rule']=='free'
+        # 按输入的十进制值换算，避免整格边界因二进制浮点误差多取一格。
+        mag=Fraction(str(c['mag']))
+        pitch=Fraction(str(c['size']))/c['n']
+        lines=[f"晶圆等效 · {c['mag']:g}× 缩小 · {float(pitch):.6g} nm/格",
+               "自由探索不校验掩模规则，以下仅供参考" if free else "掩模尺寸 ÷ 倍率 → 向上取整到晶圆网格"]
+        for key,title in [('mask_min_width','线宽'),('mask_min_gap','间距'),('mask_min_bar','辅助条宽')]:
+            self.items[key].setEnabled(not free)
+            value=Fraction(str(c[key]))/mag
+            cells=ceil(value/pitch)
+            lines.append(f"{title}  {float(value):.6g} nm → {cells} 格（{float(cells*pitch):.6g} nm）")
+        self.rule_preview.setText('\n'.join(lines))
+        color,bg=('#92400e','#fff1cf') if free else ('#115e59','#def7f2')
+        self.rule_preview.setStyleSheet(f"color:{color};background:{bg};border-left:4px solid {color};padding:7px;font-weight:600;")
     def sync(self):
         current=self.get()
+        self.sync_rules(current)
         for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'smo_on':['smo_expand'],'stochastic_on':['seed','absorption']}.items():
             for item in items:self.items[item].setEnabled(current[k])
         for item in ['dose_min','dose_max']:self.items[item].setEnabled(current['dose_mode']=='range')
@@ -188,12 +212,12 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.3');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.4');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.3'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.4'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -488,7 +512,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.3',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.4',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             (p/'exposure.json').write_text(dump(a['c']),'utf8')
             np.savez_compressed(p/'arrays.npz',mask=a['mask'],goal=a['goal'],images=r['images'],focus_nm=r['focus'],dose=r['dose'],selected_nm=self.current_focus,selected_dose=self.current_dose,**self.dev)

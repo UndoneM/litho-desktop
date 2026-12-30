@@ -17,6 +17,8 @@ from scipy import ndimage as ndi
 import optics
 import resist
 import source
+import mask_rules
+from fractions import Fraction
 
 
 def _number(c, key, default):
@@ -109,11 +111,11 @@ def _end_trials(main, goal, residual, px, scale):
                 yield kind, np.maximum(main, patch)
 
 
-def _assist_trials(main, goal, bars, residual, px, scale, iteration):
+def _assist_trials(main, goal, bars, residual, px, scale, iteration, minimum=1):
     occupied = (main > 0) | goal
     if not occupied.any() or occupied.all():
         return
-    width = max(1, round(.1*scale/px))
+    width = min(len(main),max(minimum, round(.1*scale/px)))
     pad = max(4, round(.75*scale/px)+1) + width
     padded = np.pad(~occupied, pad, mode="wrap")
     dist = ndi.distance_transform_edt(padded)[pad:-pad, pad:-pad].copy()
@@ -276,6 +278,18 @@ def run(c, mask, progress, cancel):
     roi = _region(c, n)
     goal = main >= .5
     bars = np.zeros_like(goal)
+    rule=c.get("mask_rule","regular")
+    if rule not in ("regular","strict","free"):
+        raise ValueError("未知的掩模约束模式")
+    constrained=rule!="free" and (c.get("opc_on") or c.get("sraf_on"))
+    if constrained:
+        pitch=px*_number(c,"mag",4)
+        limits=[_number(c,"mask_min_"+k,v) for k,v in (("width",40),("gap",32),("bar",20))]
+        if min(pitch,*limits)<=0:raise ValueError("掩模尺寸及缩小倍率必须为正")
+        width,gap,bar=[max(1,math.ceil(Fraction(str(x))*n/Fraction(str(c.get("size",256)))/Fraction(str(c.get("mag",4))))) for x in limits]
+        report(0.,f"掩模侧采样 {pitch:g} nm/px · 主图宽度 ≥ {width} px · 间距 ≥ {gap} px · 辅助宽度 ≥ {bar} px")
+        if not np.array_equal(main,goal) or not mask_rules.valid(main,bars,width,gap,bar):
+            raise ValueError("输入版图不满足所选的二值掩模宽度或间距要求，请检查版图、缩小倍率及网格采样。")
     expand = bool(rounds and c.get("smo_on") and c.get("smo_expand", True))
     points, dark = _initial_source(c, expand)
     kwargs = {"cancel": cancel} if "cancel" in inspect.signature(optics.Optics).parameters else {}
@@ -349,15 +363,20 @@ def run(c, mask, progress, cancel):
                     for p in _expand_trials(points, dark):
                         yield "扩展光源", p
             elif name == "边缘":
+                if constrained:
+                    yield from mask_rules.structured(main,goal,residual,roi,px,scale,rule,width,gap,bar,bars)
+                    return
                 for a in _edge_trials(main, residual, px, scale):
                     yield "移边", a
                 yield from _end_trials(main, goal, residual, px, scale)
             else:
-                for b in _assist_trials(main, goal, bars, residual, px, scale, i):
+                for b in _assist_trials(main, goal, bars, residual, px, scale, i, bar if constrained else 1):
+                    if constrained:b=mask_rules.straight_bars(b,bars,roi,bar,gap,main,width)
                     yield "辅助条", b
 
         best = None
-        tested = 0
+        tested = rejected = 0
+        seen=set()
         for kind, trial in proposals():
             check()
             a, p, b = main, points, bars
@@ -377,6 +396,13 @@ def run(c, mask, progress, cancel):
                 b[roi] = trial[roi]
                 if np.array_equal(b, bars):
                     continue
+            if constrained and name!="光源":
+                signature=np.packbits(trial>0).tobytes()
+                if signature in seen:continue
+                seen.add(signature)
+                if not mask_rules.valid(a,b,width,gap,bar):
+                    rejected+=1
+                    continue
             tested += 1
             # 候选总数未知，进度渐近阶段终点，无需提前生成所有掩模。
             fraction = (step + .95*tested/(tested+5))/total
@@ -394,10 +420,10 @@ def run(c, mask, progress, cancel):
             current, residual, main, points, bars, method = best
             changed = True
         history.append(dict(round=i+1, stage=name, accepted=bool(best), method=method,
-                            tested=tested, **current))
+                            tested=tested, rejected_geometry=rejected, **current))
         decision = f"采纳{method}" if best else "保留原方案"
         report(.05+.94*(step+.98)/total,
-               f"{label} · 测试 {tested} 个，{decision} · {summary(current)}")
+               f"{label} · 几何排除 {rejected} 个，测试 {tested} 个，{decision} · {summary(current)}")
         if j == len(stages)-1:
             unchanged = 0 if changed else unchanged+1
             # 辅助条位置按奇偶轮交替，两个偏移都试过才能判定停滞。

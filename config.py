@@ -29,6 +29,10 @@ groups=[
 ('resist_on','扩散与软响应',True),('blur','扩散长度 / nm',2.,0,100),('threshold','阈值 / mJ·cm⁻²',12.,.001,5000),('contrast','光刻胶对比度',8.,.01,500),
 ('stochastic_on','单次光子抽样',False),('absorption','吸收率',.5,.001,1),('seed','随机种子',42,0,2147483647)]),
 ('光源与掩模联合优化',[
+('mask_rule','掩模规则','regular',{'regular':'规则锤头','strict':'严格矩形','free':'自由探索'}),
+('mask_min_width','掩模最小线宽 / nm',40.0,0.1,10000),
+('mask_min_gap','掩模最小间距 / nm',32.0,0.1,10000),
+('mask_min_bar','掩模辅助条最小宽 / nm',20.0,0.1,10000),
 ('smo_on','SMO 光源优化',True),('smo_expand','搜索未启用的照明方向',True),('opc_on','OPC 主图形修正',True),('sraf_on','SRAF 辅助图形',True),
 ('rounds','优化轮数',3,1,100),('opt_df','验证离焦半幅 / nm',0.,0,2000),('opt_de','验证剂量相对半幅',0.,0,.99)])
 ]

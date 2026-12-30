@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.3 · 接口约定
+# 计算光刻工具 V1.4 · 接口约定
 
 ## 共享配置与坐标
 
@@ -21,6 +21,8 @@
 **process.run**(c,mask,progress,cancel) -> dict {'focus':1d array, 'dose':1d array,'images':3d ndarray焦面,n,n,'cd','ler','lwr','epe','passed':各2d焦面,剂量,'best':(焦面index,剂量index),'dof':float nm}。调用optics/resist。focus=0,dose=40,focus_span=80半宽,focus_steps=9,dose_mode='auto'/'fixed'/'range',dose_min=25,dose_max=55,dose_steps=13,tolerance=.1相对,target='both'/'H'/'V'。进度与取消回调见下节。
 
 ## 光源与掩模优化
+
+「优化配置」的 `mask_rule` 可取 `regular`（规则锤头，默认）、`strict`（严格矩形）或 `free`（自由探索）。前两种模式保留非矩形主图形，`free` 跳过三项尺寸检查。主图形最小线宽 `mask_min_width`、最小间距 `mask_min_gap`、辅助条最小宽度 `mask_min_bar` 均以掩模侧 nm 输入，默认分别为 40、32、20。按 `ceil(d / (mag * (size / n)))` 分别换算为像素数。`size` 及设计 CD 仍使用晶圆侧 nm。保存配置时保留原始尺寸，避免加载后重复折算。详见 [模型手册](HANDBOOK.md)。
 
 **optimize.run**(c,mask,progress,cancel) -> dict {'mask':优化后二维振幅,'source_points':list,'history':list[dict],...}，progress(fraction 0..1,中文msg),cancel()返回bool，取消抛InterruptedError；开关smo_on,opc_on,sraf_on在桌面默认配置中均为 True,rounds=3,focus=0,dose=40,target='both'/'H'/'V'。最终成像由主程序重算。使用optics.Optics。
 

@@ -45,8 +45,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '打包依赖或应用依赖无法导入。' }
 
     & $Python -m PyInstaller --clean --noconfirm --workpath "$work\work" `
-        --distpath "$PSScriptRoot\dist" LithoDesktop.spec
-    $exe = Join-Path $PSScriptRoot 'dist\计算光刻工具\计算光刻工具.exe'
+        --distpath "$PSScriptRoot\dist-v14" LithoDesktop.spec
+    $exe = Join-Path $PSScriptRoot 'dist-v14\计算光刻工具\计算光刻工具.exe'
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw '构建失败，请查看上方 PyInstaller 日志。'
     }
