@@ -1,0 +1,376 @@
+"""衍射级次与实际曝光掩模的二维频谱。"""
+import numpy as np
+from scipy import fft
+from PySide6 import QtWidgets as Q
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal
+from PySide6.QtGui import QFontDatabase, QColor, QImage, QPainter, QPen
+
+import optics
+
+
+class Spectrum:
+    """数组 [fy, fx]，正指数分析。出瞳功率与 Optics 的平均像强同标度。"""
+
+    def __init__(self, c, mask):
+        op = self.op = optics.Optics(c, mask)
+        a = np.asarray(mask, dtype=complex)
+        if c.get("mask3d_on", True):
+            a = optics._shadow(a, c, op.size / op.n)
+        # Optics 只保留可能通光的区间，全谱另算以便查看截止外的能量。
+        self.power = fft.fftshift(np.abs(fft.ifft2(a)) ** 2)
+        self.total = self.power.sum()
+        self.profiles = tuple(self.power.sum(axis=k) for k in (0, 1))
+        self.h = len(op.freq) // 2
+        self.center = op.n // 2
+        self.incident = np.abs(op.spec) ** 2
+        self.average = np.zeros_like(self.incident)
+        for x, y, weight in op.beams:
+            self.average += weight * self.transmit(x, y)
+
+    def transmit(self, sx, sy):
+        op = self.op
+        u = op.freq / op.F
+        x, y = sx + u, sy + u
+        r, k = np.nonzero(y[:, None] ** 2 + x ** 2 <= 1 + 3e-12)
+        result = np.zeros_like(self.incident)
+        result[r, k] = self.incident[r, k] * op._amp(x[k], y[r]) ** 2 / op.clear
+        return result
+
+    def bands(self, power, axis, pitch):
+        # 列依次为 0、−1、+1、−2、+2、其余。半整数向外取整。
+        f = np.arange(power.shape[0]) - power.shape[0] // 2
+        m = np.floor(np.abs(f) * pitch / self.op.size + .5) * np.sign(f)
+        index = np.select([m == i for i in (0, -1, 1, -2, 2)], range(5), 5)
+        profile = self.profiles[axis] if power is self.power else power.sum(axis=axis)
+        return np.bincount(index, profile, minlength=6)
+
+
+INK, TEAL, AMBER = "#143653", "#008887", "#bc570e"
+NAMES = ("0", "−1", "+1", "−2", "+2", "|m| ≥ 3")
+ORDERS = np.array([0, -1, 1, -2, 2])
+STYLE = """
+QDialog#orders {background:#f0f6fa}
+QDialog#orders QWidget {color:#153754; font: 13px "Microsoft YaHei UI"}
+QDialog#orders QFrame#card {background:white; border:1px solid #d2e2ea; border-radius:8px}
+QDialog#orders QLabel#heading {font-size:16px; font-weight:bold}
+QDialog#orders QLabel#metric {color:#007976; font-weight:bold}
+QDialog#orders QAbstractSpinBox, QDialog#orders QComboBox, QDialog#orders QPushButton {
+ background:white; border:1px solid #bbd2df; border-radius:4px; padding:4px 7px}
+QDialog#orders QPushButton:hover {background:#dcf7f6; border-color:#008887}
+QDialog#orders QTableWidget {background:white; alternate-background-color:#f0f8fa;
+ gridline-color:#e1edf2; border:0}
+QDialog#orders QHeaderView::section {background:#e0f2f5; padding:4px; border:0}
+"""
+
+
+def _label(value="", name=""):
+    label = Q.QLabel(value)
+    label.setObjectName(name)
+    return label
+
+
+def _spin(lo, hi, value, step, decimals=4):
+    spin = Q.QDoubleSpinBox()
+    spin.setDecimals(decimals)
+    spin.setRange(lo, hi)
+    spin.setValue(value)
+    spin.setSingleStep(step)
+    spin.setKeyboardTracking(False)
+    return spin
+
+
+def _card(layout, stretch=0):
+    frame = Q.QFrame()
+    frame.setObjectName("card")
+    layout.addWidget(frame, stretch)
+    return Q.QVBoxLayout(frame)
+
+
+def _heat(values, peak):
+    """相对峰值功率 −60 至 0 dB，低于下限留白。"""
+    t = np.linspace(0, 1, 256)
+    colors = np.array([[246, 250, 253], [163, 223, 227], [4, 161, 162],
+                       [21, 86, 140], [13, 36, 77]])
+    palette = np.stack([np.interp(4*t, range(5), ch) for ch in colors.T], axis=1)
+    db = np.log10(np.maximum(values / (peak or 1), 1e-6))
+    rgb = np.ascontiguousarray(palette[((db + 6) * 42.5).clip(0, 255).astype('u1')], dtype='u1')
+    h, w = values.shape
+    return QImage(rgb.data, w, h, 3*w, QImage.Format_RGB888).copy()
+
+
+class Plot(Q.QWidget):
+    probe = Signal(float, float)
+    inspect = Signal(int, int)
+
+    def __init__(self, data, pupil):
+        super().__init__()
+        self.data, self.pupil = data, pupil
+        self.setMinimumSize(300, 260)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+        self.full = False
+        self.image = QImage()
+        self.last_mode = None
+
+    def refresh(self, source, axis, pitch, mode, transmitted):
+        self.source = np.array(source)
+        self.axis, self.pitch = axis, pitch
+        d = self.data
+        self.full = not self.pupil and mode == 1
+        if not self.pupil and (mode != self.last_mode or mode == 2):
+            self.last_mode = mode
+            values = (d.incident, d.power, transmitted, d.average)[mode]
+            self.peak = float(values.max())
+            # 大视野用最大值降采样，避免窄谱峰因缩图丢失。
+            self.block = 1
+            while len(values) > 256:
+                values = np.maximum.reduceat(values, np.arange(0, len(values), 2), axis=0)
+                values = np.maximum.reduceat(values, np.arange(0, len(values.T), 2), axis=1)
+                self.block *= 2
+            self.image = _heat(values, self.peak)
+        self.update()
+
+    def geometry_units(self):
+        d = self.data
+        half = min(self.width() / 2 - 68, self.height() / 2 - 28)
+        if self.pupil:
+            extent = min(3.5, max(1.32, 2*d.op.size/self.pitch/d.op.F + .35))
+        else:
+            extent = (d.center + .5 if self.full else d.h + .5) / d.op.F
+        return QPointF(self.width()/2, self.height()/2), half / extent, extent
+
+    def mouseMoveEvent(self, event):
+        origin, scale, extent = self.geometry_units()
+        pos = (event.position() - origin) / scale
+        x, y = pos.x(), pos.y()
+        if self.pupil:
+            if event.buttons() & Qt.LeftButton:
+                self.probe.emit(x, y)
+                return
+            x, y = np.array([x, y]) - self.source
+        i, j = np.rint(np.array([x, y]) * self.data.op.F).astype(int)
+        self.inspect.emit(int(i), int(j))
+
+    def mousePressEvent(self, event):
+        self.mouseMoveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            self.draw(p)
+        finally:
+            p.end()
+
+    def draw(self, p):
+        d = self.data
+        origin, scale, extent = self.geometry_units()
+        half = extent * scale
+        p.translate(origin)
+        step = scale / d.op.F
+        shift = QPointF(*self.source) * scale
+        center = QPointF() if self.pupil else -shift
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.pupil:
+            p.setBrush(QColor("#e0f6f5"))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(center, scale, scale)
+        else:
+            edge = -(d.center + .5 if self.full else d.h + .5) * step
+            side = self.image.width() * self.block * step
+            p.drawImage(QRectF(edge, edge, side, side), self.image)
+        p.setPen(QPen(QColor("#84a6b8"), 1, Qt.DashLine))
+        p.drawLine(QPointF(-half, 0), QPointF(half, 0))
+        p.drawLine(QPointF(0, -half), QPointF(0, half))
+        p.setBrush(Qt.NoBrush)
+        p.setPen(QPen(QColor(TEAL if self.pupil else AMBER), 2))
+        p.drawEllipse(center, scale, scale)
+        p.setPen(QColor(INK))
+        for s in (-1, 1):
+            val = s * (1 if self.pupil else (d.center if self.full else d.h)/d.op.size)
+            if not val:
+                continue
+            tick = s*scale if self.pupil else val*d.op.size*step
+            p.drawText(QRectF(tick-31, half+3, 62, 20), Qt.AlignCenter, f"{val:.4g}")
+            p.drawText(QRectF(-half-66, tick-10, 62, 20), Qt.AlignRight | Qt.AlignVCenter, f"{val:.4g}")
+        p.drawText(QPointF(half+4, -4), "X")
+        p.drawText(QPointF(5, half+15), "Y")
+        if not self.pupil:
+            return
+        # 标示理想位置，功率只取离散谱，不在此插值。
+        p.setPen(QPen(QColor("#7497ad"), 1, Qt.DotLine))
+        direction = QPointF(0, 1) if self.axis else QPointF(1, 0)
+        p.drawLine(shift - direction*(half + self.source[self.axis]*scale),
+                       shift + direction*(half - self.source[self.axis]*scale))
+        for m, label in zip(ORDERS, NAMES):
+            pos = shift + direction * (float(m)*step*d.op.size/self.pitch)
+            if max(abs(pos.x()), abs(pos.y())) > half:
+                continue
+            inside = QPointF.dotProduct(pos, pos) <= scale**2*(1+3e-12)
+            color = (INK if not m else TEAL) if inside else "#8294a4"
+            p.setPen(QPen(QColor(color), 2))
+            p.setBrush(QColor(color if inside else "white"))
+            p.drawEllipse(pos, 7, 7)
+            p.setPen(QColor(color))
+            offset = QPointF(25, 0) if self.axis else QPointF(0, -21)
+            a = pos + offset
+            p.drawText(QRectF(a.x()-18, a.y()-10, 36, 20), Qt.AlignCenter, label)
+
+
+class OrdersDialog(Q.QDialog):
+    def __init__(self, parent, c, mask):
+        super().__init__(parent)
+        if Q.QApplication.platformName() == "offscreen" and "Microsoft YaHei UI" not in QFontDatabase.families():
+            QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
+        self.data = d = Spectrum(c, mask)
+        op = d.op
+        self.setWindowTitle("计算光刻工具 · 衍射级次与瞳面通光分析")
+        self.setObjectName("orders")
+        self.setStyleSheet(STYLE)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
+        self.resize(1110, 820)
+        root = Q.QVBoxLayout(self)
+        top = Q.QHBoxLayout()
+        root.addLayout(top)
+        top.addWidget(_label("衍射级次与瞳面通光分析", "heading"))
+        top.addStretch()
+        top.addWidget(_label(f"NA  {op.na:g}     λ  {c.get('wavelength', 13.5):g} nm     "
+                             f"截止  {op.F/op.size:.6g} (1/nm)     Δf  {1/op.size:.6g} (1/nm)     "
+                             f"FFT  {op.n} × {op.n}", "metric"))
+        controls = Q.QHBoxLayout()
+        root.addLayout(controls)
+        self.beam = Q.QComboBox()
+        self.beam.addItem("自由探针")
+        self.beam.addItems([f"#{i}   w {w:.2%}" for i, w in enumerate(op.beams[:, 2], 1)])
+        self.x, self.y = [_spin(-1, 1, 0, .05, 6) for _ in range(2)]
+        reset = Q.QPushButton("轴上")
+        self.axis = Q.QComboBox()
+        self.axis.addItems(["X · 竖线", "Y · 横线"])
+        self.axis.setCurrentIndex(int(c.get("pattern", "H") == "H"))
+        self.pitch = _spin(.001, 1e6, c.get("cd", 20)+c.get("gap", 24), 1, 3)
+        for widget in (_label("照明点"), self.beam, _label("σx"), self.x, _label("σy"),
+                       self.y, reset, _label("分带方向"), self.axis, _label("参考节距 / nm"), self.pitch):
+            controls.addWidget(widget)
+        charts = Q.QHBoxLayout()
+        root.addLayout(charts, 1)
+        left, right = _card(charts, 1), _card(charts, 1)
+        self.pupil, self.map = Plot(d, True), Plot(d, False)
+        left.addWidget(_label("归一化物镜瞳   ·   拖动零级调节入射方向", "heading"))
+        left.addWidget(self.pupil, 1)
+        self.order_info = _label()
+        left.addWidget(self.order_info)
+        left.addWidget(_label("实心为瞳内，空心为截止。标记按 m / p 定位，图外级次见下表。"))
+        row = Q.QHBoxLayout()
+        right.addLayout(row)
+        row.addWidget(_label("二维功率谱   (1/nm)", "heading"))
+        row.addStretch()
+        self.mode = Q.QComboBox()
+        self.mode.addItems(["入瞳前 · 2 倍截止范围", "入瞳前 · 完整 FFT", "出瞳后 · 当前点", "出瞳后 · 全源加权"])
+        row.addWidget(self.mode)
+        right.addWidget(self.map, 1)
+        self.scale_info = _label()
+        right.addWidget(self.scale_info)
+        right.addWidget(_label("橙圈为当前点通带，圆心 −σ NA / λ。两图均为 +Y 向下。"))
+        bottom = _card(root)
+        self.summary = _label("", "metric")
+        bottom.addWidget(self.summary)
+        self.table = t = Q.QTableWidget(4, 7)
+        t.setHorizontalHeaderLabels(["参考级次 m", *NAMES])
+        t.horizontalHeader().setSectionResizeMode(Q.QHeaderView.Stretch)
+        t.verticalHeader().hide()
+        t.verticalHeader().setMinimumSectionSize(22)
+        t.verticalHeader().setDefaultSectionSize(25)
+        t.setFixedHeight(134)
+        t.setEditTriggers(Q.QAbstractItemView.NoEditTriggers)
+        t.setSelectionMode(Q.QAbstractItemView.NoSelection)
+        t.setAlternatingRowColors(True)
+        for r, name in enumerate(["中心 ρ / 通光", "入瞳前", "当前点出瞳", "全源加权出瞳"]):
+            for k in range(7):
+                item = Q.QTableWidgetItem(name if not k else "")
+                item.setTextAlignment(Qt.AlignCenter)
+                t.setItem(r, k, item)
+        bottom.addWidget(t)
+        self.detail = _label()
+        bottom.addWidget(self.detail)
+        note = _label("沿所选轴按最近整数 m = round(f·p) 分带，半整数向外取整。有限图形的 0 带含邻频，单线与自定义版图的节距仅供参考。\n"
+                      "入瞳前为有效掩模 |FFT|²，出瞳功率含切趾与瞳振幅，按全源清场归一。自由探针不改变曝光配置或全源结果。")
+        note.setWordWrap(True)
+        bottom.addWidget(note)
+        self.beam.currentIndexChanged.connect(self.choose)
+        for spin in (self.x, self.y):
+            spin.valueChanged.connect(lambda _: self.move_probe(self.x.value(), self.y.value()))
+        reset.clicked.connect(lambda: self.move_probe(0, 0))
+        self.pupil.probe.connect(self.move_probe)
+        for chart in (self.pupil, self.map):
+            chart.inspect.connect(self.inspect)
+        self.axis.currentIndexChanged.connect(self.refresh)
+        self.pitch.valueChanged.connect(self.refresh)
+        self.mode.currentIndexChanged.connect(self.refresh)
+        self.beam.setCurrentIndex(1)
+
+    def choose(self, index):
+        if index:
+            self.set_source(*self.data.op.beams[index-1, :2])
+
+    def move_probe(self, x, y):
+        self.beam.setCurrentIndex(0)
+        norm = max(1., np.hypot(x, y))
+        self.set_source(x/norm, y/norm)
+
+    def set_source(self, x, y):
+        self.source = x, y
+        for widget, value in zip((self.x, self.y), self.source):
+            widget.blockSignals(True)
+            widget.setValue(value)
+            widget.blockSignals(False)
+        self.current = self.data.transmit(x, y)
+        self.refresh()
+
+    def refresh(self):
+        d = self.data
+        axis, pitch = self.axis.currentIndex(), self.pitch.value()
+        for chart in (self.pupil, self.map):
+            chart.refresh(self.source, axis, pitch, self.mode.currentIndex(), self.current)
+        self.scale_info.setText(f"浅 → 深    −60 至 0 dB    ·    峰值 {self.map.peak:.5g}"
+                                + (f"    ·    {self.map.block} × {self.map.block} 取峰值" if self.map.block > 1 else ""))
+        delta = d.op.size / pitch / d.op.F
+        self.order_info.setText(f"级间距  {delta:.4g} 瞳半径    ·    源点半径  {np.hypot(*self.source):.4f}")
+        rho = np.hypot(self.source[axis] + ORDERS*delta, self.source[1-axis])
+        for k, value in enumerate(rho, 1):
+            inside = value**2 <= 1 + 3e-12
+            item = self.table.item(0, k)
+            item.setText(f"{value:.3f}  " + ("瞳内" if inside else "截止"))
+            item.setForeground(QColor(TEAL if inside else AMBER))
+        self.table.item(0, 6).setText("多级合计")
+        for r, power in enumerate((d.power, self.current, d.average), 1):
+            for k, v in enumerate(d.bands(power, axis, pitch), 1):
+                self.table.item(r, k).setText(f"{100*v:.5g}%")
+        self.summary.setText(f"频带功率     入瞳前  {d.total:.4%}      当前点出瞳  {self.current.sum():.4%}"
+                             f"      全源加权出瞳  {d.average.sum():.4%}      清场透射  {d.op.clear:.4%}")
+        self.inspect(0, 0)
+
+    def inspect(self, i, j):
+        d = self.data
+        if not all(0 <= k+d.center < d.op.n for k in (i, j)):
+            self.detail.setText("超出离散频谱范围")
+            return
+        f = np.array([i, j]) / d.op.size
+        rho = np.hypot(*(np.array([i, j])/d.op.F + self.source))
+        before = d.power[j+d.center, i+d.center]
+        r, k = j+d.h, i+d.h
+        after, avg = ((a[r, k] for a in (self.current, d.average))
+                      if max(abs(i), abs(j)) <= d.h else (0., 0.))
+        self.detail.setText(f"频点 ({i}, {j})    f ({f[0]:.5g}, {f[1]:.5g}) (1/nm)    ρ {rho:.5g}"
+                            f"     入瞳前 {before:.5g}     当前点出瞳 {after:.5g}     全源 {avg:.5g}")
+
+
+_windows = set()
+
+
+def show_orders(parent, c, mask):
+    """非模态查看曝光快照。关闭时释放频谱缓存。"""
+    window = OrdersDialog(parent, c, mask)
+    window.setAttribute(Qt.WA_DeleteOnClose)
+    _windows.add(window)
+    window.destroyed.connect(lambda: _windows.discard(window))
+    window.show()
+    return window

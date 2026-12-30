@@ -1,0 +1,163 @@
+"""晶圆侧二值振幅版图。中心点采样，无抗锯齿，亚像素图形可能消失。
+layout 为矢量列表，或 {"shapes":列表,"ink":pack_ink(...)返回值}。
+矩形 [x,y,w,h]，可追加 ellipse、triangle；多边形 {"points":[[x,y],...]}。
+位图按物理尺寸保留，超出视场裁切；所有图元取并集。
+"""
+import base64
+import math
+import numpy as np
+
+
+def number(value, positive=False):
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("版图参数需为有限数值") from None
+    if not math.isfinite(x) or (positive and x <= 0):
+        raise ValueError("尺寸必须为正，坐标必须有限")
+    return x
+
+
+def integer(value, limit):
+    x = number(value, True)
+    if x > limit or not x.is_integer():
+        raise ValueError(f"需要 1 至 {limit} 的整数")
+    return int(x)
+
+
+def grid(c):
+    n = integer(c.get("n", 256), 4096)
+    size = number(c.get("size", 256), True)
+    if size / n == 0:
+        raise ValueError("视场太小")
+    return (np.arange(n) - (n - 1)/2) * (size/n), size
+
+
+def pack_ink(bits, size):
+    bits = np.asarray(bits, bool)
+    n = len(bits)
+    if bits.shape != (n, n):
+        raise ValueError("位图需为方阵")
+    return dict(n=integer(n, 4096), size=number(size, True),
+                data=base64.b64encode(np.packbits(bits)).decode("ascii"))
+
+
+def unpack_ink(layer, axis):
+    out = np.zeros((len(axis), len(axis)), bool)
+    if layer is None:
+        return out
+    try:
+        m = integer(layer["n"], 4096)
+        size = number(layer["size"], True)
+        data = layer["data"]
+        length = (m*m+7)//8
+        if len(data) != 4*((length+2)//3):
+            raise ValueError
+        raw = base64.b64decode(data, validate=True)
+        if len(raw) != length:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("位图层格式错误") from None
+    bits = np.unpackbits(np.frombuffer(raw, np.uint8), count=m*m).reshape(m,m)
+    valid = np.flatnonzero((axis >= -size/2) & (axis < size/2))
+    idx = np.floor((axis[valid]/size + .5)*m).astype(int).clip(0,m-1)
+    out[np.ix_(valid, valid)] = bits[np.ix_(idx, idx)]
+    return out
+
+
+def normalize(row):
+    if isinstance(row, dict):
+        pts = row.get("points")
+        if not isinstance(pts, (tuple,list)) or not 3 <= len(pts) <= 4096:
+            raise ValueError("多边形需 3 至 4096 个顶点")
+        if any(not isinstance(p,(tuple,list)) or len(p)!=2 for p in pts):
+            raise ValueError("顶点需为 [x,y]")
+        return {"points":[[number(x),number(y)] for x,y in pts]}
+    if not isinstance(row,(list,tuple)) or len(row) not in (4,5):
+        raise ValueError("图形需为 [中心X,中心Y,宽,高,可选类型]")
+    x,y,w,h = row[:4]
+    kind = row[4] if len(row)==5 else "rect"
+    if kind not in ("rect","ellipse","triangle"):
+        raise ValueError("未知图形类型")
+    return [number(x),number(y),number(w,True),number(h,True),kind]
+
+
+def layers(c, axis):
+    data = c.get("layout", [])
+    if isinstance(data, list):
+        data = {"shapes":data}
+    if not isinstance(data,dict) or not isinstance(data.get("shapes",[]),list):
+        raise ValueError("自绘版图格式错误")
+    return [normalize(r) for r in data.get("shapes",[])], unpack_ink(data.get("ink"),axis)
+
+
+def standard(c):
+    kind = c.get("pattern","HV")
+    size = number(c.get("size",256),True)
+    cd = number(c.get("cd",20),True)
+    gap = number(c.get("gap",24))
+    count = integer(c.get("count",3),4096)
+    length = number(c.get("length",110),True) if kind!="dot" else cd
+    if kind not in ("H","V","HV","dot") or gap < 0:
+        raise ValueError("版图类型无效或间隔为负")
+    span = cd*count + gap*(count-1)
+    if kind=="HV" and (length > size*.45 or span > size*.46):
+        raise ValueError(f"HV 超限：H 长度应 ≤ {size*.45:g} nm，V 组总宽应 ≤ {size*.46:g} nm（当前 {span:g} nm）")
+    if max(span,length)>size:
+        raise ValueError("图案超出视场，请增大边长或缩小图案")
+    centers = [(i-(count-1)/2)*(cd+gap) for i in range(count)]
+    if kind=="dot":
+        if count>256:
+            raise ValueError("圆点阵列每边最多 256 个")
+        return [[x,y,cd,cd,"ellipse"] for y in centers for x in centers]
+    shift = size/4 if kind=="HV" else 0
+    rows = []
+    if "H" in kind:
+        rows.extend([ -shift,y,length,cd,"rect"] for y in centers)
+    if "V" in kind:
+        rows.extend([shift+x,0,cd,length,"rect"] for x in centers)
+    return rows
+
+
+def paint(out, axis, row):
+    """矩形左闭右开、下闭上开；多边形采用奇偶填充。"""
+    if isinstance(row,dict):
+        pts = np.asarray(row["points"])
+        x,y = pts.T
+        u,v = np.roll(pts,-1,axis=0).T
+        lo,hi = axis.searchsorted([y.min(),y.max()])
+        for i in range(lo,hi):
+            a = axis[i]
+            k = (y>a)!=(v>a)
+            cross = x[k]+(a-y[k])/(v[k]-y[k])*(u[k]-x[k])
+            for l,r in axis.searchsorted(np.sort(cross)).reshape(-1,2):
+                out[i,l:r] = 1
+        return
+    x,y,w,h,kind = row
+    b,t = axis.searchsorted([y-h/2,y+h/2])
+    l,r = axis.searchsorted([x-w/2,x+w/2])
+    if kind != "rect":
+        t = axis.searchsorted(y+h/2, side="right")
+        r = axis.searchsorted(x+w/2, side="right")
+    if b==t or l==r:
+        return
+    region = out[b:t,l:r]
+    if kind=="rect":
+        region[:] = 1
+    else:
+        dy = (axis[b:t,None]-y)/h*2
+        dx = (axis[l:r]-x)/w*2
+        inside = dx*dx+dy*dy <= 1 if kind=="ellipse" else abs(dx) <= (1-dy)/2
+        region[inside] = 1
+
+
+def raster(c):
+    axis,_ = grid(c)
+    if c.get("pattern","HV")=="custom":
+        rows, out = layers(c,axis)
+    else:
+        rows = standard(c)
+        out = np.zeros((len(axis),len(axis)),bool)
+    for row in rows:
+        paint(out,axis,row)
+    return out.astype(np.float64)

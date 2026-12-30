@@ -1,0 +1,8 @@
+﻿.deps/
+.builddeps/
+tmp/
+dist/
+__pycache__/
+*.pyc
+.venv/
+build/

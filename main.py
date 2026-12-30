@@ -1,0 +1,522 @@
+"""计算光刻工具 · desktop entry point."""
+from pathlib import Path
+import os,sys,json,csv,copy,time,traceback,threading,importlib
+ROOT=Path(__file__).resolve().parent
+if not getattr(sys,'frozen',False): sys.path.insert(0,str(ROOT/'.deps'))
+if '--smoke-test' in sys.argv: os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+from PySide6 import QtWidgets as W, QtGui as G, QtCore as C
+from PySide6.QtCore import Qt
+import numpy as np
+import layout,source,zernike,config,process,resist,optimize,optics
+from viewer import Viewer
+from analysis_ui import Analysis
+from optimization_ui import Comparison
+
+STYLE="""
+QWidget {font-size:13px;color:#19334a}
+QMainWindow, QWidget#base, QDialog {background:#edf2f6}
+QFrame#bar{background:#112d43;border:0}
+#bar QLabel {color:#f0f8ff}
+QLabel#brand{font-size:19px;font-weight:700}
+#bar QPushButton{border:1px solid #426077;background:#203f56;color:white;padding:6px 12px}
+#bar QPushButton:hover{background:#346181}
+QPushButton {background:#fff;color:#173e56;border:1px solid #c3d2de;padding:6px 10px;border-radius:5px}
+QPushButton:hover{background:#e3f6f3;border-color:#28a397}
+QPushButton:pressed{background:#bde7e4}
+QPushButton:disabled{color:#95a4af;background:#edf2f5;border-color:#dfe6ed}
+QPushButton#primary {background:#007e77;color:white;font-weight:700;border:0;padding:9px 15px}
+QPushButton#primary:hover{background:#006863}
+QPushButton#primary:disabled{background:#8aa7ae}
+QPushButton#textButton{border:0;color:#00766e;padding:4px 6px;background:transparent}
+QPushButton#textButton:hover{background:#dcf0ef}
+QFrame#panel,QTableWidget,QScrollArea#left{background:white;border:1px solid #d6e1ea;border-radius:7px}
+QScrollArea{border:0}
+QWidget#fields{background:white}
+QLabel#caption{font-size:14px;font-weight:600;color:#153f54}
+QLabel#muted{color:#536e82;font-size:12px}
+QLabel#kpi{font-weight:600;color:#123650;font-size:19px}
+QLabel#alert{color:#965500;background:#fff3d9;padding:5px;border-radius:4px}
+QToolButton#group{text-align:left;color:#164860;background:#edf5f7;padding:7px;font-weight:bold;border:0;border-radius:4px}
+QToolButton#group:hover{background:#d8eeed}
+QComboBox,QLineEdit,QSpinBox,QDoubleSpinBox {background:#fff;border:1px solid #c6d4df;padding:4px;border-radius:4px;min-height:18px}
+QSpinBox,QDoubleSpinBox,QLineEdit {font-family:Segoe UI;}
+QComboBox:focus,QLineEdit:focus,QSpinBox:focus,QDoubleSpinBox:focus{border:1px solid #00887f}
+QComboBox:disabled,QSpinBox:disabled,QDoubleSpinBox:disabled{color:#8da0b1;background:#f1f4f6}
+QTabWidget::pane{border:0}
+QTabBar::tab{background:#dae5ed;padding:8px 16px;color:#48647a;margin-right:3px;border-top-left-radius:5px;border-top-right-radius:5px}
+QTabBar::tab:selected{background:#153f56;color:white}
+QTabBar::tab:disabled{color:#89a0b3}
+QHeaderView::section{background:#e8f1f6;color:#365269;border:0;padding:6px}
+QTableWidget{gridline-color:#edf1f5;alternate-background-color:#f5f9fc}
+QProgressBar{border:0;border-radius:3px;background:#d3e1ea;max-height:7px}
+QProgressBar::chunk{background:#00a297;border-radius:3px}
+QSplitter::handle{background:transparent}
+QToolTip{color:#163848;background:#fff;border:1px solid #91adc0;padding:4px}
+"""
+def button(title,cb,name=''):
+    b=W.QPushButton(title);b.setObjectName(name);b.setCursor(Qt.PointingHandCursor)
+    b.clicked.connect(lambda checked=False:cb())
+    return b
+def label(title,name=''):
+    w=W.QLabel(title);w.setObjectName(name);return w
+def line(owner,margin=0,vertical=False):
+    row=(W.QVBoxLayout if vertical else W.QHBoxLayout)(owner)
+    row.setContentsMargins(margin,margin,margin,margin);row.setSpacing(8)
+    return row
+def dump(obj):
+    return json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False,default=lambda a:a.tolist())
+def calculate(c,kind,notify,stop):
+    started=time.perf_counter()
+    goal=layout.raster(c)
+    if not np.any(goal):raise ValueError('空版图。请先在 CAD 中绘制，或选择标准图案。')
+    actual=goal
+    opt=None
+    cfg=copy.deepcopy(c)
+    if kind=='opt':
+        if not any(c[k] for k in ('smo_on','opc_on','sraf_on')):raise ValueError('请在联合优化中至少选中一个算法。')
+        opt=optimize.run(c,goal,lambda f,t:notify(.68*f,t),stop)
+        actual=opt['mask']
+        cfg.update(source='custom',source_points=opt['source_points'])
+        if stop():raise InterruptedError()
+        opt['baseline']=optics.Optics(c,goal,cancel=stop).image(c['focus'])
+        opt['after_image']=optics.Optics(cfg,actual,cancel=stop).image(c['focus'])
+    if kind=='single':
+        cfg.update(focus_span=0.,focus_steps=1,dose_mode='fixed')
+    offset=.68 if opt is not None else 0
+    result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal)
+    if stop():raise InterruptedError()
+    return dict(original=c,c=cfg,result=result,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
+
+class Worker(C.QThread):
+    tick=C.Signal(float,str)
+    def __init__(self,c,kind,parent):
+        super().__init__(parent);self.c=c;self.kind=kind;self.stop=threading.Event();self.error=None;self.output=None
+    def run(self):
+        try:self.output=calculate(self.c,self.kind,self.tick.emit,self.stop.is_set)
+        except InterruptedError:pass
+        except Exception:self.error=traceback.format_exc()
+
+class NoWheel:
+    def wheelEvent(self,e):e.ignore()
+class Combo(NoWheel,W.QComboBox):pass
+class Int(NoWheel,W.QSpinBox):pass
+class Real(NoWheel,W.QDoubleSpinBox):pass
+
+class Settings(W.QScrollArea):
+    changed=C.Signal()
+    def __init__(self,window):
+        super().__init__();self.setObjectName('left');self.host=window
+        self.setWidgetResizable(True);self.setMinimumWidth(317);self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.params={};self.items={};self.sections=[]
+        self.filling=True
+        box=W.QWidget();box.setObjectName('fields');self.setWidget(box);v=line(box,9,True)
+        v.addWidget(label('模型配置','caption'))
+        tools=W.QGridLayout()
+        for j,(t,key) in enumerate([('版图 CAD','cad_ui'),('照明瞳','source_ui'),('波像差 Z64','wave_ui'),('机台数据','machine_ui')]):
+            tools.addWidget(button(t,lambda k=key:window.editor(k)),j//2,j%2)
+        v.addLayout(tools)
+        grid=W.QGridLayout();v.addLayout(grid)
+        self.switches={}
+        for j,(title,fields) in enumerate(config.groups):
+            fold=W.QToolButton();fold.setObjectName('group');fold.setText('  '+title);fold.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            fold.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Fixed);fold.setCheckable(True)
+            v.addWidget(fold)
+            panel=W.QWidget();form=W.QFormLayout(panel);form.setContentsMargins(4,1,4,3);form.setVerticalSpacing(5)
+            form.setFieldGrowthPolicy(W.QFormLayout.AllNonFixedFieldsGrow)
+            for key,desc,d,*p in fields:
+                if isinstance(d,bool):
+                    w=W.QCheckBox(desc);w.toggled.connect(self.touch)
+                    if j==6:form.addRow(w)
+                    else:
+                        idx=len(self.switches);self.switches[key]=w
+                        w.setToolTip(desc);w.setText(dict(aberration_on='波像差',scan_on='狭缝积分',jitter_on='运动抖动',mask3d_on='掩模阴影',apo_on='切趾',pupil_on='实测瞳面',flare_on='杂散光',oob_on='带外背景',resist_on='光刻胶响应',stochastic_on='光子抽样')[key])
+                        grid.addWidget(w,idx//2,idx%2)
+                else:
+                    if isinstance(p[0],dict):
+                        w=Combo()
+                        for value,text in p[0].items():w.addItem(text,value)
+                        w.currentIndexChanged.connect(self.touch)
+                        w.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+                    else:
+                        w=Int() if type(d)==int else Real()
+                        if type(d)!=int:
+                            w.setDecimals(4 if p[0]<.1 else 3);w.setSingleStep(.01 if p[1]<=10 else 1)
+                        w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
+                    w.setMinimumWidth(110);form.addRow(desc,w)
+                self.items[key]=w;w.setObjectName(key)
+
+            v.addWidget(panel)
+            def toggle(on,w=panel,b=fold):
+                w.setVisible(on);b.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+            fold.toggled.connect(toggle);fold.setChecked(j<2);toggle(j<2)
+            self.sections.append((fold,panel))
+            if j==6:
+                v.insertWidget(3,fold);v.insertWidget(4,panel)
+        v.addStretch()
+        self.load(config.defaults())
+    def expand(self,i):
+        fold,panel=self.sections[i];fold.setChecked(True)
+        C.QTimer.singleShot(25,lambda:self.ensureWidgetVisible(panel,5,20))
+    def touch(self,*args):
+        if self.filling:return
+        self.sync();self.changed.emit()
+    def sync(self):
+        current=self.get()
+        for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'smo_on':['smo_expand'],'stochastic_on':['seed','absorption']}.items():
+            for item in items:self.items[item].setEnabled(current[k])
+        for item in ['dose_min','dose_max']:self.items[item].setEnabled(current['dose_mode']=='range')
+        self.items['dose_steps'].setEnabled(current['dose_mode']!='fixed')
+        for item in ['gap','count','length']:self.items[item].setEnabled(current['pattern']!='custom' and not (item=='length' and current['pattern']=='dot'))
+        self.items['target'].setEnabled(current['pattern']=='HV')
+        for item in ['outer','inner','pole','radius','source_count']:
+            mode=current['source']
+            self.items[item].setEnabled(mode not in ('custom','point') and (item=='source_count' or (item=='inner' and mode=='ring') or (item=='outer' and mode in ('disk','ring')) or (item in ('pole','radius') and mode not in ('disk','ring'))))
+    def load(self,c):
+        c=config.validate(c);self.filling=True;self.params=copy.deepcopy(c)
+        for k,w in self.items.items():
+            v=c[k]
+            if isinstance(w,Combo):w.setCurrentIndex(w.findData(v))
+            elif isinstance(w,W.QCheckBox):w.setChecked(v)
+            else:w.setValue(v)
+        self.filling=False;self.touch()
+    def get(self):
+        c=dict(self.params)
+        for k,w in self.items.items():
+            c[k]=w.currentData() if isinstance(w,Combo) else w.isChecked() if isinstance(w,W.QCheckBox) else w.value()
+        return c
+
+class Window(W.QMainWindow):
+    def __init__(self):
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.1');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
+        base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
+        top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
+        icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.1'));bar.addStretch()
+        for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
+            bar.addWidget(button(t,f))
+        outer.addWidget(top)
+        self.nav=W.QTabBar();self.nav.setExpanding(True)
+        for t in ('曝光成像','光源与掩模优化','扫描曝光'):self.nav.addTab(t)
+        self.nav.setStyleSheet('QTabBar::tab{font-size:15px;font-weight:bold;padding:9px;background:#dbe5ee;color:#314e62}QTabBar::tab:selected{background:#fff;color:#00766f;border-bottom:3px solid #008c81}')
+        outer.addWidget(self.nav)
+        self.pages=W.QStackedWidget();outer.addWidget(self.pages,1)
+        frame=W.QWidget();row=line(frame,9);self.pages.addWidget(frame)
+        self.scanTabs=W.QTabWidget();self.pages.addWidget(self.scanTabs)
+        self.mode=-1;self.results={};self.plan=self.wafer=None
+        self.logs=W.QPlainTextEdit();self.logs.setReadOnly(True);self.logs.setMaximumBlockCount(10000)
+        self.logs.setStyleSheet('background:#112d43;color:#d0eee9;padding:5px')
+        self.dock=W.QDockWidget('计算日志',self);self.dock.setWidget(self.logs)
+        self.dock.setFeatures(W.QDockWidget.DockWidgetClosable|W.QDockWidget.DockWidgetFloatable)
+        self.addDockWidget(Qt.BottomDockWidgetArea,self.dock);self.dock.hide()
+        bar.addWidget(button('计算日志',lambda:self.dock.setVisible(not self.dock.isVisible())))
+        bar.addWidget(button('保存日志',self.save_log))
+        self.export_btn=next(x for x in top.findChildren(W.QPushButton) if x.text()=='导出结果')
+        splitter=W.QSplitter();row.addWidget(splitter)
+        self.settings=Settings(self);splitter.addWidget(self.settings);self.settings.changed.connect(self.mark)
+        right=W.QWidget();panel=line(right,0,True);splitter.addWidget(right)
+        splitter.setChildrenCollapsible(False);splitter.setSizes([337,1080]);splitter.setStretchFactor(1,1)
+        quick=W.QHBoxLayout()
+        self.editables=[]
+        for t,f in [('示例配置',self.example),('理想光路',self.ideal)]:
+            btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
+        quick.addStretch()
+        self.gridlabel=label('','muted');quick.addWidget(self.gridlabel)
+        panel.addLayout(quick)
+        stats=W.QFrame();stats.setObjectName('panel');h=line(stats,10)
+        self.values=[]
+        for field in ['离焦  / nm','剂量  / mJ·cm⁻²','关键 CD  / nm','EPE  / nm','DOF  / nm','公差判定']:
+            v=W.QVBoxLayout();v.setSpacing(2);v.addWidget(label(field,'muted'));x=label('—','kpi');v.addWidget(x);h.addLayout(v,1);self.values.append(x)
+        panel.addWidget(stats)
+        self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
+        self.view=Viewer();self.tabs.addTab(self.view,'成像与计量')
+        self.analysis=Analysis();self.tabs.addTab(self.analysis,'焦面 × 剂量')
+        self.analysis.selected.connect(self.pick)
+        self.comparison=Comparison();self.tabs.addTab(self.comparison,'优化前后对照')
+        self.tabs.setTabEnabled(2,False)
+        self.summary=label('尚未计算','muted');self.summary.setWordWrap(True);panel.addWidget(self.summary)
+        self.sliders=[]
+        self.browse=W.QFrame();self.browse.setObjectName('panel');b=line(self.browse,9)
+        for title in ('离焦','剂量'):
+            b.addWidget(label(title))
+            slider=W.QSlider(Qt.Horizontal);slider.valueChanged.connect(self.draw);self.sliders.append(slider)
+            b.addWidget(slider,1)
+        b.addWidget(button('返回最优点',self.best));b.addWidget(button('采用当前点',self.apply_point))
+        self.browse.setEnabled(False);panel.addWidget(self.browse)
+        tools=W.QHBoxLayout();panel.addLayout(tools)
+        for t,cb in [('衍射级次',self.orders),('光子统计',self.stats),('收敛检查',lambda:self.editor('fidelity')),('编辑优化版图',self.edit_result)]:
+            btn=button(t,cb);tools.addWidget(btn);self.editables.append(btn)
+        self.use=btn;btn.setEnabled(False);tools.addStretch()
+        self.opt=button('运行联合优化',lambda:self.start('opt'),'primary')
+        run=W.QFrame();run.setObjectName('panel');runrow=line(run,8)
+        v=W.QVBoxLayout();self.status=label('就绪');self.status.setWordWrap(True);v.addWidget(self.status)
+        self.progress=W.QProgressBar();self.progress.setTextVisible(False);self.progress.setMaximum(1000);v.addWidget(self.progress)
+        runrow.addLayout(v,1);panel.addWidget(run)
+        self.stop=button('取消',self.interrupt);self.stop.setEnabled(False);runrow.addWidget(self.stop)
+        self.once=button('单点曝光',lambda:self.start('single'));runrow.addWidget(self.once)
+        self.run=button('运行扫焦',lambda:self.start('process'),'primary');runrow.addWidget(self.run)
+        runrow.addWidget(self.opt)
+        self.empty=label('','caption');self.empty.setAlignment(Qt.AlignCenter);self.empty.setWordWrap(True)
+        panel.insertWidget(panel.indexOf(self.tabs),self.empty,1)
+        self.stats_box=stats
+        self.nav.currentChanged.connect(self.switch)
+        self.scanTabs.currentChanged.connect(self.sync_scan)
+        self.switch(0);self.mark()
+    def log(self,t):
+        self.logs.appendPlainText(time.strftime('%H:%M:%S')+'   '+str(t))
+    def save_log(self):
+        f,_=W.QFileDialog.getSaveFileName(self,'保存计算日志','计算日志.txt','文本 (*.txt)')
+        if f:
+            try:Path(f).write_text(self.logs.toPlainText(),'utf8')
+            except Exception as e:self.error(e)
+    def capture_scan(self):
+        if self.plan:
+            p=self.plan.config()['scan12c']
+            p['focus_step']=self.wafer.step.value()
+            self.settings.params['scan12c']=p
+    def sync_scan(self,index):
+        if index==1 and self.wafer:
+            self.capture_scan()
+            self.wafer.base=copy.deepcopy(self.settings.get());self.wafer.settings_changed()
+    def scan_busy(self):
+        return self.wafer is not None and self.wafer.job is not None
+    def switch(self,i):
+        if self.worker or self.scan_busy():
+            with C.QSignalBlocker(self.nav):self.nav.setCurrentIndex(self.mode)
+            return
+        if self.mode==2:self.capture_scan()
+        elif self.mode>=0:self.results[self.mode]=(self.record,self.stale)
+        self.mode=i;self.export_btn.setVisible(i!=2)
+        if i==2:
+            import scan_ui,wafer_ui
+            c=self.settings.get()
+            if self.plan is None:
+                self.plan=scan_ui.Editor(self.scanTabs,c).embed(self.log)
+                self.plan.initial_preview=False
+                self.plan.summary.setMaximumHeight(70)
+                self.plan.summary.setText('配置场布局、调平方式及面形后，点击左下方计算扫描规划。')
+                self.wafer=wafer_ui.Editor(self.scanTabs,c).embed(self.log)
+                for page,title in [(self.plan,'轨迹规划与调焦调平'),(self.wafer,'晶圆曝光与计量')]:
+                    scroll=W.QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(page)
+                    self.scanTabs.addTab(scroll,title)
+            self.plan.base=copy.deepcopy(c)
+            self.sync_scan(1);self.pages.setCurrentIndex(1)
+            return
+        self.pages.setCurrentIndex(0)
+        for w in (self.opt,self.use,self.settings.sections[6][0]):w.setVisible(i==1)
+        self.settings.sections[6][0].setChecked(i==1)
+        self.settings.verticalScrollBar().setValue(0)
+        for w in (self.once,self.run):w.setVisible(i==0)
+        self.tabs.setTabVisible(2,i==1)
+        self.record,old=self.results.get(i,(None,False))
+        self.display(bool(self.record));self.enable(True)
+        if self.record:
+            self.present(self.record)
+            if old:self.mark()
+        else:
+            self.status.setText('就绪');self.progress.setValue(0)
+            self.empty.setText('选择版图和照明，运行扫焦或单点曝光' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
+    def display(self,ready):
+        self.empty.setVisible(not ready)
+        for w in (self.tabs,self.stats_box,self.summary,self.browse):w.setVisible(ready)
+    def mark(self):
+        for k,(rec,_) in self.results.items():self.results[k]=(rec,True)
+        c=self.settings.get()
+        self.gridlabel.setText(f"{c['n']}²   ·   {c['size']/c['n']:.3g} nm/px")
+        if self.record is not None:
+            self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
+    def example(self):self.settings.load(config.defaults());self.reset_scan()
+    def ideal(self):
+        c=self.settings.get()
+        for key in ['mask3d_on','pupil_on','apo_on','flare_on','oob_on','stochastic_on','scan_on','aberration_on','jitter_on','resist_on']:c[key]=False
+        c.update(focus=0.,polarization='scalar');self.settings.load(c)
+    def error(self,e):
+        msg=W.QMessageBox(self);msg.setWindowTitle('请检查输入或配置');msg.setIcon(W.QMessageBox.Warning)
+        text=str(e).strip();msg.setText(text.splitlines()[-1] if text else '任务未完成')
+        if '\n' in text:msg.setDetailedText(text)
+        msg.exec()
+    def open(self):
+        if self.worker or self.scan_busy():return
+        f,_=W.QFileDialog.getOpenFileName(self,'载入配置','','配置 (*.json)')
+        if f:
+            try:
+                if Path(f).stat().st_size>256*1024**2:raise ValueError('配置超过 256 MB，请分开导入数据')
+                self.settings.load(json.loads(Path(f).read_text('utf-8-sig')))
+                self.reset_scan()
+            except Exception as e:self.error(e)
+    def reset_scan(self):
+        while self.scanTabs.count():
+            page=self.scanTabs.widget(0);self.scanTabs.removeTab(0);page.deleteLater()
+        self.plan=self.wafer=None
+        if self.mode==2:self.switch(2)
+    def save(self):
+        if self.mode==2:self.capture_scan()
+        f,_=W.QFileDialog.getSaveFileName(self,'保存当前配置','曝光配置.json','配置 (*.json)')
+        if f:
+            try:Path(f).write_text(dump(self.settings.get()),'utf-8')
+            except Exception as e:self.error(e)
+    def editor(self,module,config_in=None):
+        if self.worker:return
+        try:
+            obj=importlib.import_module(module)
+            out=obj.edit(self,copy.deepcopy(config_in or self.settings.get()))
+            if isinstance(out,dict):self.settings.load(out)
+        except Exception:self.error(traceback.format_exc())
+    def edit_result(self):
+        r=self.record
+        if r is None or not r['opt']:return
+        c=dict(r['c'],layout={'ink':layout.pack_ink(r['mask']>=.5,r['c']['size'])},pattern='custom')
+        self.editor('cad_ui',c)
+    def stats(self):
+        if not self.record:return self.error('请先运行一次曝光。')
+        import metrology_ui
+        r=self.record
+        metrology_ui.show_stats(self,r['c'],r['goal'],self.current_img,self.current_dose)
+    def orders(self):
+        import orders_ui
+        try:
+            if self.record and not self.stale:c=self.record['c'];m=self.record['mask']
+            else:c=self.settings.get();m=layout.raster(c)
+            orders_ui.show_orders(self,c,m)
+        except Exception as e:self.error(e)
+    def apply_point(self):
+        c=self.settings.get();c.update(dose=self.current_dose,focus=self.current_focus)
+        self.settings.load(c)
+    def help(self):
+        dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
+        t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
+        for name,file in [('使用说明','README.md'),('模型与计量','HANDBOOK.md'),('参考资料','references.md')]:
+            view=W.QTextBrowser();view.setOpenExternalLinks(True);view.document().setDocumentMargin(22)
+            view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
+        dlg.exec();dlg.deleteLater()
+    def enable(self,on):
+        for w in [self.settings,self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
+        self.nav.setEnabled(on);self.stop.setEnabled(not on)
+        self.browse.setEnabled(on and self.record is not None)
+        self.use.setEnabled(bool(on and self.record and self.record['opt']))
+    def start(self,kind):
+        if self.worker:return
+        try:c=config.validate(self.settings.get())
+        except Exception as e:return self.error(e)
+        self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
+        self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {c['source']}")
+        self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
+        self.enable(False);self.progress.setValue(0);self.status.setText('准备曝光计算…')
+        w=self.worker=Worker(c,kind,self)
+        w.tick.connect(self.progress_update);w.finished.connect(self.complete);w.start()
+    def progress_update(self,f,t):self.log(f"{100*f:5.1f}%  {t}");self.progress.setValue(round(f*1000));self.status.setText(t)
+    def interrupt(self):
+        if self.worker:self.worker.stop.set();self.status.setText('正在安全取消…')
+    def complete(self):
+        w=self.worker;self.worker=None
+        try:
+            if w.error:
+                self.status.setText('未完成，保留上次结果');self.error(w.error)
+            elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
+            else:self.present(w.output)
+        except Exception:self.error(traceback.format_exc())
+        finally:self.log(w.error or self.status.text());self.enable(True);w.deleteLater()
+    def present(self,record):
+        self.display(True);self.record=record;self.stale=False
+        c=record['c'];r=record['result'];opt=record['opt']
+        self.tabs.setTabEnabled(2,opt is not None)
+        self.tabs.setTabEnabled(1,record['kind']!='single')
+        if record['kind']!='single':self.analysis.set_result(c,record['goal'],r)
+        for slider,axis in zip(self.sliders,['focus','dose']):
+            slider.blockSignals(True);slider.setRange(0,len(r[axis])-1);slider.blockSignals(False)
+        self.best()
+        if opt is not None:
+            base=opt['baseline'];f=c['focus'];d=c['dose']
+            after=opt['after_image']
+            a,b=[resist.develop(dict(c,stochastic_on=False),im,d) for im in (base,after)]
+            self.comparison.set_result(record['original'],record['goal'],opt,base,after,a,b)
+            self.tabs.setCurrentIndex(2)
+        else:self.tabs.setCurrentIndex(0)
+        self.progress.setValue(1000)
+        state='已完成' if r['found'] else '无可测轮廓，请检查阈值或版图'
+        self.status.setText(f"{state}   ·   {record['seconds']:.2f} s    |    {len(r['focus'])} 焦面 × {len(r['dose'])} 剂量")
+        self.enable(True)
+    def pick(self,i,j):
+        for w,v in zip(self.sliders,[i,j]):
+            w.blockSignals(True);w.setValue(v);w.blockSignals(False)
+        self.tabs.setCurrentIndex(0);self.draw()
+    def best(self):
+        if self.record:self.pick(*self.record['result']['best'])
+    def draw(self,*args):
+        if not self.record:return
+        rec=self.record;c=rec['c'];r=rec['result'];i,j=[w.value() for w in self.sliders]
+        self.current_img=im=r['images'][i];self.current_dose=d=float(r['dose'][j]);self.current_focus=f=float(r['focus'][i])
+        dev,v,by=process.evaluate(c,im,d,rec['goal'],stochastic=c['stochastic_on'])
+        self.dev=dev
+        self.view.update_data(c,rec['mask'],rec['goal'],im,dev,by)
+        def num(x):return f'{x:.3f}' if x is not None and np.isfinite(x) else '—'
+        dof=('≥ ' if r['clipped'] else '')+num(r['dof']) if len(r['focus'])>1 and r['limits'] else '—'
+        for w,t in zip(self.values,[f'{f:+.3f}',f'{d:.3f}',num(v['cd']),num(v['epe']),dof,'合格' if v['passed'] else '超差' if v['valid'] else '失效']):w.setText(t)
+        self.values[-1].setStyleSheet('color:'+('#00776e' if v['passed'] else '#ba490c'))
+        a,b=r['best']
+        msg=(f"最佳采样点   {r['focus'][a]:+.2f} nm   /   {r['dose'][b]:.3f} mJ/cm²" if r['found'] else '无可测点') if rec['kind']!='single' else '单点曝光'
+        self.summary.setText(msg+'    ·    '+('单次随机显示，窗口按无噪声计算' if c['stochastic_on'] else 'DOF 取最佳剂量下的连续合格区间')+'    ·    '+('自绘按 EPE 判定' if c['pattern']=='custom' else f"CD 公差 ±{100*c['tolerance']:.1f}%"))
+    def closeEvent(self,event):
+        if self.scan_busy():
+            self.wafer.stop();event.ignore();return
+        if self.worker:
+            self.interrupt();event.ignore();return
+        event.accept()
+
+    def export(self):
+        if not self.record:return self.error('请先运行一次曝光。')
+        dest=W.QFileDialog.getExistingDirectory(self,'选择目录，将创建独立结果文件夹')
+        if not dest:return
+        try:
+            p=Path(dest)/time.strftime('Litho_%Y%m%d_%H%M%S');p.mkdir()
+            a=self.record;r=a['result']
+            (p/'settings.json').write_text(dump(a['original']),'utf8')
+            (p/'exposure.json').write_text(dump(a['c']),'utf8')
+            np.savez_compressed(p/'arrays.npz',mask=a['mask'],goal=a['goal'],images=r['images'],focus_nm=r['focus'],dose=r['dose'],selected_nm=self.current_focus,selected_dose=self.current_dose,**self.dev)
+            with (p/'window.csv').open('w',newline='',encoding='utf-8-sig') as file:
+                writer=csv.writer(file);names=('cd','ler','lwr','epe','passed')
+                writer.writerow(['focus_nm','dose_mJ_cm2',*names,'best'])
+                for i,f in enumerate(r['focus']):
+                    for j,d in enumerate(r['dose']):writer.writerow([f,d,*[r[k][i,j] for k in names],(i,j)==r['best']])
+            if a['opt']:
+                (p/'optimization.json').write_text(dump(a['opt']['history']),'utf8')
+                (p/'optimized_layout.json').write_text(dump(dict(a['c'],pattern='custom',layout={'ink':layout.pack_ink(a['mask']>.5,a['c']['size'])})),'utf8')
+            self.grab().save(str(p/'overview.png'));self.status.setText('结果已保存到 '+str(p))
+        except Exception as e:self.error(e)
+
+def app():
+    q=W.QApplication.instance() or W.QApplication(sys.argv)
+    q.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    q.setFont(G.QFont('Microsoft YaHei UI',10));q.setApplicationName('计算光刻工具');q.setStyle('Fusion');q.setStyleSheet(STYLE)
+    return q
+def smoke(q,w):
+    for module in ('machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','drc_ui','metrology_ui','fidelity','orders_ui'):
+        importlib.import_module(module)
+    for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
+    c=config.defaults()
+    for kind in ['process','opt']:
+        w.nav.setCurrentIndex(int(kind=='opt'))
+        a=calculate(c,kind,lambda *_:None,lambda:False);w.present(a);q.processEvents()
+        assert w.current_img.shape==(256,256) and np.isfinite(w.current_img).all()
+    w.nav.setCurrentIndex(2);w.scanTabs.setCurrentIndex(1);q.processEvents()
+    assert w.wafer and w.plan
+    import scan
+    assert scan.run(dict(c,scan12c={'extent':'single'})) is not None
+    w.close()
+if __name__=='__main__':
+    smoke_mode='--smoke-test' in sys.argv
+    try:
+        q=app();win=Window()
+        if smoke_mode:
+            win.show();smoke(q,win)
+        else:
+            win.showMaximized()
+            C.QTimer.singleShot(250,lambda:win.start('process') if win.mode==0 and not win.record and not win.worker else None)
+            sys.exit(q.exec())
+    except Exception:
+        import tempfile
+        log=Path(tempfile.gettempdir())/'Litho-error.log'
+        log.write_text(traceback.format_exc(),'utf8')
+        if not smoke_mode and W.QApplication.instance():W.QMessageBox.critical(None,'启动失败',str(log))
+        raise
+
