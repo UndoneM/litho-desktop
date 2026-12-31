@@ -434,7 +434,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.90');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.91');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -626,7 +626,7 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.90    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.91    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -928,7 +928,7 @@ class Window(W.QMainWindow):
             elif w.kind=='orders':
                 import orders_ui
                 orders_ui.show_orders(self,*w.c,data=w.output,combined=True)
-                self.status.setText(f"已打开全照明点瞳面图 · {len(w.output.op.beams)} 个照明方向")
+                self.status.setText(f"已打开一维理想线栅 · {len(w.output.op.beams)} 个照明方向")
             elif w.kind=='section':
                 self.record['stack']=w.output
                 self.view.set_stack(*w.output,self.current_focus)
@@ -1205,23 +1205,25 @@ def smoke(q,w):
         q.processEvents()
         if orders_ui._windows:
             od=next(iter(orders_ui._windows))
-            if od.all_orders.result is not None:break
+            if od.strict.result is not None:break
         time.sleep(.005)
-    else:raise AssertionError('全照明点瞳面图未就绪')
+    else:raise AssertionError('一维理想线栅未就绪')
     assert od.tabs.currentIndex()==1 and w.record is a
-    np.testing.assert_allclose(od.all_orders.result['after'].sum()/od.data.op.clear,
-                               od.data.average.sum(),rtol=2e-12)
-    for mode, panel in ((0, od.strict), (2, od.grid)):
+    assert od.reader.currentWidget() is od.strict and od.reader_buttons[0].isChecked()
+    assert od.all_orders.job is None and od.all_orders.result is None
+    for mode, panel in ((1, od.all_orders), (2, od.grid)):
         od.reader_buttons[mode].click()
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             q.processEvents()
-            if panel.result is not None and (mode == 0 or panel.projected is not None):
+            if panel.result is not None and (mode == 1 or panel.projected is not None):
                 break
             time.sleep(.005)
         else:
-            raise AssertionError(panel.status.text())
+            raise AssertionError(od.all_orders.summary.text() if mode == 1 else od.grid.status.text())
         assert od.reader.currentIndex() == mode and w.record is a
+    np.testing.assert_allclose(od.all_orders.result['after'].sum()/od.data.op.clear,
+                               od.data.average.sum(),rtol=2e-12)
     np.testing.assert_allclose(od.grid.result['after'].sum()+od.grid.result['rest_after'],
                                od.all_orders.result['after'].sum(), rtol=2e-12)
     od.close()

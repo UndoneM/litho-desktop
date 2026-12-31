@@ -67,6 +67,10 @@ class DiagonalWindow(unittest.TestCase):
         self.w = OrdersDialog(None, CONFIG, np.eye(128))
         self.addCleanup(self.w.close)
         self.w.show()
+        self.assertIs(self.w.reader.currentWidget(), self.w.strict)
+        self.assertTrue(self.w.reader_buttons[0].isChecked())
+        self.w.reader_buttons[1].click()
+        self.assertIs(self.w.reader.currentWidget(), self.w.tabs)
         self.app.processEvents()
 
     def test_custom_default(self):
@@ -76,6 +80,10 @@ class DiagonalWindow(unittest.TestCase):
             config = dict(CONFIG, **geometry(axis, 8, 12, 3))
             w = OrdersDialog(None, config, np.eye(128))
             self.addCleanup(w.close)
+            self.assertIs(w.reader.currentWidget(), w.strict)
+            self.assertTrue(w.reader_buttons[0].isChecked())
+            w.reader_buttons[1].click()
+            self.assertIs(w.reader.currentWidget(), w.tabs)
             self.assertEqual(w.axis.currentIndex(), axis)
             self.assertEqual(w.all_orders.axis.currentIndex(), axis)
             self.assertEqual((w.pupil.axis, w.map.axis), (axis, axis))

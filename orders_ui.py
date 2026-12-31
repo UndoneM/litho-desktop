@@ -363,10 +363,10 @@ class OrdersDialog(Q.QDialog):
         self.grid = GridPanel(d, c, self)
         for page in (self.strict,self.tabs,self.grid):
             self.reader.addWidget(page)
-        self.reader.setCurrentIndex(1)
-        self.reader_buttons[1].setChecked(True)
+        self.reader.setCurrentWidget(self.strict)
+        self.reader_buttons[0].setChecked(True)
         self.reader_group.idClicked.connect(self.set_reader)
-        self._strict_init = self._grid_init = False
+        self._grid_init = False
         root.addWidget(self.reader, 1)
         single = Q.QWidget()
         self.tabs.addTab(single, "单照明点与频谱")
@@ -456,6 +456,7 @@ class OrdersDialog(Q.QDialog):
         self.beam.setCurrentIndex(1)
         self.all_orders.set_reference(self.axis.currentIndex(), self.pitch.value())
         self.tabs.currentChanged.connect(self._switch_view)
+        self.strict.activate(True)
 
     def set_reader(self, index):
         if index == self.reader.currentIndex():
@@ -463,10 +464,6 @@ class OrdersDialog(Q.QDialog):
         if index not in (0,1,2):
             raise ValueError("未知衍射分析模式")
         current = self.all_orders if self.tabs.currentIndex() == 1 else self
-        if not self._strict_init and index == 0:
-            self._strict_init = True
-            self.strict.axis.setCurrentIndex(current.axis.currentIndex())
-            self.strict.pitch.setValue(current.pitch.value())
         if not self._grid_init and index == 2:
             self._grid_init = True
             self.grid.px.setValue(current.pitch.value())
@@ -475,12 +472,17 @@ class OrdersDialog(Q.QDialog):
         self.reader.setCurrentIndex(index)
         self.strict.activate(index == 0)
         self.grid.activate(index == 2)
+        if index == 1 and self.tabs.currentWidget() is self.all_orders:
+            self.all_orders.activate()
 
     def _switch_view(self, index):
         panel = self.all_orders
         if index == 1:
             panel.set_reference(self.axis.currentIndex(), self.pitch.value())
-            panel.activate()
+            # combined=True preselects the full-source tab behind the grating.
+            # Defer its projection until the band reader is actually opened.
+            if self.reader.currentWidget() is self.tabs:
+                panel.activate()
         else:
             with QSignalBlocker(self.axis), QSignalBlocker(self.pitch):
                 self.axis.setCurrentIndex(panel.axis.currentIndex())

@@ -23,6 +23,10 @@ class SingleOrders(unittest.TestCase):
         self.w = OrdersDialog(None, c, np.eye(128))
         self.addCleanup(self.w.close)
         self.w.show()
+        self.assertIs(self.w.reader.currentWidget(), self.w.strict)
+        self.assertTrue(self.w.reader_buttons[0].isChecked())
+        self.w.reader_buttons[1].click()
+        self.assertIs(self.w.reader.currentWidget(), self.w.tabs)
         self.app.processEvents()
         self.plot = self.w.pupil
 

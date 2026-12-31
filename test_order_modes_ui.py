@@ -29,7 +29,6 @@ class OrderModesUI(unittest.TestCase):
         self.w = orders_ui.show_orders(None, c, self.mask, combined=True)
         self.addCleanup(self.close_dialog)
         self.s, self.g = self.w.strict, self.w.grid
-        self.wait(lambda: self.w.all_orders.result is not None)
 
     def wait(self, ready):
         deadline = time.monotonic()+10
@@ -67,11 +66,31 @@ class OrderModesUI(unittest.TestCase):
         self.assertEqual(len(header), len(set(header)))
         return [dict(zip(header, row, strict=True)) for row in rows]
 
-    def test_band_default_and_probe_survive_switches(self):
-        w = self.w
+    def test_strict_default_and_probe_survive_switches(self):
+        w, s = self.w, self.s
+        self.assertIs(w.reader.currentWidget(), s)
+        self.assertTrue(w.reader_buttons[0].isChecked())
+        self.wait(lambda: s.result is not None)
+        self.assertEqual(s.key[1:3], (48, 16))
+        s.axis.setCurrentIndex(2)
+        s.pitch.setValue(60)
+        s.cd.setValue(24)
+        s.beam.setCurrentIndex(2)
+        self.wait(lambda: s.result is not None)
+        strict_key = s.key
+        self.assertEqual(strict_key, (2, 60, 24, s.limit.value(), 1))
+        panel = w.all_orders
+        self.assertFalse(panel.active)
+        self.assertFalse(panel.delay.isActive())
+        self.assertIsNone(panel.job)
+        self.assertIsNone(panel.result)
+
+        self.switch(1)
         self.assertIs(w.reader.currentWidget(), w.tabs)
-        self.assertTrue(w.reader_buttons[1].isChecked())
-        self.assertEqual(w.tabs.currentIndex(), 1)
+        self.assertEqual([w.tabs.tabText(i) for i in range(w.tabs.count())],
+                         ["单照明点与频谱", "全照明点 · 入瞳与出瞳"])
+        self.assertIs(w.tabs.currentWidget(), panel)
+        self.wait(lambda: panel.result is not None)
         self.assertAlmostEqual(w.all_orders.result["after"].sum(),
                                w.data.average_total*w.data.op.clear)
         w.tabs.setCurrentIndex(0)
@@ -81,8 +100,9 @@ class OrderModesUI(unittest.TestCase):
         original = w.current.copy()
         self.switch(0)
         self.wait(lambda: self.s.result is not None)
-        self.assertEqual(self.s.key[:2], (1, 56))
-        self.s.pitch.setValue(60)
+        self.assertEqual(s.key, strict_key)
+        self.assertEqual((s.axis.currentIndex(), s.pitch.value(), s.cd.value(),
+                          s.beam.currentIndex()), (2, 60, 24, 2))
         self.switch(2)
         self.assertEqual(self.g.key[:2], (56, 56))
         self.switch(1)
@@ -93,7 +113,6 @@ class OrderModesUI(unittest.TestCase):
 
     def test_strict_filter_extinction_and_export(self):
         s = self.s
-        self.switch(0)
         s.axis.setCurrentIndex(1)  # +2 at 2/3 and 7/6 along Y.
         s.pitch.setValue(96)  # +/-2 inside on axis, so extinction is not clipping.
         half = next(b for b in s.findChildren(Q.QPushButton) if "50%" in b.text())
@@ -121,7 +140,6 @@ class OrderModesUI(unittest.TestCase):
 
     def test_strict_invalid_recovery_direction_single_beam(self):
         s = self.s
-        self.switch(0)
         self.wait(lambda: s.result is not None)
         s.cd.setValue(49)
         self.wait(lambda: not s.delay.isActive() and not s.job and not s.pending)

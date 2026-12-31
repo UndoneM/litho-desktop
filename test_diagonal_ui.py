@@ -102,6 +102,11 @@ class DiagonalUI(unittest.TestCase):
                     self.assertGreater(np.ptp(record["result"]["images"]), 1.)
                     orders = OrdersDialog(None, saved, record["mask"])
                     self.addCleanup(orders.deleteLater)
+                    self.addCleanup(orders.close)
+                    self.assertIs(orders.reader.currentWidget(), orders.strict)
+                    self.assertTrue(orders.reader_buttons[0].isChecked())
+                    orders.reader_buttons[1].click()
+                    self.assertIs(orders.reader.currentWidget(), orders.tabs)
                     self.assertEqual(orders.axis.currentIndex(), axis)
                     self.assertEqual(orders.pitch.value(), 100.)
 

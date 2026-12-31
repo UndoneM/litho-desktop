@@ -79,6 +79,8 @@ class OrderColorsTests(unittest.TestCase):
         self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.DeferredDelete)
         self.addCleanup(dialog.close)
         w = self.w = dialog.all_orders
+        dialog.reader_buttons[1].click()
+        self.assertIs(dialog.tabs.currentWidget(), w)
         w.set_reference(0, 64.)
         self.wait()
         self.assertEqual(dialog.tabs.currentIndex(), 1)

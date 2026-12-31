@@ -63,6 +63,39 @@ class WindowTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def assert_strict_default(self, w):
+        self.assertIs(w.reader.currentWidget(), w.strict)
+        self.assertTrue(w.reader_buttons[0].isChecked())
+        self.assertIn("一维理想线栅", w.reader_buttons[0].text())
+        self.assertTrue(w.strict.active)
+        self.assertFalse(w.all_orders.active)
+        self.assertFalse(w.all_orders.delay.isActive())
+        self.assertIsNone(w.all_orders.job)
+        self.assertIsNone(w.all_orders.result)
+
+    def test_desktop_orders_button(self):
+        import main
+
+        window = main.Window()
+        self.addCleanup(QCoreApplication.sendPostedEvents, None, QEvent.DeferredDelete)
+        self.addCleanup(window.deleteLater)
+        self.addCleanup(window.close)
+        errors = []
+        window.error = errors.append
+        window.settings.load(dict(main.config.defaults(), n=128, source="point"))
+        before = ui._windows.copy()
+        next(b for b in window.editables if b.text() == "衍射级次").click()
+        timer = main.C.QElapsedTimer()
+        timer.start()
+        while window.worker is not None and timer.elapsed() < 12000:
+            QTest.qWait(10)
+        self.assertIsNone(window.worker)
+        self.assertFalse(errors)
+        dialog, = ui._windows - before
+        self.addCleanup(dialog.close)
+        self.assert_strict_default(dialog)
+        self.assertIn("一维理想线栅", window.status.text())
+
     def test_controls(self):
         c = dict(n=128, source="custom", source_points=[[.25, .5, 2], [-.7, 0, 1]])
         original = copy.deepcopy(c)
@@ -71,6 +104,12 @@ class WindowTests(unittest.TestCase):
         try:
             self.app.processEvents()
             self.assertTrue(w.isVisible())
+            self.assert_strict_default(w)
+            w.reader_buttons[1].click()
+            self.assertIs(w.reader.currentWidget(), w.tabs)
+            self.assertEqual(w.tabs.currentIndex(), 0)
+            self.assertTrue(w.pupil.isVisible())
+            self.assertFalse(w.all_orders.active)
             w.beam.setCurrentIndex(2)
             self.assertEqual(w.source, (-.7, 0))
             average = w.data.average.copy()
