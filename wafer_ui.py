@@ -407,12 +407,16 @@ QProgressBar::chunk { background: #09a5a7; border-radius: 4px; }
 class Editor(Q.QDialog):
     request_plan = Signal()
 
-    def __init__(self, parent, c):
+    def __init__(self, parent, c, *, embedded=False):
         super().__init__(parent)
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.log = None
         self.planned = None
-        self.embedded = False
-        self.base = snapshot(c)
+        self.embedded = embedded
+        # The main window synchronizes the live inputs on tab activation.
+        # config() detaches them before any exposure or export can use them.
+        self.base = dict(c) if embedded else snapshot(c)
         self.result_config = self.job = self.data = None
         self.map_config = self.map_inputs = None
         self.stale = False
@@ -587,7 +591,8 @@ class Editor(Q.QDialog):
         self.embedded = True
         self.plan_btn.setText("返回规划页设置")
         self.log = log
-        self.setWindowFlags(Qt.WindowType.Widget)
+        if self.isWindow():
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.save.hide()
         self.close_btn.hide()
         return self

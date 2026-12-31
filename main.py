@@ -434,7 +434,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.91');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.92');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -565,6 +565,8 @@ class Window(W.QMainWindow):
         self.tabs.currentChanged.connect(self.comparison_mode)
         self.nav.currentChanged.connect(self.switch)
         self.scanTabs.currentChanged.connect(self.sync_scan)
+        self._scan_timer = C.QTimer(self, singleShot=True)
+        self._scan_timer.timeout.connect(self._prepare_scan)
         self.switch(0);self.mark()
     def comparison_mode(self,index):
         for w in (self.browse,self.stats_box,self.summary):
@@ -595,6 +597,57 @@ class Window(W.QMainWindow):
         if f:
             try:Path(f).write_text(self.logs.toPlainText(),'utf8')
             except Exception as e:self.error(e)
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.plan is None and self.mode != 2:
+            self._scan_timer.start(160)
+
+    def _prepare_scan(self):
+        # Prepare only blank forms after first paint. Never attach them to
+        # settings, start a simulation, or retain a large project in this path.
+        if (self.closing or not self.isVisible() or self.mode == 2 or self.worker
+                or self.file_task or self.refreshing or self.plan is not None
+                or self.settings.params.get('scan12c') or W.QApplication.activeModalWidget()):
+            return
+        if self.scanTabs.count() < 2:
+            self._append_scan_page({})
+            if self.scanTabs.count() < 2:
+                self._scan_timer.start(35)
+
+    def _append_scan_page(self, c):
+        planning = self.scanTabs.count() == 0
+        if planning:
+            from scan_ui import Editor
+        else:
+            from wafer_ui import Editor
+        # Attach before adding controls so Qt styles the widget tree only once.
+        scroll = W.QScrollArea()
+        scroll.setWidgetResizable(True)
+        self.scanTabs.addTab(scroll, '轨迹规划与调焦调平' if planning else '晶圆曝光与计量')
+        page = Editor(scroll.viewport(), c, embedded=True).embed(self.log)
+        scroll.setWidget(page)
+        if planning:
+            page.summary.setMaximumHeight(70)
+            page.summary.setText('先选 ETC 方案和面形。规划与 NCEz 采用 17 × 65，晶圆曝光在同一条轨迹上取 13 × 19 个点。')
+        else:
+            page.request_plan.connect(lambda:self.scanTabs.setCurrentIndex(0))
+
+    def _open_scan(self):
+        self._scan_timer.stop()
+        c = self.settings.get()
+        if self.plan is None:
+            # A project may have been loaded between idle turns and this click.
+            if self.scanTabs.count() and c.get('scan12c'):
+                self._clear_scan_pages()
+            while self.scanTabs.count() < 2:
+                self._append_scan_page(c)
+            self.plan, self.wafer = (self.scanTabs.widget(i).widget() for i in (0, 1))
+            self.wafer.base = c
+        self.plan.base = c
+        if self.scanTabs.currentIndex() == 1:
+            self.sync_scan(1)
+        self.pages.setCurrentIndex(1)
+
     def capture_scan(self):
         if self.plan:
             p=self.plan.scan_params()
@@ -626,23 +679,9 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.91    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.92    ·    '+self.nav.tabText(i))
         if i==2:
-            import scan_ui,wafer_ui
-            c=self.settings.get()
-            if self.plan is None:
-                self.plan=scan_ui.Editor(self.scanTabs,c).embed(self.log)
-                self.plan.initial_preview=False
-                self.plan.summary.setMaximumHeight(70)
-                self.plan.summary.setText('先选 ETC 方案和面形。规划与 NCEz 采用 17 × 65，晶圆曝光在同一条轨迹上取 13 × 19 个点。')
-                self.wafer=wafer_ui.Editor(self.scanTabs,c).embed(self.log)
-                self.wafer.request_plan.connect(lambda:self.scanTabs.setCurrentIndex(0))
-                for page,title in [(self.plan,'轨迹规划与调焦调平'),(self.wafer,'晶圆曝光与计量')]:
-                    scroll=W.QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(page)
-                    self.scanTabs.addTab(scroll,title)
-            self.plan.base=c
-            if self.scanTabs.currentIndex()==1:self.sync_scan(1)
-            self.pages.setCurrentIndex(1)
+            self._open_scan()
             return
         self.pages.setCurrentIndex(0)
         for w in (self.opt,self.use,self.light_only,self.settings.sections[6][0]):w.setVisible(i==1)
@@ -758,11 +797,22 @@ class Window(W.QMainWindow):
         if f:
             if self.mode==2:self.capture_scan()
             self._start_file('载入配置',desktop_io.load_config,Path(f),self.settings.get())
+    def _clear_scan_pages(self):
+        self.plan = self.wafer = None
+        with C.QSignalBlocker(self.scanTabs):
+            while self.scanTabs.count():
+                page = self.scanTabs.widget(0)
+                self.scanTabs.removeTab(0)
+                page.deleteLater()
+
     def reset_scan(self):
-        while self.scanTabs.count():
-            page=self.scanTabs.widget(0);self.scanTabs.removeTab(0);page.deleteLater()
-        self.plan=self.wafer=None
-        if self.mode==2:self.switch(2)
+        self._scan_timer.stop()
+        self._clear_scan_pages()
+        if self.mode == 2:
+            self._open_scan()
+        elif self.isVisible():
+            self._scan_timer.start(160)
+
     def save(self):
         if self.scan_busy():return self.log('导入或计算尚未结束，完成后再保存配置。')
         if self.mode==2:self.capture_scan()
@@ -1105,6 +1155,7 @@ class Window(W.QMainWindow):
     def _finish_close(self):
         if self.closing and self.isVisible():self.close()
     def closeEvent(self,event):
+        self._scan_timer.stop()
         if self.scan_busy() and not self.closing:
             for panel in (self.plan,self.wafer):
                 if panel.job is not None:
@@ -1262,8 +1313,19 @@ def smoke(q,w):
     assert w.displayed==(0,1) and w.current_focus==-100000.
     assert w.dev['resist'].shape==(1024,1024) and w.export_btn.isEnabled()
     w.settings.load(c)
-    w.nav.setCurrentIndex(2);w.scanTabs.setCurrentIndex(1);q.processEvents()
-    assert w.wafer and w.plan
+    w.nav.setCurrentIndex(2);q.processEvents()
+    assert w.wafer and w.plan and w.plan._canvas is None and not w.scan_busy()
+    extent = w.plan.inputs['extent']
+    extent.setCurrentIndex(extent.findData('single'))
+    w.plan.run_btn.click()
+    deadline = time.monotonic() + 25
+    while (w.plan.busy or w.plan.redraw.isActive()) and time.monotonic() < deadline:
+        q.processEvents()
+        time.sleep(.005)
+    assert w.plan.result is not None and w.plan._canvas is not None, w.plan.summary.text()
+    assert w.plan.canvas.figure.axes and w.plan.canvas.isVisible()
+    w.scanTabs.setCurrentIndex(1);q.processEvents()
+    assert w.wafer.planned is w.plan.result
     import reticle,scan
     assert reticle.tile(c)['mag']==c['mag']
     assert scan.run(dict(c,scan12c={'extent':'single'})) is not None

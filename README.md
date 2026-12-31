@@ -1,8 +1,10 @@
-# 计算光刻工具 V1.91 · Windows
+# 计算光刻工具 V1.92 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单点曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
+
+V1.92 优化了首次打开「扫描曝光」窗口时的性能。
 
 ## V1.91 衍射级次的三种读法
 

@@ -11,10 +11,6 @@ import numpy as np
 from PySide6 import QtWidgets as Q
 from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-from matplotlib.collections import LineCollection
-from matplotlib.figure import Figure
-from matplotlib.patches import Circle, Rectangle
 
 import scan
 import wafer_inputs
@@ -138,6 +134,12 @@ class Job(QThread):
         try:
             if not self.stop.is_set():
                 self.data = self.operation(*self.args, progress=self.report, cancel=self.stop.is_set)
+                if self.operation is _plan and not self.stop.is_set():
+                    # Load the non-GUI renderer before result delivery. Qt and
+                    # actual figure construction stay on the application thread.
+                    self.progress.emit(1., "正在准备规划图…")
+                    import matplotlib.figure
+                    import matplotlib.backends.backend_agg
         except InterruptedError:
             self.stop.set()
         except Exception as exc:
@@ -200,17 +202,22 @@ def export_csv(path, result, trajectory=False, *, progress=None, cancel=None):
 
 
 class Editor(Q.QDialog):
-    def __init__(self, parent, c):
+    def __init__(self, parent, c, *, embedded=False):
         super().__init__(parent)
+        if embedded:
+            self.setWindowFlags(Qt.WindowType.Widget)
         if Q.QApplication.platformName() == "offscreen" and "Microsoft YaHei UI" not in QFontDatabase.families():
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
         self.setObjectName("scan")
         self.setStyleSheet(STYLE)
         self.setWindowTitle("计算光刻工具 · 扫描轨迹规划")
-        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
+        if not embedded:
+            self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
         self.resize(1260, 820)
         self.log = None
-        self.base = snapshot(c)
+        # The embedded view follows live exposure inputs. Detach only its
+        # editable scan parameters here, then take a full snapshot in config().
+        self.base = dict(c, scan12c=deepcopy(c.get("scan12c", {}))) if embedded else snapshot(c)
         self.result_config = self.result = None
         saved = self.base.get("scan12c", {})
         self.params = scan.DEFAULTS | saved
@@ -321,13 +328,9 @@ class Editor(Q.QDialog):
         self.field.setPrefix("场 ")
         self.field.setKeyboardTracking(False)
         bar.addWidget(self.field)
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(7, 5)))
-        self.canvas.figure.subplots_adjust(left=.09, right=.9, bottom=.14, top=.88, wspace=.46, hspace=.55)
-        self.canvas.setMinimumSize(380, 280)
+        self._canvas = None
         self._pick_ready = False
-        self.canvas.mpl_connect("draw_event", self._canvas_drawn)
-        self.canvas.mpl_connect("button_press_event", self.pick)
-        right.addWidget(self.canvas, 1)
+        self._plot_layout = right
         self.detail = _label("")
         right.addWidget(self.detail)
         root.addWidget(_label("晶圆向上为正。NCEz 为几何残差，等效离焦另含 Z4、设置离焦和倾斜。"
@@ -344,7 +347,23 @@ class Editor(Q.QDialog):
         self.metric_box.currentIndexChanged.connect(self.schedule_draw)
         self.field.valueChanged.connect(self.select)
         self.changed()
-        self.initial_preview = True
+        self.initial_preview = not embedded
+
+    @property
+    def canvas(self):
+        """Only a result or an explicit plot request needs a Matplotlib canvas."""
+        if self._canvas is None:
+            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+            from matplotlib.figure import Figure
+            canvas = FigureCanvasQTAgg(Figure(figsize=(7, 5)))
+            canvas.figure.subplots_adjust(left=.09, right=.9, bottom=.14, top=.88, wspace=.46, hspace=.55)
+            canvas.setMinimumSize(380, 280)
+            canvas.mpl_connect("draw_event", self._canvas_drawn)
+            canvas.mpl_connect("button_press_event", self.pick)
+            canvas.hide()
+            self._plot_layout.insertWidget(self._plot_layout.indexOf(self.detail), canvas, 1)
+            self._canvas = canvas
+        return self._canvas
 
     def reject(self):
         if self.isWindow():
@@ -357,7 +376,8 @@ class Editor(Q.QDialog):
     def embed(self, log):
         self.log = log
         self.initial_preview = False
-        self.setWindowFlags(Qt.WindowType.Widget)
+        if self.isWindow():
+            self.setWindowFlags(Qt.WindowType.Widget)
         self.cancel_btn.hide()
         self.save_btn.hide()
         return self
@@ -585,7 +605,8 @@ class Editor(Q.QDialog):
         for b in self.exports:
             b.setEnabled(False)
         self.reset_view.setEnabled(False)
-        self.canvas.setVisible(False)
+        if self._canvas is not None:
+            self._canvas.hide()
 
     def config(self):
         c = snapshot({key: val for key, val in self.base.items() if key != "scan12c"})
@@ -953,11 +974,13 @@ class Editor(Q.QDialog):
 
     @staticmethod
     def _wafer(ax, f):
+        from matplotlib.patches import Circle, Rectangle
         ax.set(xlim=(-170, 170), ylim=(-173, 173), aspect="equal", xlabel="X / mm", ylabel="Y / mm")
         ax.add_patch(Circle((0, 0), 150, fill=False, edgecolor=INK, lw=1))
         return ax.add_patch(Rectangle((f.x-13, f.y-16.5), 26, 33, fill=False, ec=GOLD, lw=2, zorder=5))
 
     def _points(self, fig, r, i, tab):
+        from matplotlib.patches import Circle
         f = r["fields"][i]
         left, right = fig.subplots(1, 2)
         key = self.metric_box.currentData()
@@ -1078,6 +1101,7 @@ class Editor(Q.QDialog):
         return f"固定 {fixed} 沿 {axis}，点击左图换点。"
 
     def _trajectory(self, fig, r, i):
+        from matplotlib.collections import LineCollection
         layout = fig.add_gridspec(3, 2, width_ratios=[1.2, 1])
         ax = fig.add_subplot(layout[:, 0])
         f = r["fields"][i]
