@@ -1,9 +1,143 @@
 """Shared nanometre image view, profile cursor and full-size inspector."""
 from PySide6 import QtWidgets as W, QtGui as G, QtCore as C
+from dataclasses import dataclass, field
+import zlib
 import numpy as np
 import pyqtgraph as pg
 Qt=C.Qt
 CM=pg.ColorMap(np.array([0,.22,.48,.7,.88,1]),np.array([[11,24,44],[21,58,103],[15,137,161],[62,203,180],[234,222,111],[255,251,223]]))
+
+
+@dataclass(frozen=True)
+class _ReadOnlyKey:
+    layout: tuple
+    # Pin the backing allocation even during preview and source replacement.
+    owner: np.ndarray = field(compare=False, repr=False)
+
+
+def _content_key(a):
+    # Window freezes published results. A new stack[i] view of the same
+    # immutable plane is equivalent, but a writable base or foreign buffer
+    # must still be checked for edits.
+    a = np.asarray(a)
+    owner = a
+    while isinstance(owner, np.ndarray) and not owner.flags.writeable:
+        if owner.base is None:
+            return _ReadOnlyKey((a.ctypes.data, a.shape, a.strides, a.dtype), owner)
+        owner = owner.base
+    buf = memoryview(np.ascontiguousarray(a)).cast('B')
+    block = 1 << 20
+    return a.shape, a.dtype, tuple(zlib.crc32(buf[i:i+block]) for i in range(0, len(buf), block))
+
+
+def _indices(a, high):
+    # Keep normalization scratch space bounded, including for float64 fields.
+    out = np.empty(a.shape, np.uint8)
+    dtype = np.result_type(a.dtype, np.float32)
+    if a.min() >= 0 and a.max() <= high:
+        np.multiply(a, 255./high, dtype=dtype, out=out, casting='unsafe')
+        return out
+    for start in range(0, len(a), 32):
+        rows = slice(start, start+32)
+        v = np.multiply(a[rows], 255./high, dtype=dtype)
+        np.clip(v, 0, 255, out=v)
+        out[rows] = v
+    return out
+
+
+def _edges(inside):
+    edge = np.zeros(inside.shape, dtype=bool)
+    for a, e in ((inside, edge), (inside.T, edge.T)):
+        changed = a[1:] != a[:-1]
+        e[1:] |= changed
+        e[:-1] |= changed
+    edge &= inside
+    return edge.view(np.uint8) * 255
+
+
+def _half(a):
+    # Area average instead of decimation so periodic lines cannot disappear.
+    if any(n % 2 for n in a.shape):
+        a = np.pad(a, [(0, n % 2) for n in a.shape], mode='edge')
+    total = a[::2, ::2].astype(np.uint16)
+    total += a[1::2, ::2]
+    total += a[::2, 1::2]
+    total += a[1::2, 1::2]
+    total += 2
+    total >>= 2
+    return total.astype(np.uint8)
+
+
+def _indexed(pixels, colors):
+    image = pg.functions.ndarray_to_qimage(pixels, G.QImage.Format_Indexed8)
+    image.setColorTable(colors)
+    return image
+
+
+_COLORS = [G.qRgb(*map(int, rgb)) for rgb in CM.getLookupTable(nPts=256, alpha=False)]
+_GOLD = [G.qRgba(255, 183, 86, i) for i in range(256)]
+# Boost thin subpixel edges, but leave the resist visible in dense regions.
+_FAINT = [G.qRgba(255, 183, 86, min(175, 4*i)) for i in range(256)]
+
+
+class _Raster(pg.ImageItem):
+    """Full-resolution source with lazy, display-only indexed mipmaps."""
+    def __init__(self, outline=False):
+        super().__init__(axisOrder='row-major')
+        self.outline = outline
+        self.levels_cache = {}
+        self.sigImageChanged.connect(self._invalidate)
+        if not outline:
+            self.setColorMap(CM)
+
+    def _invalidate(self):
+        self.levels_cache = {}
+
+    def _level(self, step):
+        if step not in self.levels_cache:
+            if step == 1:
+                pixels = _edges(self.image) if self.outline else _indices(self.image, self.levels[1])
+            else:
+                pixels = _half(self._level(step//2).data)
+            colors = (_GOLD if step == 1 else _FAINT) if self.outline else _COLORS
+            self.levels_cache[step] = _indexed(pixels, colors)
+        return self.levels_cache[step]
+
+    def _zoom_edges(self, painter, scale):
+        # At high magnification a source pixel may span the entire viewport.
+        # Rasterize transitions at screen resolution to keep the line thin.
+        rect = self.viewRect().intersected(self.boundingRect())
+        if rect.isEmpty():
+            return
+        h, w = self.image.shape
+        def samples(start, length, n):
+            count = max(1, int(np.ceil(length*scale)))
+            return np.clip((start + (np.arange(count)+.5)*(length/count)).astype(int), 0, n-1)
+        x = samples(rect.left(), rect.width(), w)
+        y = samples(rect.top(), rect.height(), h)
+        pixels = _edges(self.image[np.ix_(y, x)])
+        painter.drawImage(rect, _indexed(pixels, _GOLD))
+
+    def paint(self, painter, *args):
+        if self.image is None:
+            return
+        if not self.outline and max(self.image.shape) < 1024:
+            return super().paint(painter, *args)
+        tr = painter.deviceTransform()
+        scale = max(np.hypot(tr.m11(), tr.m12()), np.hypot(tr.m21(), tr.m22()))
+        if self.outline and scale >= 2:
+            return self._zoom_edges(painter, scale)
+        step = 1
+        while step*scale <= .32 and step < min(self.image.shape):
+            step *= 2
+        image = self._level(step)
+        # Clip the final partial block instead of stretching odd-sized levels.
+        painter.save()
+        painter.setClipRect(self.boundingRect(), Qt.IntersectClip)
+        painter.drawImage(C.QRectF(0, 0, image.width()*step, image.height()*step), image)
+        painter.restore()
+
+
 def plot():
     a=pg.PlotWidget(background='#ffffff')
     a.setMinimumSize(80,80)
@@ -36,27 +170,65 @@ class Panel(W.QFrame):
             a.getAxis(ax).setTextPen('#a4bcd1');a.getAxis(ax).setPen('#28425a')
         a.getAxis('left').setWidth(37)
         a.setAspectLocked(True)
-        self.im=pg.ImageItem(axisOrder='row-major')
+        self.im = _Raster()
         a.addItem(self.im)
-        self.im.setColorMap(CM)
-        self.contour=pg.IsocurveItem(level=.5,pen=pg.mkPen('#ffb756',width=1.6),axisOrder='row-major')
+        self.contour = _Raster(outline=True)
         a.addItem(self.contour)
+        self._image_key = self._ref_key = None
+        self._full_image = None
+        self._full_levels = {}
         self.x=pg.InfiniteLine(angle=90,movable=False,pen='#ffffff60')
         self.y=pg.InfiniteLine(angle=0,movable=False,pen='#ffffff60')
         a.addItem(self.x);a.addItem(self.y)
         a.scene().sigMouseClicked.connect(self.click)
         self.readout=W.QLabel('点击图像读取坐标与强度');self.readout.setObjectName('muted');lay.addWidget(self.readout)
+    def preview(self, img, size, fixed=None):
+        """Temporarily replace only the displayed field, keeping the full result."""
+        high = fixed or max(float(np.max(img)), 1e-10)
+        self.im.setImage(np.asarray(img), levels=(0, high), autoLevels=False)
+        self.im.setRect(C.QRectF(-size/2, -size/2, size, size))
+
     def set_data(self,img,size,ref=None,unit='',fixed=None):
-        old=getattr(self,'size_nm',None)
-        self.size_nm=size;self.data=img;self.ref=ref;self.unit=unit;self.fixed=fixed
-        peak=float(np.max(img));self.info.setText(f'峰值 {peak:.4g}')
-        self.im.setImage(np.asarray(img,dtype=float),levels=(0,fixed or max(peak,1e-10)),autoLevels=False)
-        self.im.setRect(C.QRectF(-size/2,-size/2,size,size))
+        old = getattr(self, 'size_nm', None)
+        self.size_nm, self.data, self.ref, self.unit, self.fixed = size, img, ref, unit, fixed
+        rect = C.QRectF(-size/2, -size/2, size, size)
+        a = np.asarray(img)
+        key = _content_key(a), fixed
+        changed = key != self._image_key
+        if changed:
+            peak = float(np.max(a))
+            self._peak_text=f'峰值 {peak:.4g}'
+            self._high = fixed or max(peak, 1e-10)
+            self._image_key = key
+            self._full_levels = {}
+        self.info.setText(self._peak_text)
+        if changed or self.im.image is not self._full_image:
+            self.im.setImage(a, levels=(0, self._high), autoLevels=False)
+            self.im.levels_cache = self._full_levels
+            self._full_image = self.im.image
+            self.im.setRect(rect)
+        else:
+            # A numerically identical replacement can have a different owner.
+            # Release the old stack and bind lazy paints to the current source.
+            if self.im.image.base is not a and not isinstance(key[0], _ReadOnlyKey):
+                self._full_image = self.im.image = a.view()
+            if old != size:
+                self.im.setRect(rect)
         self.contour.setVisible(ref is not None)
         if ref is not None:
-            self.contour.setData(np.asarray(ref,float));self.contour.setTransform(self.im.transform())
-        if old!=size:self.reset()
-        self.mark(0.,0.)
+            ref_key = _content_key(ref)
+            if ref_key != self._ref_key:
+                self.contour.setImage(np.asarray(ref) >= .5, levels=(0, 1), autoLevels=False)
+            if ref_key != self._ref_key or old != size:
+                self.contour.setRect(rect)
+            self._ref_key = ref_key
+        elif self._ref_key is not None:
+            self.contour.clear()
+            self.contour.levels_cache = {}
+            self._ref_key = None
+        if old != size:
+            self.reset()
+        self.mark(self.x.value(), self.y.value())
     def reset(self):
         if self.data is not None:
             d=self.size_nm
@@ -103,6 +275,7 @@ class AxialSection(pg.PlotWidget):
             self.addItem(item)
         self.scene().sigMouseClicked.connect(self.click)
         self.bounds=None
+        self._slice = None
 
     def click(self,event):
         if self.bounds is None or event.button()!=Qt.LeftButton:return
@@ -114,6 +287,14 @@ class AxialSection(pg.PlotWidget):
     def draw_section(self,axis,size,z,values,current,cursor):
         # Map physical Z to uniformly spaced display pixel centres, even for
         # irregular focus steps. Keep all lateral samples and the original peak.
+        self.focus_line.setValue(current)
+        self.cursor_line.setValue(cursor)
+        if (self._slice is not None and axis == self.axis and size == self.bounds.width()
+                and np.array_equal(z, self._z) and np.array_equal(values, self._slice)):
+            return self._peak
+        # Only retain a copy of the selected section, never the whole stack.
+        self._z, self._slice = z.copy(), values.copy()
+        values = self._slice
         intervals=len(z)-1
         rows=intervals*max(1,(512+intervals-1)//intervals)+1
         grid=np.linspace(z[0],z[-1],rows)
@@ -130,8 +311,7 @@ class AxialSection(pg.PlotWidget):
             self.setLabel('bottom',axis+' / nm',color='#a4bcd1')
             self.setRange(bounds,padding=.012)
             self.bounds,self.axis=bounds,axis
-        self.focus_line.setValue(current)
-        self.cursor_line.setValue(cursor)
+        self._peak = peak
         return peak
 
 
@@ -166,6 +346,15 @@ class Viewer(W.QWidget):
         box.addWidget(self.pages,1)
         self.trace=plot()
         self.trace.showGrid(x=True,y=True,alpha=.18)
+        self._curves = [
+            self.trace.plot(pen=pg.mkPen(color, width=1.8, style=style))
+            for color, style in [('#8395ac', Qt.DashLine), ('#138296', Qt.SolidLine),
+                                 ('#d17d1f', Qt.SolidLine)]
+        ]
+        for curve in self._curves:
+            curve.curve.setCacheMode(W.QGraphicsItem.DeviceCoordinateCache)
+        self._profiles = [None]*3
+        self._geometry = None
         self.section=AxialSection()
         self.section.picked.connect(self.pick_section)
         empty=W.QWidget()
@@ -228,7 +417,11 @@ class Viewer(W.QWidget):
         for p in self.views:p.mark(x,y)
         vert=mode in (1,3)
         i=int(np.clip(((x if vert else y)/d+.5)*n,0,n-1))
-        u=(np.arange(n)+.5)*d/n-d/2
+        if self._geometry != (n, d):
+            self._geometry = (n, d)
+            self._positions = (np.arange(n)+.5)*d/n-d/2
+            self._profiles = [None]*3
+        u = self._positions
         self.label.setText(('X' if vert else 'Y')+f' = {u[i]:.2f} nm')
         if axial:
             if ready:
@@ -238,8 +431,12 @@ class Viewer(W.QWidget):
                 self.peak.setText(f'{peak:.4g}')
                 self.scale.setText(f'<font color="#d17d1f">━ Z {current:g} nm</font>　强度 0')
             return
-        self.trace.clear()
-        for a,color in [(self.goal,'#8395ac'),(self.views[1].data,'#138296'),(self.views[2].data,'#d17d1f')]:
-            self.trace.plot(u,a[:,i] if vert else a[i,:],pen=pg.mkPen(color,width=1.8,style=Qt.DashLine if a is self.goal else Qt.SolidLine))
-        self.trace.enableAutoRange()
-
+        changed = False
+        for j, a in enumerate((self.goal, self.views[1].data, self.views[2].data)):
+            line = a[:, i] if vert else a[i, :]
+            if self._profiles[j] is None or not np.array_equal(line, self._profiles[j]):
+                self._profiles[j] = line.copy()
+                self._curves[j].setData(u, self._profiles[j])
+                changed = True
+        if changed:
+            self.trace.enableAutoRange()

@@ -1,8 +1,14 @@
-# 计算光刻工具 V1.85 · Windows
+# 计算光刻工具 V1.86 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单点曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
+
+## V1.86 大范围扫焦与结果浏览
+
+在「曝光成像 → 焦面与剂量」中，离焦扫描半宽最大为 **100000 nm（100 μm）**。设中心离焦为 0 时，最宽的扫描从 −100 μm 到 +100 μm。面板显示实际步距。默认半宽保持 80 nm。寻找最佳焦面时建议先粗扫，再采用感兴趣的点、减小半宽并复算。大离焦下，请检查周期重复的版图是否符合要模拟的对象。
+
+大图拖动时先显示缩略预览，松开后在后台恢复原网格显影、分方向计量及截面。可连续拖动，程序只刷新最后选中的工况。等到「刷新中」消失后，可点击放大、查看像素或导出。详见[扫焦和预览](HANDBOOK.md#大范围扫焦和结果预览)。
 
 ## V1.85 晶圆侧局部曝光窗口
 

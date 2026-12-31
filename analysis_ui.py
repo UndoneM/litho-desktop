@@ -63,16 +63,39 @@ def _line(p, x, y, xx, yy, color=GRID, width=1, style=Qt.SolidLine):
     p.drawLine(QPointF(x, y), QPointF(xx, yy))
 
 
+_TARGET_COLORS = [_color(("#11283e", "#51dbc3"), i/255).rgb() for i in range(256)]
+
+
+def _area_rows(a, height):
+    """按像素覆盖面积缩短行轴，跨界像素按比例分给上下两行。"""
+    n = a.shape[0]
+    if n == height:
+        return a
+    edges, remainder = np.divmod(np.arange(height + 1) * n, height)
+    sums = np.add.reduceat(a, edges[:-1], axis=0, dtype=np.float64)
+    shared = a[edges[1:-1]] * (remainder[1:-1, None] / height)
+    sums[:-1] += shared
+    sums[1:] -= shared
+    sums *= height / n
+    return sums
+
+
 def _target_image(mask):
     # 只留目标缩略图，不持有大尺寸掩模或光强栈。
     if mask is None:
         return QImage()
     # 与 CAD 视图一致，矩阵行号增加时向上。
-    a = np.asarray(mask)[::-1]
-    gray = np.ascontiguousarray(np.clip(a * 255., 0, 255), dtype=np.uint8)
+    a = np.asarray(mask)
+    h, w = a.shape
+    if max(h, w) > 96:
+        size = QSize(w, h).scaled(96, 96, Qt.KeepAspectRatio)
+        # 先沿连续的列方向求和，中间数组最多保留 96 列。
+        a = _area_rows(a.T, max(1, size.width())).T
+        a = _area_rows(a, max(1, size.height()))
+    gray = np.ascontiguousarray(np.clip(a[::-1] * 255., 0, 255), dtype=np.uint8)
     h, w = gray.shape
     image = QImage(gray.data, w, h, gray.strides[0], QImage.Format_Indexed8)
-    image.setColorTable([_color(("#11283e", "#51dbc3"), i/255).rgb() for i in range(256)])
+    image.setColorTable(_TARGET_COLORS)
     return image.convertToFormat(QImage.Format_RGB32).scaled(
         96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
@@ -530,6 +553,15 @@ class Analysis(QWidget):
         self.best_button.setEnabled(data is not None and data.found)
         self.export_button.setEnabled(data is not None)
         self.plot.update()
+
+    def set_current(self, i, j):
+        """同步焦面、剂量索引并刷新图表，不发出 selected。忽略空结果和越界选点。"""
+        data = self.plot.data
+        if data is None or not (0 <= i < len(data.focus) and 0 <= j < len(data.dose)):
+            return
+        if data.current != (i, j):
+            data.current = (i, j)
+            self.plot.update()
 
     def _change_view(self, index):
         self.plot.view = index

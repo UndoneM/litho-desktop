@@ -102,6 +102,44 @@ class AnalysisTests(unittest.TestCase):
         preview = self.plot.data.target
         self.assertGreater(preview.pixelColor(5, 5).green(), preview.pixelColor(5, 90).green())
 
+    def test_target_fractional_coverage(self):
+        # 每个缩略像素覆盖 10⅔ 个原像素。第 10 列跨界，分给相邻两列。
+        mask = np.zeros((1024, 1024))
+        mask[512:, 10] = 1
+        mask[:512, -128:] = 1
+        mask.setflags(write=False)
+        self.widget.set_result({}, mask, self.result)
+        image = self.plot.data.target
+        self.assertEqual((image.width(), image.height()), (96, 96))
+        dark = image.pixelColor(2, 5).green()
+        light = image.pixelColor(95, 90).green()
+        self.assertGreater(light, dark)
+        self.assertEqual(image.pixelColor(0, 90).green(), dark)
+        self.assertEqual(image.pixelColor(95, 5).green(), dark)
+        for x, coverage in enumerate((1/16, 1/32)):
+            self.assertAlmostEqual(image.pixelColor(x, 5).green(),
+                                   dark + coverage*(light-dark), delta=1)
+
+    def test_set_current_silent(self):
+        picked = QSignalSpy(self.plot.picked)
+        for view, point in enumerate(((0, 3), (2, 0), (1, 2))):
+            self.tab(view)
+            before = self.plot.grab().toImage()
+            with patch.object(self.plot, "update", wraps=self.plot.update) as update:
+                self.widget.set_current(*point)
+                update.assert_called_once_with()
+            self.assertEqual(self.plot.data.current, point)
+            self.assertNotEqual(before, self.plot.grab().toImage())
+            self.assertEqual(self.widget.tabs.currentIndex(), view)
+        for point in ((-1, 0), (3, 0), (0, -1), (0, 4)):
+            self.widget.set_current(*point)
+        self.assertEqual(self.plot.data.current, (1, 2))
+        self.widget.set_result({}, None, None)
+        self.widget.set_current(0, 0)
+        self.assertIsNone(self.plot.data)
+        self.assertEqual(picked.count(), 0)
+        self.assertEqual(self.spy.count(), 0)
+
     def test_missing_and_reset(self):
         self.cd[:] = np.nan
         self.result.update(passed=np.zeros_like(self.cd, bool), dof=None, found=False)

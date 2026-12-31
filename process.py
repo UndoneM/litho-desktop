@@ -172,6 +172,74 @@ def evaluate(c, image, dose, mask, stochastic=False):
     return d, summary, by_dir
 
 
+# 仅缓存标量。reason 引用 resist 中的固定原因字符串，不保留显影数组。
+_SUMMARY = np.dtype([(k, float) for k in (*_MEASURES, "error")] +
+                    [("passed", bool), ("valid", bool)])
+_GROUP = np.dtype([("valid", bool), ("reason", object), ("samples", np.int64)] +
+                  [(k, float) for k in (*_MEASURES, "cd_min", "cd_max")])
+_DETAILS = np.dtype([("summary", _SUMMARY), ("H", _GROUP), ("V", _GROUP), ("all", _GROUP)])
+_DETAIL_LIMIT = 32 << 20
+
+
+def _preview_side(nf):
+    """所有焦面共用 64 MiB 的 float32 预览预算。"""
+    for side in (512, 256, 128):
+        if nf * side**2 * np.dtype(np.float32).itemsize <= 64 << 20:
+            return side
+    return 0
+
+
+def _store_preview(out, latent, dose=1.):
+    """只供拖动预览。先取区块均值，再归一化，避免分配全尺寸副本。"""
+    side = len(out)
+    block = len(latent) // side
+    small = latent.reshape(side, block, side, block).mean(axis=(1, 3))
+    if dose != 1.:
+        small /= dose
+    out[:] = small
+
+
+def _preview_contrast(out, field, level):
+    """Split bright and dark contributions before previewing nonlinear resist.
+
+    Retain area fractions and bright flux, so a narrow bright line is not
+    averaged into its surroundings before applying the development threshold.
+    These are for display only, never for metrics or pass/fail decisions.
+    """
+    side = out.shape[-1]
+    block = len(field)//side
+    for start in range(0, side, 32):
+        rows = slice(start, start+32)
+        patch = field[start*block:(start+32)*block]
+        bright = patch >= level
+        _shape = (-1, block, side, block)
+        out[0, rows] = bright.reshape(_shape).mean(axis=(1, 3))
+        out[1, rows] = np.where(bright, patch, 0.).reshape(_shape).mean(axis=(1, 3))
+
+
+def _store_metrics(row, v, by):
+    for name in _DETAILS.names:
+        values = v if name == "summary" else by[name]
+        row[name] = tuple(values[k] for k in row[name].dtype.names)
+
+
+def cached_metrics(result, i, j):
+    """确定性扫描计量的 (v, by) 独立副本，未缓存或越界时返回 None。
+
+    范围扫描及自动模式非中心点（零剂量除外）沿用单位潜像缩放阈值，
+    临界像素可能因舍入而与逐剂量 evaluate 不同。
+    与 evaluate 一样，passed 尚未叠加 sraf_peak > .9 的安全限制。
+    随机显影或更换目标、工艺参数后不可复用。
+    """
+    details = result.get("_metrics")
+    if details is None or not (0 <= i < details.shape[0] and 0 <= j < details.shape[1]):
+        return None
+    row = details[i, j]
+    values = {name: dict(zip(row[name].dtype.names, row[name].tolist()))
+              for name in _DETAILS.names}
+    return values.pop("summary"), values
+
+
 def _count(value, name, minimum=1):
     x = _number(value, name, minimum)
     if not x.is_integer():
@@ -433,6 +501,20 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
         import sraf_check
         ratios=sraf_check.check_window(cfg,images,dose,assist_mask,cancel)
         report(.55,f"辅助区峰值超过阈值 90% 的采样点 {int((ratios>.9).sum())}/{nf*nd}")
+    # 超大扫描保留原有回退路径，不为每个剂量保存整幅潜像。
+    details = None
+    if (n >= 1024 or cfg.get("pattern") == "custom") and nf*nd*_DETAILS.itemsize <= _DETAIL_LIMIT:
+        details = np.empty((nf, nd), dtype=_DETAILS)
+    fixed_preview = contrast = preview = None
+    if n >= 1024 and n % 512 == 0 and (nd > 1 or dose[0] > 0):
+        side = _preview_side(nf)
+        if side:
+            preview = np.empty((nf, side, side), dtype=np.float32)
+            if nd == 1 and nf > 1:
+                fixed_preview = np.empty_like(preview)
+            elif nd > 1 and dose[nd//2] > 0:
+                contrast = np.empty((nf, 2, side, side), dtype=np.float32)
+                split = float(cfg.get("threshold", 12))/dose[nd//2]
     passed = np.empty((nf, nd), dtype=bool)
     best = None
     for i, image in enumerate(images):
@@ -441,14 +523,26 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
             field = fields.pop(i, None)
             if field is None:
                 field = resist.develop(cfg, image, 1.)["latent"]
+            if preview is not None:
+                _store_preview(preview[i], field)
+                if contrast is not None:
+                    _preview_contrast(contrast[i], field, split)
         for j, d in enumerate(dose):
             report(.55+.44*(i*nd+j)/(nf*nd),
                    f"显影计量   焦面 {i+1}/{nf}（{focus[i]:+.10g} nm）   "
                    f"剂量 {j+1}/{nd}（{d:.12g} mJ/cm²）")
             if nd == 1 or d == 0 or (auto and j == nd//2):
-                v = evaluate(cfg, image, d, target)[1]
+                dev, v, by = evaluate(cfg, image, d, target)
+                if nd == 1 and preview is not None:
+                    _store_preview(preview[i], dev["latent"], d)
+                    if fixed_preview is not None:
+                        _store_preview(fixed_preview[i], dev["resist"])
+                del dev
             else:
-                v = _measure(cfg, target, field, float(d))[0]
+                v, by, _ = _measure(cfg, target, field, float(d))
+            if details is not None:
+                # 保留扫描原值，SRAF 安全限制由显示端另行叠加。
+                _store_metrics(details[i, j], v, by)
             for key, array in result.items():
                 array[i, j] = v[key]
             if guard is not None and ratios[i,j]>.9:
@@ -459,6 +553,14 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
                 best = key, (i, j)
 
     check()
+    if details is not None:
+        result["_metrics"] = details
+    if preview is not None:
+        result["latent_preview"] = preview
+    if contrast is not None:
+        result["_contrast_preview"] = contrast
+    if fixed_preview is not None:
+        result["_fixed_preview"] = fixed_preview
     if guard is not None:result['sraf_peak']=ratios
     i, j = best[1]
     w = window(focus, passed[:, j], i)

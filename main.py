@@ -15,6 +15,7 @@ from PySide6 import QtWidgets as W, QtGui as G, QtCore as C
 from PySide6.QtCore import Qt
 import numpy as np
 import sampling
+import result_browser
 import layout,source,zernike,config,process,resist,optimize,optics
 from viewer import Viewer
 from analysis_ui import Analysis
@@ -135,10 +136,16 @@ class Worker(C.QThread):
         super().__init__(parent);self.c=c;self.kind=kind;self.stop=threading.Event();self.error=None;self.output=None
     def run(self):
         try:
+            if self.stop.is_set():return
             if self.kind=='section':
                 self.output=axial_stack(self.c,self.tick.emit,self.stop.is_set)
             else:
+                started=time.perf_counter()
                 self.output=calculate(self.c,self.kind,self.tick.emit,self.stop.is_set)
+                if result_browser.large(self.output) and not self.stop.is_set():
+                    self.tick.emit(1.,'准备大图浏览和首个工况的全分辨率显影…')
+                    result_browser.prepare(self.output, self.stop.is_set)
+                    self.output['seconds']=time.perf_counter()-started
         except InterruptedError:pass
         except Exception:self.error=traceback.format_exc()
 
@@ -212,6 +219,13 @@ class Settings(W.QScrollArea):
                     form.addRow(self.sample_hint)
                     self.grid_action=button('',self.refine_grid)
                     form.addRow(self.grid_action)
+                if key=='focus_span':
+                    w.setToolTip('最大半宽 100 μm（100000 nm），总跨度 200 μm。扫描以中心离焦为基准。')
+                if key=='focus_steps':
+                    self.focus_hint=label('','muted')
+                    self.focus_hint.setWordWrap(True)
+                    self.focus_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    form.addRow(self.focus_hint)
                 if key=='smo_steps':
                     self.smo_hint=label('','muted');self.smo_hint.setWordWrap(True)
                     self.smo_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
@@ -289,6 +303,19 @@ class Settings(W.QScrollArea):
             color='#a63716' if need is None or need>n else '#805109' if hint else '#086761'
             self.sample_hint.setStyleSheet(f'padding:3px;color:{color};')
         self.sample_hint.setVisible(show)
+        center,span,steps=(current[k] for k in ('focus','focus_span','focus_steps'))
+        if span and steps>1:
+            step=2*span/(steps-1)
+            note=f"离焦 {center-span:+.8g} 至 {center+span:+.8g} nm，步距 {step:.6g} nm。"
+            if span>=1000:
+                note+=f" 半宽 {span/1000:g} μm。建议粗扫后再缩小范围细扫。"
+                if max(abs(center-span), abs(center+span))*current['na'] > side/2:
+                    note+=" 大离焦时注意周期副本重叠。"
+            if steps%2==0:
+                note+=" 偶数个焦面不含中心。"
+        else:
+            note=f"仅计算中心离焦 {center:+.8g} nm。"
+        self.focus_hint.setText(note)
         self.sync_rules(current)
         active=current['smo_on']
         mode=current['smo_mode']
@@ -325,7 +352,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.85');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.86');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -392,16 +419,33 @@ class Window(W.QMainWindow):
         self.tabs.setTabEnabled(2,False)
         self.summary=label('尚未计算','muted');self.summary.setWordWrap(True);panel.addWidget(self.summary)
         self.sliders=[]
+        self.browser=result_browser.Browser(self)
+        self.browser.ready.connect(self._show_frame)
+        self.browser.failed.connect(self._frame_error)
+        self.browser.idle.connect(self._browser_idle)
+        self.refreshing=self.closing=self.refresh_failed=False
+        self.waiting_worker=None
+        self.displayed=None
+        self.preview_timer=C.QTimer(self,singleShot=True)
+        self.preview_timer.timeout.connect(self._preview)
+        self.preview_info=label('', 'muted')
+        self.preview_info.setAlignment(Qt.AlignCenter)
+        self.preview_info.setWordWrap(True)
+        self.view.pages.addWidget(self.preview_info)
         self.browse=W.QFrame();self.browse.setObjectName('panel');b=line(self.browse,9)
         for title in ('离焦','剂量'):
             b.addWidget(label(title))
             slider=W.QSlider(Qt.Horizontal);slider.valueChanged.connect(self.draw);self.sliders.append(slider)
+            slider.sliderReleased.connect(self.draw)
             b.addWidget(slider,1)
-        self.return_best=button('返回最优点',self.best);b.addWidget(self.return_best);b.addWidget(button('采用当前点',self.apply_point))
+        self.return_best=button('返回最优点',self.best);b.addWidget(self.return_best)
+        self.adopt=button('采用当前点',self.apply_point);b.addWidget(self.adopt)
+        self.retry=button('重新加载',self.draw);self.retry.hide();b.addWidget(self.retry)
         self.browse.setEnabled(False);panel.addWidget(self.browse)
         tools=W.QHBoxLayout();panel.addLayout(tools)
         for t,cb in [('衍射级次',self.orders),('光子统计',self.stats),('收敛检查',lambda:self.editor('fidelity')),('编辑优化版图',self.edit_result)]:
             btn=button(t,cb);tools.addWidget(btn);self.editables.append(btn)
+            if t=='光子统计':self.stats_btn=btn
         self.use=btn;btn.setEnabled(False)
         self.light_only=button('只采用优化光源',self.adopt_source)
         self.light_only.setToolTip('保留当前版图与计量目标，把优化后的照明用于曝光。')
@@ -458,8 +502,12 @@ class Window(W.QMainWindow):
         elif self.mode>=0:
             self.results[self.mode]=(self.record,self.stale)
             self.positions[self.mode]=([w.value() for w in self.sliders],self.tabs.currentIndex())
+        self.preview_timer.stop()
+        self.browser.cancel()
+        self.refreshing=self.refresh_failed=False
+        self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.85    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.86    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -482,11 +530,12 @@ class Window(W.QMainWindow):
         self.settings.verticalScrollBar().setValue(0)
         for w in (self.once,self.run):w.setVisible(i==0)
         self.tabs.setTabVisible(2,i==1)
-        self.record,old=self.results.get(i,(None,False))
+        self.record,old=self.results.pop(i,(None,False))
         self.display(bool(self.record));self.enable(True)
         if self.record:
-            self.present(self.record)
-            pos,tab=self.positions[i];self.pick(*pos);self.tabs.setCurrentIndex(tab);self.comparison_mode(tab)
+            pos,tab=self.positions[i]
+            self.present(self.record,pos)
+            self.tabs.setCurrentIndex(tab);self.comparison_mode(tab)
             if old:
                 self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
         else:
@@ -575,6 +624,7 @@ class Window(W.QMainWindow):
             else:
                 self.status.setText('已采用新导入的版图作为曝光目标。')
     def stats(self):
+        if self.refreshing or self.refresh_failed:return
         if not self.record:return self.error('请先运行一次曝光。')
         import metrology_ui
         r=self.record
@@ -587,7 +637,12 @@ class Window(W.QMainWindow):
             orders_ui.show_orders(self,c,m)
         except Exception as e:self.error(e)
     def apply_point(self):
+        if self.refreshing or self.refresh_failed or self.worker or not self.record:return
         c=self.settings.get();c.update(dose=self.current_dose,focus=self.current_focus)
+        for k,name in [('focus','中心离焦'),('dose','剂量')]:
+            w=self.settings.items[k]
+            if not w.minimum()<=c[k]<=w.maximum():
+                return self.error(f'选中点的{name}超出输入范围，未更改配置。')
         self.settings.load(c)
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
@@ -599,12 +654,21 @@ class Window(W.QMainWindow):
     def enable(self,on):
         for w in [self.settings,self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
         self.nav.setEnabled(on);self.stop.setEnabled(not on)
+        self.analysis.setEnabled(on)
         self.view.compute.setEnabled(on)
         self.browse.setEnabled(on and self.record is not None)
         self.use.setEnabled(bool(on and self.record and self.record['opt']))
         self.light_only.setEnabled(self.use.isEnabled())
+        self._selection_controls()
+    def _selection_controls(self):
+        ready=not self.refreshing and not self.refresh_failed and self.worker is None and self.mode!=2 and self.run.isEnabled()
+        self.adopt.setEnabled(ready and self.record is not None)
+        self.export_btn.setEnabled(ready and self.record is not None)
+        self.stats_btn.setEnabled(ready and self.record is not None)
+        self.view.compute.setEnabled(ready)
+        self.view.setEnabled(not (self.refreshing or self.refresh_failed))
     def start_section(self):
-        if self.worker or self.record is None or len(self.record['result']['focus'])!=1:
+        if self.refreshing or self.refresh_failed or self.worker or self.record is None or len(self.record['result']['focus'])!=1:
             return
         self.log("补算轴向空中像 · 复用当前结果对应的掩模和光源")
         self.enable(False)
@@ -645,9 +709,15 @@ class Window(W.QMainWindow):
                 diag=dict(c,source='custom',source_points=points.tolist())
             except ValueError as e:return self.error(e)
         for note in sampling.diagnostics(diag):self.log(note)
+        self.browser.cancel()
+        self.preview_timer.stop()
         self.enable(False);self.progress.setValue(0);self.status.setText('准备曝光计算…')
         w=self.worker=Worker(c,kind,self)
-        w.tick.connect(self.progress_update);w.finished.connect(self.complete);w.start()
+        w.tick.connect(self.progress_update);w.finished.connect(self.complete)
+        if self.browser.job is None:
+            w.start()
+        else:
+            self.waiting_worker=w
     def progress_update(self,f,t):self.log(f"{100*f:5.1f}%  {t}");self.progress.setValue(round(f*1000));self.status.setText(t)
     def interrupt(self):
         if self.worker:self.worker.stop.set();self.status.setText('正在安全取消…')
@@ -668,25 +738,36 @@ class Window(W.QMainWindow):
                 self.present(w.output)
                 w.output['log']='\n'.join(self.logs.toPlainText().splitlines()[max(0,self.log_start-1):])+'\n'+self.status.text()
         except Exception:self.error(traceback.format_exc())
-        finally:self.log(w.error or self.status.text());self.enable(True);w.deleteLater()
-    def present(self,record):
+        finally:
+            self.log(w.error or self.status.text());self.enable(True);w.deleteLater()
+            if self.closing:
+                C.QTimer.singleShot(0,self.close)
+            elif self.refreshing and self.browser.target is None:
+                self.draw()
+    def present(self,record,selection=None):
+        self.preview_timer.stop()
+        self.browser.bind(record)
+        self.results.pop(self.mode,None)
+        self.refreshing=self.refresh_failed=False
+        self.retry.hide()
+        self.displayed=None
         self.display(True);self.record=record;self.stale=False
         c=record['c'];r=record['result'];opt=record['opt']
         self.tabs.setTabEnabled(2,opt is not None)
         self.tabs.setTabEnabled(1,record['kind']!='single')
         if record['kind']!='single':self.analysis.set_result(c,record['goal'],r)
         for slider,axis in zip(self.sliders,['focus','dose']):
-            slider.setTracking(c['n']<2048)
-            slider.setToolTip('大网格下松开滑块后刷新成像与计量。' if c['n']>=2048 else '')
+            slider.setTracking(True)
+            slider.setToolTip('拖动时显示缩略预览，松开后恢复全分辨率。' if result_browser.large(record) else '')
             slider.blockSignals(True);slider.setRange(0,len(r[axis])-1);slider.blockSignals(False)
-        self.best()
-        if opt is not None:
+        self.pick(*(selection if selection is not None else r['best']))
+        if opt is not None and getattr(self,'_compared',None) is not opt:
             base=opt['baseline'];f=c['focus'];d=c['dose']
             after=opt['after_image']
             a,b=[resist.develop(dict(c,stochastic_on=False),im,d) for im in (base,after)]
             self.comparison.set_result(record['original'],record['goal'],opt,base,after,a,b)
-            self.tabs.setCurrentIndex(2)
-        else:self.tabs.setCurrentIndex(0)
+            self._compared=opt
+        self.tabs.setCurrentIndex(2 if opt is not None else 0)
         self.comparison_mode(self.tabs.currentIndex())
         self.progress.setValue(1000)
         self.return_best.setEnabled(bool(r['found']))
@@ -695,22 +776,109 @@ class Window(W.QMainWindow):
         self.status.setText(f"{state}   ·   {record['seconds']:.2f} s    |    {len(r['focus'])} 焦面 × {len(r['dose'])} 剂量")
         self.enable(True)
     def pick(self,i,j):
+        if self.worker or self.closing:return
         for w,v in zip(self.sliders,[i,j]):
             w.blockSignals(True);w.setValue(v);w.blockSignals(False)
         self.tabs.setCurrentIndex(0);self.draw()
     def best(self):
         if self.record:self.pick(*self.record['result']['best'])
+    def _point(self):
+        return tuple(w.value() for w in self.sliders)
     def draw(self,*args):
-        if not self.record:return
-        rec=self.record;c=rec['c'];r=rec['result'];i,j=[w.value() for w in self.sliders]
+        if not self.record or self.mode==2 or self.closing or self.worker:return
+        rec=self.record
+        key=i,j=self._point()
+        if rec['kind']!='single':
+            self.analysis.set_current(i,j)
+        if not result_browser.large(rec):
+            if not args and self.sender() in self.sliders and self.displayed==key:
+                return
+            c=rec['c'];r=rec['result']
+            frame=process.evaluate(c,r['images'][i],r['dose'][j],rec['goal'],stochastic=c['stochastic_on'])
+            return self._show_frame(key,frame)
+        dragging=any(w.isSliderDown() for w in self.sliders)
+        frame=self.browser.request(key,dragging)
+        if frame is not None:
+            return self._show_frame(key,frame)
+        first=not self.refreshing
+        self.refreshing=True
+        self.refresh_failed=False
+        self.retry.hide()
+        if first:
+            self._selection_controls()
+            self.view.metrics.clearContents()
+            self.view.pages.setCurrentWidget(self.preview_info)
+            self.view.views[2].contour.setVisible(False)
+            self.view.views[2].header.setText('显影响应 · 预览')
+            self.view.views[0].set_data(rec['mask'],rec['c']['size'],fixed=1.)
+            for panel in self.view.views[1:]:
+                panel.readout.setText('松开后可读取原始像素')
+                panel.im.setVisible(False)
+                panel.info.setText('刷新中')
+            self.view.label.setText('截面')
+            for label in (self.view.legend,self.view.scale,self.view.peak,self.view.ramp):
+                label.hide()
+        r=rec['result']
+        for label,value in zip(self.values,(f"{r['focus'][i]:+.3f}",f"{r['dose'][j]:.3f}")):
+            label.setText(value)
+        noisy=rec['c']['stochastic_on']
+        for label,k in zip(self.values[2:4],('cd','epe')):
+            value=r[k][i,j]
+            label.setText(f'{value:.3f}' if not noisy and np.isfinite(value) else '—')
+        if self.displayed is None:self.values[4].setText('—')
+        self.values[-1].setText('预览' if dragging else '刷新中')
+        self.values[-1].setStyleSheet('color:#946000')
+        self.summary.setText('缩略预览仅用于定位，松开后显示原网格显影。'+
+            ('随机响应将在原网格重新计算。' if noisy else '上方 CD 和 EPE 取自原网格工艺窗口。'))
+        self.preview_info.setText('正在准备全分辨率显影与截面…' if not dragging else '松开滑块查看全分辨率截面与分方向计量')
+        if not self.preview_timer.isActive():
+            self.preview_timer.start(0 if first else 16)
+    def _preview(self):
+        if not self.refreshing or not self.record or self.mode==2:return
+        air,resist_preview=result_browser.preview(self.record,*self._point())
+        for panel,img,limit in zip(self.view.views[1:],(air,resist_preview),(None,1.)):
+            if img is not None:
+                panel.preview(img,self.record['c']['size'],fixed=limit)
+                panel.im.setVisible(True)
+                panel.info.setText('缩略预览')
+            else:
+                panel.im.setVisible(False)
+                panel.info.setText('等待原图')
+    def _frame_error(self,message):
+        self.log(message)
+        # Restore a known-good point without leaving the sliders on the failed one.
+        if self.displayed is not None and (self.browser.token,self.displayed) in self.browser.cache:
+            self.pick(*self.displayed)
+        else:
+            self.refreshing=False
+            self.refresh_failed=True
+            self.preview_timer.stop()
+            self._selection_controls()
+            self.retry.show()
+            self.values[-1].setText('刷新失败')
+            self.preview_info.setText('当前工况无法显示，请选择其他工况或重新计算。')
+        self.error(message)
+    def _show_frame(self,key,frame):
+        if (not self.record or self.mode==2 or self.closing or
+                self.record is not self.browser.record or self._point()!=key):
+            return
+        self.preview_timer.stop()
+        rec=self.record;c=rec['c'];r=rec['result'];i,j=key
         self.current_img=im=r['images'][i];self.current_dose=d=float(r['dose'][j]);self.current_focus=f=float(r['focus'][i])
-        dev,v,by=process.evaluate(c,im,d,rec['goal'],stochastic=c['stochastic_on'])
+        dev,v,by=frame
         self.dev=dev
         peak=r.get('sraf_peak')
-        if peak is not None and peak[i,j]>.9:v['passed']=False
+        if peak is not None and peak[i,j]>.9:v=dict(v,passed=False)
         focus,stack=rec.get('stack',(r['focus'],r['images']))
         self.view.set_stack(focus,stack,f)
+        for panel in self.view.views[1:]:
+            panel.im.setVisible(True)
+        self.view.views[2].header.setText(self.view.views[2].title)
         self.view.update_data(c,rec['mask'],rec['goal'],im,dev,by)
+        self.displayed=key
+        self.refreshing=self.refresh_failed=False
+        self.retry.hide()
+        self._selection_controls()
         def num(x):return f'{x:.3f}' if x is not None and np.isfinite(x) else '—'
         dof=('≥ ' if r['clipped'] else '')+num(r['dof']) if len(r['focus'])>1 and r['limits'] else '—'
         for w,t in zip(self.values,[f'{f:+.3f}',f'{d:.3f}',num(v['cd']),num(v['epe']),dof,'合格' if v['passed'] else '超差' if v['valid'] else '失效']):w.setText(t)
@@ -726,15 +894,28 @@ class Window(W.QMainWindow):
         if epe_limit:msg+=f"   ·   EPE ≤ {epe_limit:g} nm"
         if c.get('mask_reference'):msg+='   ·   固定原目标'
         self.summary.setText(msg+'    ·    '+('单次随机显示，窗口按无噪声计算' if c['stochastic_on'] else 'DOF 取最佳剂量下的连续合格区间')+'    ·    '+('自绘按 EPE 判定' if c['pattern']=='custom' else f"CD 公差 ±{100*c['tolerance']:.1f}%"))
+    def _browser_idle(self):
+        if self.waiting_worker is not None:
+            w,self.waiting_worker=self.waiting_worker,None
+            w.start()
+        elif self.closing:
+            C.QTimer.singleShot(0,self.close)
     def closeEvent(self,event):
         if self.scan_busy():
             if self.wafer.job:self.wafer.stop()
             event.ignore();return
-        if self.worker:
-            self.interrupt();event.ignore();return
+        self.browser.bind(None)
+        self.preview_timer.stop()
+        if self.worker or self.browser.job is not None:
+            self.interrupt()
+            self.closing=True
+            self.setEnabled(False)
+            event.ignore()
+            return
         event.accept()
 
     def export(self):
+        if self.refreshing or self.refresh_failed or self.worker or self.mode==2:return
         if not self.record:return self.error('请先运行一次曝光。')
         dest=W.QFileDialog.getExistingDirectory(self,'选择目录，将创建独立结果文件夹')
         if not dest:return
@@ -744,7 +925,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.85',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.86',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'
@@ -841,6 +1022,25 @@ def smoke(q,w):
         w.nav.setCurrentIndex(int(kind=='opt'))
         a=calculate(c,kind,lambda *_:None,lambda:False);w.present(a);q.processEvents()
         assert w.current_img.shape==(256,256) and np.isfinite(w.current_img).all()
+    w.nav.setCurrentIndex(0)
+    demo=dict(c,n=1024,focus_span=100000.,focus_steps=3,source='point',
+              polarization='scalar',scan_on=False,dose_mode='range',dose_steps=2)
+    w.settings.load(demo)
+    w.run.click()
+    deadline=time.monotonic()+35
+    while w.worker and time.monotonic()<deadline:
+        q.processEvents();time.sleep(.005)
+    assert not w.worker and w.record['result']['focus'][-1]==100000.
+    w.sliders[0].setSliderDown(True)
+    w.pick(0,1);q.processEvents()
+    assert w.refreshing and not w.export_btn.isEnabled()
+    w.sliders[0].setSliderDown(False)
+    deadline=time.monotonic()+20
+    while w.refreshing and time.monotonic()<deadline:
+        q.processEvents();time.sleep(.005)
+    assert w.displayed==(0,1) and w.current_focus==-100000.
+    assert w.dev['resist'].shape==(1024,1024) and w.export_btn.isEnabled()
+    w.settings.load(c)
     w.nav.setCurrentIndex(2);w.scanTabs.setCurrentIndex(1);q.processEvents()
     assert w.wafer and w.plan
     import reticle,scan
