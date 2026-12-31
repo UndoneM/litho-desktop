@@ -259,6 +259,12 @@ def _expose(c, plan, index, progress, cancel, mask):
     if c.get("mask_reference"):
         measurement_mask,_=layout.reference(c,measurement_mask)
         c=dict(c,pattern=c["mask_reference"]["pattern"])
+    large_map = mask.shape[0] >= 2048 and not local_mode
+    if large_map and progress:
+        progress(0., f"大网格扫描曝光 · {len(points)} 个有效点，每点 {len(weights)} 个狭缝样本，重复工况可复用。")
+    if not local_mode and c.get("pattern") == "custom" and len(points)>1:
+        c = dict(c, _target_distances=(measurement_mask, resist._target_distances(measurement_mask)))
+        _check(cancel)
     if etc is None:
         intensity = _engine(c, mask, states, cancel)
     else:
@@ -344,6 +350,9 @@ def _expose(c, plan, index, progress, cancel, mask):
                     image += weight*intensity(profile[j], float(z))
                 else:
                     image += weight*intensity(coeff[j, 1:].tobytes(), *shifts[j], float(z))
+                if large_map and progress:
+                    fraction = (done-1+(j+1)/(len(weights)+1))/len(points)
+                    progress(fraction, f"晶圆曝光 {done}/{len(points)} · 狭缝样本 {j+1}/{len(weights)}")
                 if local_mode and progress:
                     progress((j+1)/(len(weights)+1), f"积分狭缝样本 {j+1}/{len(weights)}")
             if etc is not None:

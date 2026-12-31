@@ -1,4 +1,4 @@
-"""V1.84 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V1.85 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -10,10 +10,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.83(?![A-Za-z0-9]|\.\d)")
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.84(?![A-Za-z0-9]|\.\d)")
 ROOT = licenses.ROOT
 APP = licenses.APP
-OUTPUT = ROOT.parent / "计算光刻工具-1.84"
+OUTPUT = ROOT.parent / "计算光刻工具-1.85"
 HELP = ("README.md", "HANDBOOK.md", "references.md", "AUDIT.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
@@ -43,6 +43,11 @@ def examples():
         "03 加密采样": {"n": 512, "source_count": 256, "focus_steps": 33},
         "07 单场静态五镜": {"coeff": demo_wave,"scan12c": {**single, "scheme": "2"}},
         "08 动态五镜+变形镜": {"coeff": demo_wave,"scan12c": {**single, "scheme": "4","focus_step":0.}},
+        "11 大窗口单点照明与自动扫焦": {"size":8192., "n":1024, "pattern":"V",
+            "target":"V","cd":160., "gap":320., "length":1600., "count":3,
+            "source":"point", "polarization":"scalar", "focus_steps":5,
+            "dose_mode":"auto", "mask3d_on":False, "scan_on":False, "jitter_on":False,
+            "flare_on":False, "oob_on":False, "apo_on":False},
         "10 物镜标定示例 M1 轴向与 Z4": {"coeff": demo_wave,
             "scan12c": {**single, "scheme": "2", "objective_matrix": sample}},
     }
@@ -111,7 +116,7 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(ROOT / "tmp")
-    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v184"))
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v185"))
     docs = [*sorted(ROOT.glob("*.md")), ROOT / "LICENSE"]
     for name in ("README.md", "HANDBOOK.md", "references.md", "THIRD_PARTY.md",
                  "requirements.txt", "app.ico", "LithoDesktop.spec", "main.py"):
@@ -124,7 +129,7 @@ def main():
         if OLD_VERSION.search(content if path.name == "main.py" else content.partition("\n")[0]):
             old.append(path.name)
     if old:
-        print("请核对旧版标识 V1.83：" + "、".join(old))
+        print("请核对旧版标识 V1.84：" + "、".join(old))
     samples = dict(examples())
     if not (args.prepare or args.verify or args.zip):
         print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")

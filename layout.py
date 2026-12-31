@@ -65,6 +65,18 @@ def unpack_ink(layer, axis):
     return out
 
 
+def ink_span(layer):
+    """覆盖原始非空像素外沿的最小居中边长，预览可能漏掉细线。"""
+    axis,size = grid(layer)
+    bits = unpack_ink(layer,axis)
+    span = 0
+    for dim in (0,1):
+        indices = np.flatnonzero(bits.any(axis=dim))
+        if len(indices):
+            span = max(span,len(axis)-2*indices[0],2*(indices[-1]+1)-len(axis))
+    return size * int(span) / len(axis)
+
+
 def normalize(row):
     if isinstance(row, dict):
         pts = row.get("points")
@@ -215,7 +227,10 @@ def reference(c,actual):
     ref=c.get("mask_reference")
     if not ref:
         return actual,np.zeros_like(actual,dtype=bool)
-    axis,_=grid(c)
+    axis,side=grid(c)
+    for layer in (ref["ink"],ref["sraf"]):
+        if side < layer["size"] and ink_span(layer)>side:
+            raise ValueError("缩小会裁切原目标或辅助层，请恢复原图幅。")
     target=unpack_ink(ref["ink"],axis)
     bars=unpack_ink(ref["sraf"],axis) & (actual>=.5)
     if not target.any():raise ValueError("原目标超出复测窗口，请恢复原图幅。")

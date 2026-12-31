@@ -197,7 +197,11 @@ def _targets(c, mask, dx):
 
     from layout import standard
     pattern = c.get("pattern", "HV")
-    for i, (x, y, w, h, _) in enumerate(standard(c)):
+    # 回编的标准图形仍在原设计位置。只用当前格距把 nm 换成像素。
+    original = (c.get("mask_reference") or {}).get("ink", {})
+    design_side = float(original.get("size", n*dx))
+    design = dict(c, size=design_side) if original else c
+    for i, (x, y, w, h, _) in enumerate(standard(design)):
         for direction in ("H", "V"):
             dot = pattern == "dot"
             horizontal = "H" in pattern and i < c.get("count", 3)
@@ -207,7 +211,7 @@ def _targets(c, mask, dx):
             guard = width if c.get("count", 3) == 1 else min(width, (width+float(c.get("gap", 24)))/2)
             left = guard
             if pattern == "HV" and direction == "V":
-                h_end = -n*dx/4 + length/2
+                h_end = -design_side/4 + length/2
                 left = min(left, (v-h_end+width/2)/2)
             yield (direction, mid+u/dx, mid+v/dx, 0 if dot else length/dx,
                    width/dx, left/dx, guard/dx)

@@ -108,9 +108,14 @@ class Optics:
         self.m = fft.next_fast_len(2*h+1)
         self.freq = np.arange(-h, h+1)
         if c.get("mask3d_on", True):
+            self._check()
             a = _shadow(a, c, size/n)
         # 样点振幅的傅里叶级数。输入、输出共用同一个首像素中心，原点相位抵消。
-        self.spec = fft.ifft2(a)[np.ix_(self.freq, self.freq)]
+        self._check()
+        spectrum = fft.ifft2(a)
+        self._check()
+        self.spec = spectrum[np.ix_(self.freq, self.freq)]
+        del spectrum
         self.pol = c.get("polarization", "scalar")
         self.edge = _number(c.get("apo_edge", .95), "apo_edge", 0, 1) if c.get("apo_on", True) else 1
         self.pupil = None
@@ -191,9 +196,12 @@ class Optics:
     def _power(self, index, focus):
         self._check()
         row, col, i, j, rho, theta, slope, vec, amp = self._path(index)
+        self._check()
         power = np.zeros((self.m, self.m))
         # 限制大网格下同时分配的偏振通道数
         block = max(1, (1 << 20)//power.size)
+        # 小网格通常一次处理全部通道，沿用每个扫描场的检查频率。
+        poll = self.cancel is not None and (self.n >= 1024 or block < len(vec))
         grid = np.zeros((min(block, len(vec)), self.m, self.m), complex)
         correction = np.zeros_like(power) if len(self.fields) > 16 else None
         defocus = np.exp(1j*slope*focus)
@@ -215,20 +223,34 @@ class Optics:
                         self._remaining -= cost
             field = base * defocus
             for start in range(0, len(vec), block):
+                if poll:
+                    self._check()
                 part = vec[start:start+block]
                 g = grid[:len(part)]
                 g[:, row, col] = part*field
+                if poll:
+                    self._check()
                 e = fft.fft2(g)
+                if poll:
+                    self._check()
                 term = weight*np.sum(e.real**2 + e.imag**2, axis=0)
                 power = _accumulate(power, term, correction)
         return power
 
     def _expand(self, power):
         # 先在无混叠的小网格积分，再补零合成全分辨率图，保持直流值。
+        self._check()
         small = np.ix_(self.freq % self.m, self.freq % self.m)
         full = np.zeros((self.n, self.n), complex)
-        full[np.ix_(self.freq, self.freq)] = fft.ifft2(power)[small]*self.transfer
+        spectrum = fft.ifft2(power)
+        self._check()
+        band = spectrum[small]
+        del spectrum
+        full[np.ix_(self.freq, self.freq)] = band*self.transfer
+        del band
+        self._check()
         out = fft.fft2(full, overwrite_x=True).real
+        self._check()
         if not np.isfinite(out).all():
             raise FloatingPointError("成像结果非有限，请检查参数和全亮场透射率")
         return np.maximum(out, 0.)

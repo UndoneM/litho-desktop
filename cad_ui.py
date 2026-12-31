@@ -7,9 +7,11 @@ from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import (QColor, QFont, QFontDatabase, QFontMetrics, QImage, QImageReader,
                            QPainter, QPainterPath, QPen, QPolygonF, QKeySequence, QShortcut)
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLineEdit,
     QTabWidget, QSpinBox, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget)
+import config
 import layout
+import sampling
 
 
 def spin(value, low, high):
@@ -214,8 +216,17 @@ class Canvas(QWidget):
             anchor = QPointF(self.width()/2,self.height()/2)
         anchor = QPointF(anchor)
         old = self.zoom
-        self.zoom = min(128.,max(.25,old*factor))
+        self.zoom = min(128. if self.d.mask else 32768.,max(.25,old*factor))
         self.offset += (anchor-self.origin())*(1-self.zoom/old)
+        self.update()
+
+    def zoom_selection(self):
+        box = self.d.selection_box
+        if box is None or box.isEmpty():
+            self.d.info.setText("请先选择要放大的矢量图元")
+            return
+        self.zoom_at(.8*self.d.size/max(box.width(),box.height())/self.zoom)
+        self.offset = QPointF(-box.center().x(),box.center().y())*self.scale()
         self.update()
 
     def wheelEvent(self,e):
@@ -368,9 +379,12 @@ class Canvas(QWidget):
                 return
             if idx not in d.selection:
                 d.select([idx])
+        if t in (6,7) and not d.can_edit_ink():
+            return
         self.start = q
         if t in (6,7):
             d.remember()
+            d.native_ink = None
             self.stroke(q)
         elif t==8:
             self.measure = (q,q)
@@ -470,6 +484,7 @@ class Editor(QDialog):
         self.n = len(self.axis)
         self.dx = self.size/self.n
         self.rows,self.ink = layout.layers(c,self.axis)
+        self.track_ink(self.c.get("layout"))
         self.history, self.future = [], []
         self.selection = []
         self.canvas = Canvas(self)
@@ -529,6 +544,12 @@ class Editor(QDialog):
         side = QVBoxLayout()
         body.addLayout(side)
         side.addWidget(self.title)
+        if not mask:
+            line = QHBoxLayout()
+            side.addLayout(line)
+            self.resize_button = button(line,"物理边长与计算网格",self.resize_dialog)
+            button(line,"放大选区",self.canvas.zoom_selection).setToolTip(
+                "仅缩放视图。橙色轮廓为矢量边界，亮区为实际网格采样。")
         self.pick = QComboBox()
         self.pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.pick.currentIndexChanged.connect(self.selected)
@@ -682,7 +703,8 @@ class Editor(QDialog):
         self.canvas.update()
 
     def refresh(self,i):
-        self.title.setText(("掩模局部" if self.mask else "晶圆侧")+f" ±{self.size/2:g} nm    +X →    +Y ↑")
+        title = f"掩模局部 ±{self.size/2:g}" if self.mask else f"晶圆侧 {self.n}²  ±{self.size/2:.12g}"
+        self.title.setText(title+" nm    +X →    +Y ↑")
         self.pick.blockSignals(True)
         self.pick.clear()
         self.pick.addItem("选择矢量图元")
@@ -695,7 +717,9 @@ class Editor(QDialog):
 
     def snapshot(self):
         # 图元和配置只整体替换，位图单独按位压缩。
-        return self.c,self.rows.copy(),np.packbits(self.ink),self.selection.copy()
+        tools = (self.step,self.diameter,self.extent,self.pitch_x,self.pitch_y)
+        return (self.c,self.rows.copy(),np.packbits(self.ink),self.selection.copy(),
+                self.native_ink,tuple(f.value() for f in tools))
 
     def remember(self):
         self.history.append(self.snapshot())
@@ -703,6 +727,112 @@ class Editor(QDialog):
         self.future.clear()
         self.back.setEnabled(True)
         self.forward.setEnabled(False)
+
+    def track_ink(self,data):
+        # 不同格距或视场下，self.ink 仅作预览，保留原层供保存及再次换网格。
+        layer = data.get("ink") if isinstance(data,dict) else None
+        self.native_ink = None
+        if not self.mask and layer and (layer["n"],layer["size"]) != (self.n,self.size):
+            self.native_ink = layer
+
+    def can_edit_ink(self):
+        layer = self.native_ink
+        if layer is None:
+            return True
+        span = layout.ink_span(layer)
+        # 原像素边界对齐且全部落在新视场内时，可无损转入当前编辑网格。
+        ratio = float(layer["size"])/int(layer["n"])/self.dx
+        if not span or (span <= self.size and ratio.is_integer()
+                        and (self.n-int(layer["n"])*int(ratio))%2 == 0):
+            return True
+        self.info.setText(f"为保留原位图，请恢复边长 {layer['size']} nm、{layer['n']}² 网格后编辑，或清空位图。")
+        return False
+
+    def resize_layout(self,size,n):
+        if self.mask:
+            raise ValueError("掩模局部窗口尺寸固定")
+        size = layout.number(size,True)
+        if not 32 <= size <= config.MAX_SIZE_NM or n not in config.GRID_SIZES:
+            raise ValueError("边长或计算网格超出范围")
+        if (size,n) == (self.size,self.n):
+            return
+        cfg = dict(self.c,size=size,n=int(n),pattern="custom")
+        required = sampling.required_grid(cfg)
+        if required is None or n < required:
+            raise ValueError(sampling.grid_hint(cfg) or "光学采样不足")
+        if size < self.size:
+            if self.rows and max(map(abs,bounds(self.rows).getCoords())) > size/2 + 1e-9:
+                raise ValueError("缩小会裁切矢量图元，请先移动或删除越界图元。")
+            ref = cfg.get("mask_reference") or {}
+            for key in ("ink","sraf"):
+                if ref.get(key) and layout.ink_span(ref[key]) > size:
+                    raise ValueError("缩小会裁切固定目标或辅助层。")
+        layer = self.native_ink
+        if layer is None and self.ink.any():
+            layer = layout.pack_ink(self.ink,self.size)
+        if size < self.size and layer and layout.ink_span(layer) > size:
+            raise ValueError("缩小会裁切位图，请先处理边缘笔迹。")
+        axis,_ = layout.grid(cfg)
+        ink = layout.unpack_ink(layer,axis)
+        self.remember()
+        self.canvas.reset()
+        self.c,self.ink = cfg,ink
+        self.set_grid(axis,size)
+        self.track_ink({"ink":layer})
+        self.refresh(self.selection)
+
+    def resize_dialog(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("晶圆侧曝光版图")
+        form = QFormLayout(dlg)
+        form.addRow(QLabel("以原点为中心调整物理范围，图形位置和尺寸保持不变。"))
+        side = QLineEdit(str(self.size))
+        form.addRow(f"物理边长 nm（32–{config.MAX_SIZE_NM}）",side)
+        grid = QComboBox()
+        for n in config.GRID_SIZES:
+            grid.addItem(f"{n} × {n}",n)
+        grid.setCurrentIndex(grid.findData(self.n))
+        form.addRow("计算网格",grid)
+        hint = QLabel()
+        hint.setWordWrap(True)
+        hint.setMinimumWidth(380)
+        form.addRow(hint)
+        bar = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        form.addRow(bar)
+
+        def preview():
+            n = grid.currentData()
+            try:
+                size = layout.number(side.text(),True)
+                if not 32 <= size <= config.MAX_SIZE_NM or n is None:
+                    raise ValueError("请在范围内填写边长并选择网格。")
+                cfg = dict(self.c,pattern="custom",n=n,size=size)
+                warning = sampling.grid_hint(cfg)
+                if size/n > self.dx:
+                    warning += " 格距变大，细线或间隙可能消失。原位图保留。"
+                hint.setText(f"当前 {self.dx:.8g} nm/格 → 调整后 {size/n:.8g} nm/格\n{warning}")
+                required = sampling.required_grid(cfg)
+                valid = required is not None and n >= required
+            except ValueError as exc:
+                hint.setText(str(exc))
+                valid = False
+            bar.button(QDialogButtonBox.Ok).setEnabled(valid)
+
+        def apply():
+            try:
+                self.resize_layout(side.text(),grid.currentData())
+            except ValueError as exc:
+                hint.setText(str(exc))
+                return
+            dlg.accept()
+
+        side.textChanged.connect(preview)
+        grid.currentIndexChanged.connect(preview)
+        bar.accepted.connect(apply)
+        bar.rejected.connect(dlg.reject)
+        preview()
+        dlg.exec()
+        dlg.deleteLater()
 
     def set_grid(self,axis,size):
         if self.size == size and len(axis) == self.n:
@@ -722,8 +852,13 @@ class Editor(QDialog):
         self.canvas.reset()
         if src:
             dst.append(self.snapshot())
-            self.c,self.rows,bits,i = src.pop()
-            self.set_grid(*layout.grid(self.c))
+            self.c,self.rows,bits,i,self.native_ink,values = src.pop()
+            axis,size = layout.grid(self.c)
+            if (size,len(axis)) != (self.size,self.n):
+                self.set_grid(axis,size)
+                tools = (self.step,self.diameter,self.extent,self.pitch_x,self.pitch_y)
+                for f,value in zip(tools,values):
+                    f.setValue(value)
             self.ink = np.unpackbits(bits,count=self.n**2).reshape(self.n,self.n).view(bool)
             self.refresh(i)
         self.back.setEnabled(bool(self.history))
@@ -758,6 +893,7 @@ class Editor(QDialog):
         self.canvas.reset()
         self.c,self.rows,self.ink = cfg,rows,ink
         self.set_grid(axis,size)
+        self.track_ink(cfg.get("layout"))
         self.canvas.fit()
         self.refresh(-1)
 
@@ -904,6 +1040,7 @@ class Editor(QDialog):
     def erase(self,all_layers=False):
         self.remember()
         self.canvas.reset()
+        self.native_ink = None
         if all_layers:
             self.rows.clear()
         self.ink.fill(False)
@@ -928,7 +1065,10 @@ class Editor(QDialog):
         if not bits.any():
             self.info.setText("无透光像素，请调整阈值或导入尺寸")
             return
+        if not self.replace.isChecked() and not self.can_edit_ink():
+            return
         self.remember()
+        self.native_ink = None
         if self.replace.isChecked():
             self.rows.clear()
             self.ink.fill(False)
@@ -956,7 +1096,9 @@ class Editor(QDialog):
 
     def config(self):
         data = {"shapes":deepcopy(self.rows)}
-        if self.ink.any():
+        if self.native_ink is not None:
+            data["ink"] = deepcopy(self.native_ink)
+        elif self.ink.any():
             data["ink"] = layout.pack_ink(self.ink,self.size)
         return dict(self.c,pattern="custom",layout=data)
 

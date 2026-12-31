@@ -2,11 +2,14 @@
 import source
 from copy import deepcopy
 
+MAX_SIZE_NM = 32768
+GRID_SIZES = (128, 256, 512, 1024, 2048, 4096)
+
 groups=[
 ('版图与采样',[
 ('pattern','曝光图案','HV',{'HV':'H + V 线组','H':'水平线 H','V':'垂直线 V','dot':'圆点阵列','custom':'自定义版图'}),
-('size','版图边长 / nm',256.,32,4096),('n','计算网格',256,{i:f'{i} × {i}' for i in [128,256,512,1024,2048]}),
-('cd','目标 CD / nm',20.,.1,2048),('gap','边缘间距 / nm',24.,0,2048),('length','线长 / nm',110.,1,4096),('count','每组数量',3,1,256)]),
+('size','版图边长 / nm',256.,32,MAX_SIZE_NM),('n','计算网格',256,{i:f'{i} × {i}' for i in GRID_SIZES}),
+('cd','目标 CD / nm',20.,.1,MAX_SIZE_NM),('gap','边缘间距 / nm',24.,0,MAX_SIZE_NM),('length','线长 / nm',110.,1,MAX_SIZE_NM),('count','每组数量',3,1,256)]),
 ('焦面与剂量',[
 ('focus','中心离焦 / nm',0.,-5000,5000),('focus_span','离焦扫描半宽 / nm',80.,0,2000),('focus_steps','焦面采样数',9,1,301),
 ('dose','剂量 / mJ·cm⁻²',40.,.001,5000),('dose_mode','剂量搜索','auto',{'auto':'自动搜索','fixed':'固定剂量','range':'指定范围'}),

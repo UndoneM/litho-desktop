@@ -4,7 +4,42 @@ import math
 import numpy as np
 
 import layout
+from config import GRID_SIZES
 import source
+
+
+def required_grid(c, size=None):
+    """Smallest supported FFT grid that passes the optical bandwidth test."""
+    side = float(c.get("size", 256.) if size is None else size)
+    limit = 4 * (side*float(c.get("na", .33))/float(c.get("wavelength", 13.5)))
+    return next((n for n in GRID_SIZES if limit < n-1e-10), None)
+
+
+def grid_hint(c, size=None):
+    """Constant-time UI hint. This does not allocate a grid or traverse a layout."""
+    side = float(c.get("size", 256.) if size is None else size)
+    n = c.get("n", 256)
+    required = required_grid(c, side)
+    if required is None:
+        bound = GRID_SIZES[-1]*c.get("wavelength", 13.5)/(4*c.get("na", .33))
+        return f"超出光学采样范围。{GRID_SIZES[-1]}² 网格下边长须小于 {bound:.6g} nm，请缩小窗口。"
+    if n < required:
+        return f"光学采样不足，计算网格至少选 {required}²。"
+    if c.get("pattern") == "custom":
+        if side > 4096:
+            return "请核对最细线宽及间隙，必要时缩小窗口。"
+        return ""
+    widths = [("CD", float(c.get("cd", 20.)))]
+    if c.get("count", 3)>1 and c.get("gap", 24.)>0:
+        widths.append(("间隙", float(c.get("gap", 24.))))
+    key, width = min(widths, key=lambda x:x[1])
+    pixels = width*n/side
+    if pixels >= 8:
+        return ""
+    wanted = next((k for k in GRID_SIZES if width*k >= 8*side), None)
+    recommendation = f"建议用 {wanted}² 复核。" if wanted else f"若要每个{key}至少 8 格，建议缩小窗口。"
+    risk = "可能漏绘或并线。" if pixels < 1 else "边缘量化可能影响测量。"
+    return f"{key} 仅 {pixels:.4g} 格，{risk}{recommendation}"
 
 
 def _geometry(c):

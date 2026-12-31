@@ -1,7 +1,7 @@
 """GDSII 与晶圆侧 layout 的离线转换。
 
 导入将所选单元内的选定层展平为正图形，保留多边形，不保留层次、
-属性或文字。导出为单层，椭圆离散化，墨迹按当前网格。
+属性或文字。导出为单层，椭圆离散化，墨迹按位图原生网格生成矩形后裁窗。
 倍率为 GDS 物理尺寸 / 晶圆尺寸。所有内部长度以 nm 计。
 """
 from copy import deepcopy
@@ -20,9 +20,28 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QProgressBar, QCheckBox,
 )
 
+import config
 import layout
+import sampling
 
 from gds_worker import (MAX_SHAPES, MAX_POINTS, PRECISION, _clip, import_config, read_library, run_worker)
+
+
+# 旧窗口保留原有处理方式：整版 CAD 拦截欠采样，普通导入仅提示。
+LEGACY_SIZE_NM = 4096
+
+
+def exposure_grid(c, size):
+    """返回曝光网格和提示，不修改原配置。"""
+    if size > config.MAX_SIZE_NM:
+        return None, f"选区过大，晶圆侧最长边须 ≤ {config.MAX_SIZE_NM} nm。"
+    n = int(c.get("n", 256))
+    need = sampling.required_grid(c, size)
+    if need is None or (n < need and size <= LEGACY_SIZE_NM):
+        return None, sampling.grid_hint(c, size)
+    if n < need:
+        return need, f"为满足光学带宽，导入时自动将网格从 {n}² 提升至 {need}²。"
+    return n, ""
 
 
 def _ink_rectangles(bits, size):
@@ -43,8 +62,11 @@ def _ink_rectangles(bits, size):
 
 
 def _geometry(c):
-    axis, size = layout.grid(c)
     if c.get("pattern", "HV") == "custom":
+        # 先还原原生像素边界，避免粗曝光网格漏掉细笔迹。导出时再由 _clip 裁窗。
+        data = c.get("layout")
+        layer = data.get("ink") if isinstance(data, dict) else None
+        axis, size = layout.grid(layer) if isinstance(layer, dict) else (np.empty(0), 0)
         rows, ink = layout.layers(c, axis)
         if ink.any():
             yield from _ink_rectangles(ink, size)
@@ -108,7 +130,6 @@ class GdsDialog(QDialog):
     def __init__(self, parent, c):
         super().__init__(parent)
         self.c = deepcopy(c)
-        self.n = int(c.get("n", 256))
         self.library = self.process = self.pipe = None
         self.timer = QTimer(self)
         self.timer.setInterval(20)
@@ -164,17 +185,18 @@ class GdsDialog(QDialog):
         jump.addWidget(center)
         jump.addWidget(first)
         form.addRow(jump)
-        self.size = _length(c.get("size", 256), 32, 4096)
+        self.size = _length(c.get("size", 256), 32, config.MAX_SIZE_NM)
         self.size.setDecimals(3)
         self.mag = _length(1, .000001, 1e6)
         form.addRow("晶圆裁窗边长 (nm)", self.size)
         self.mag.setToolTip("原图为晶圆尺寸时填 1，四倍掩模填 4。只换算输入输出尺寸，不改变物镜设置。")
         form.addRow("倍率 GDS / 晶圆", self.mag)
         self.mode = QComboBox()
-        self.mode.addItems(["矢量 · 逐个编辑", "栅格 · 按当前网格采样"])
+        self.mode.addItems(["矢量 · 逐个编辑", "栅格 · 按曝光网格采样"])
         self.mode.currentIndexChanged.connect(self._invalidate)
         form.addRow("导入方式", self.mode)
         self.extent = QLabel()
+        self.extent.setWordWrap(True)
         form.addRow(self.extent)
         self.refresh = QPushButton("预览裁窗")
         self.refresh.clicked.connect(self._preview)
@@ -209,9 +231,8 @@ class GdsDialog(QDialog):
         self.status.setWordWrap(True)
         self.status.setMinimumHeight(40)
         right.addWidget(self.status)
-        self.keep_reference = QCheckBox("保留优化前的目标做复测（取消勾选将导入为新目标）")
+        self.keep_reference = QCheckBox("保留优化前的目标做复测（默认导入为独立新版图）")
         self.keep_reference.setVisible(bool(c.get("mask_reference")))
-        self.keep_reference.setChecked(bool(c.get("mask_reference")))
         right.addWidget(self.keep_reference)
         note = QLabel("仅导入裁窗内的图形。多层取并集，忽略文字和属性。矢量模式最多 2 万图元、50 万顶点。"
                       "密集图形可选栅格模式，细于网格的结构可能丢失。\n"
@@ -248,14 +269,36 @@ class GdsDialog(QDialog):
         self._preview()
 
     def _apply(self):
-        if self.result_config is not None:
-            if not self.keep_reference.isChecked():
-                self.result_config.pop("mask_reference", None)
-            self.accept()
+        if self.result_config is None:
+            return
+        ref = self.c.get("mask_reference")
+        if self.keep_reference.isChecked() and ref:
+            size = self.result_config["size"]
+            for key, label in (("ink", "原目标"), ("sraf", "SRAF 辅助层")):
+                layer = ref.get(key)
+                if layer is None:
+                    continue
+                try:
+                    span = layout.ink_span(layer)
+                except (ValueError, TypeError, AttributeError) as exc:
+                    QMessageBox.warning(self, "无法保留复测层", f"{label}数据无效，请取消保留。\n{exc}")
+                    return
+                if span > size:
+                    QMessageBox.warning(self, "无法保留复测层",
+                                        f"{label}超出当前裁窗，请扩大窗口或取消保留复测层。")
+                    return
+            self.result_config["mask_reference"] = ref
+        self.accept()
 
     def _invalidate(self):
-        self.extent.setText(f"GDS 裁窗边长 {self.size.value()*self.mag.value():g} nm"
-                            f"   ·   晶圆网格 {self.size.value()/self.n:.4g} nm")
+        size = self.size.value()
+        self.n, hint = exposure_grid(self.c, size)
+        if self.n is None and size <= LEGACY_SIZE_NM:
+            self.n = int(self.c.get("n", 256))
+        text = f"GDS 裁窗边长 {size*self.mag.value():.9g} nm"
+        if self.n is not None:
+            text += f"   ·   晶圆网格 {self.n}²，{size/self.n:.4g} nm/格"
+        self.extent.setText(text + ("\n" + hint if hint else ""))
         if self.library is not None:
             self.result_config = None
             self.apply.setEnabled(False)
@@ -398,6 +441,9 @@ class GdsDialog(QDialog):
                 a = layout.raster(self.c).astype(bool)
                 self._display(None, self.c, np.packbits(a).tobytes(), float(a.mean()))
                 return
+            if self.n is None:
+                self._error(sampling.grid_hint(self.c, self.size.value()))
+                return
             if not initial:
                 self.started = perf_counter()
             items = (self.layers.item(i) for i in range(self.layers.count()))
@@ -414,25 +460,25 @@ class GdsDialog(QDialog):
         if center is not None:
             self.x.setValue(center[0])
             self.y.setValue(center[1])
-        n = self.n
+        n = int(cfg.get("n", 256))
         bits = np.unpackbits(np.frombuffer(packed, np.uint8), count=n*n).reshape(n, n)
         bits = np.ascontiguousarray(bits[::-1])
         image = QImage(bits.data, n, n, n, QImage.Format_Indexed8).copy()
         image.setColorTable([QColor("#11283e").rgb(), QColor("#51dbc3").rgb()])
         self.view.setPixmap(QPixmap.fromImage(image).scaled(self.view.size(), Qt.KeepAspectRatio))
-        text = f"{n} × {n}   ·   {cfg.get('size', 256):g} nm   ·   透光面积 {fraction:.2%}"
+        text = f"{n} × {n}   ·   {cfg.get('size', 256):.9g} nm   ·   透光面积 {fraction:.2%}"
         if center is not None:
             data = cfg["layout"]
             label = "栅格墨迹" if "ink" in data else f"{len(data['shapes']):,} 个矢量图元"
             text += f"\n{label}   ·   用时 {perf_counter()-self.started:.2f} 秒"
             self.result_config = dict(self.c, **cfg)
+            self.result_config.pop("mask_reference", None)
             self.apply.setEnabled(True)
         if not fraction:
             text += "\n无透光采样点，请检查图形尺寸与网格。"
-        limit = 4 * cfg.get("size", 256) * self.c.get("na", .33) / self.c.get("wavelength", 13.5)
-        if limit >= n - 1e-10:
-            need = next((k for k in (128, 256, 512, 1024, 2048) if k-1e-10 > limit), None)
-            text += ("\n曝光采样不足，请缩小裁窗" + (f"或先把网格调至 {need}² 以上再导入。" if need else "。"))
+        hint = sampling.grid_hint(self.result_config if center is not None else self.c)
+        if hint:
+            text += "\n" + hint
         self.status.setText(text)
 
 

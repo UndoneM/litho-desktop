@@ -1,6 +1,7 @@
 """GDS 整版浏览和局部编辑。所有几何运算使用掩模侧 nm。"""
 from pathlib import Path
 from time import perf_counter
+from gds_ui import exposure_grid
 from gds_preview_ui import QuickView, Frames
 from reticle_fullscreen import FullScreen
 from copy import deepcopy
@@ -14,7 +15,7 @@ from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
 
-TITLE = "计算光刻工具 V1.84  ·  GDS 整版 CAD"
+TITLE = "计算光刻工具 V1.85  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 
@@ -603,16 +604,11 @@ class Editor(W.QDialog):
     def changed(self):
         w,h = self.wafer.value(), self.roi_h.value()
         side = max(w,h,32.)
-        self.roi_valid = side <= 4096
-        n = self.c.get("n",256)
-        min_grid = 4*side*self.c.get("na",.33)/self.c.get("wavelength",13.5)
-        if not self.roi_valid:
-            msg = "选区过大。请放大并重新框选，晶圆侧最长边须 ≤ 4096 nm。"
-        elif min_grid >= n - 1e-10:
-            msg = f"光学采样不足，请缩小窗口或把网格调至大于 {min_grid:.2f}。"
-            self.roi_valid = False
-        else:
-            msg = f"计算域 {side:g} nm，{side/n:.4g} nm/格。矩形外补暗。"
+        self.roi_n, msg = exposure_grid(self.c, side)
+        self.roi_valid = self.roi_n is not None
+        if self.roi_valid:
+            msg += (f"计算域 {side:.9g} nm，{self.roi_n}²，{side/self.roi_n:.4g} nm/格。"
+                    "矩形外补暗。细于网格的图形可能丢失。")
         self.roi_info.setText(msg)
         self.roi_info.setStyleSheet("color:#306675" if self.roi_valid else "color:#a14a11")
         self.extract.setEnabled(self.roi_valid and bool(self.bounds) and not self.busy
@@ -1124,7 +1120,7 @@ class Editor(W.QDialog):
         w,h = self.wafer.value(),self.roi_h.value()
         self.status.setText("正在按所选图层和倍率提取曝光图形…")
         self.request("extract",set(self.visible_specs),self.center(),max(32,w,h),
-                     self.mag.value(),self.c.get("n",256),bool(self.mode.currentIndex()),w,h)
+                     self.mag.value(),self.roi_n,bool(self.mode.currentIndex()),w,h)
 
 
 def edit(parent,c):

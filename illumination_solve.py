@@ -102,9 +102,11 @@ def _objective(w,A,transmission,target,penalty,levels):
 
 
 def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
+    check()
     if not np.ptp(mask):return
     px=c.get("size",256)/len(mask)
     ii,importance=_training_pixels(goal,roi,px)
+    check()
     engine=make(mask,rows(xy,np.ones(len(xy))))
     transmit=engine._amp(*xy.T)**2/engine.clear
     valid=transmit>0
@@ -114,13 +116,17 @@ def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
     # each direction independently, especially near a pupil stop.
     A=np.empty((len(xy),len(focuses)*len(ii)))
     threshold=c.get("threshold",12)
+    # Each direction includes full-resolution synthesis and development.
+    interval=1 if len(mask)>=2048 else 4 if len(mask)>=1024 else 32
     for j,z in enumerate(focuses):
         col=slice(j*len(ii),(j+1)*len(ii))
         for k in range(len(xy)):
             check()
             image=engine._expand(engine._power(k,z))
+            check()
             A[k,col]=resist.develop(c,image,1.)["latent"].ravel()[ii]
-            if k%32==0 or k+1==len(xy):
+            check()
+            if k%interval==0 or k+1==len(xy):
                 log(f"逐方向曝光 · 焦面 {j+1}/{len(focuses)} · 方向 {k+1}/{len(xy)}")
     target=np.tile(goal.ravel()[ii],len(focuses))
     importance=np.tile(importance,len(focuses))

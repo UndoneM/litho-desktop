@@ -77,6 +77,9 @@ def dump(obj):
     return json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False,default=lambda a:a.tolist())
 def calculate(c,kind,notify,stop):
     started=time.perf_counter()
+    # Check the final sweep budget before rasterization or the first optimization round.
+    if kind != "single":
+        process._axes(c)
     actual=layout.raster(c)
     cfg=copy.deepcopy(c)
     goal,bars=layout.reference(c,actual)
@@ -145,6 +148,12 @@ class Combo(NoWheel,W.QComboBox):pass
 class Int(NoWheel,W.QSpinBox):pass
 class Real(NoWheel,W.QDoubleSpinBox):pass
 
+class SideLength(Real):
+    def textFromValue(self,value):
+        # Retain sub-grid CAD precision without filling the control with trailing zeroes.
+        text = super().textFromValue(value)
+        return text.rstrip(self.locale().zeroDigit()).rstrip(self.locale().decimalPoint()) if self.decimals() else text
+
 class Settings(W.QScrollArea):
     changed=C.Signal()
     def __init__(self,window):
@@ -189,12 +198,20 @@ class Settings(W.QScrollArea):
                         w.currentIndexChanged.connect(self.touch)
                         w.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
                     else:
-                        w=Int() if type(d)==int else Real()
+                        w=Int() if type(d)==int else SideLength() if key=='size' else Real()
                         if type(d)!=int:
-                            w.setDecimals(4 if p[0]<.1 else 3);w.setSingleStep(.01 if p[1]<=10 else 1)
+                            w.setDecimals(9 if key=="size" else 4 if p[0]<.1 else 3);w.setSingleStep(.01 if p[1]<=10 else 1)
                         w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
                     w.setMinimumWidth(110);form.addRow(desc,w)
                 self.items[key]=w;w.setObjectName(key)
+                if key=='n':
+                    self.sample_hint=label('','muted')
+                    self.sample_hint.setWordWrap(True)
+                    self.sample_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    self.sample_hint.setTextFormat(Qt.PlainText)
+                    form.addRow(self.sample_hint)
+                    self.grid_action=button('',self.refine_grid)
+                    form.addRow(self.grid_action)
                 if key=='smo_steps':
                     self.smo_hint=label('','muted');self.smo_hint.setWordWrap(True)
                     self.smo_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
@@ -249,8 +266,29 @@ class Settings(W.QScrollArea):
         self.rule_preview.setText('\n'.join(lines))
         color,bg=('#92400e','#fff1cf') if free else ('#115e59','#def7f2')
         self.rule_preview.setStyleSheet(f"color:{color};background:{bg};border-left:4px solid {color};padding:7px;font-weight:600;")
+    def refine_grid(self):
+        if self.grid_target is not None:
+            combo=self.items['n']
+            combo.setCurrentIndex(combo.findData(self.grid_target))
+
     def sync(self):
         current=self.get()
+        n=current['n']
+        side=current['size']
+        hint=sampling.grid_hint(current)
+        need=sampling.required_grid(current)
+        self.grid_target=need if need and need>n else None
+        show=bool(hint) or side>4096 or n>2048
+        self.grid_action.setVisible(self.grid_target is not None)
+        if self.grid_target:
+            self.grid_action.setText(f'改用 {self.grid_target} × {self.grid_target} 网格')
+        if show:
+            if n==4096:
+                hint += ' 每个焦面 128 MiB，上限 23 个焦面。建议先做单点曝光。'
+            self.sample_hint.setText(f"{side/1000:.6g} μm · {side/n:.5g} nm/格。{hint.strip()}")
+            color='#a63716' if need is None or need>n else '#805109' if hint else '#086761'
+            self.sample_hint.setStyleSheet(f'padding:3px;color:{color};')
+        self.sample_hint.setVisible(show)
         self.sync_rules(current)
         active=current['smo_on']
         mode=current['smo_mode']
@@ -287,7 +325,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.84');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.85');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -421,7 +459,7 @@ class Window(W.QMainWindow):
             self.results[self.mode]=(self.record,self.stale)
             self.positions[self.mode]=([w.value() for w in self.sliders],self.tabs.currentIndex())
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.84    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.85    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -532,7 +570,10 @@ class Window(W.QMainWindow):
             replay['scan12c']=self.settings.params['scan12c']
         if self.editor('cad_ui',replay):
             self.nav.setCurrentIndex(0)
-            self.status.setText('已锁定原目标。单点曝光或扫焦只复算成像与显影。')
+            if self.settings.params.get('mask_reference'):
+                self.status.setText('已锁定原目标。单点曝光或扫焦只复算成像与显影。')
+            else:
+                self.status.setText('已采用新导入的版图作为曝光目标。')
     def stats(self):
         if not self.record:return self.error('请先运行一次曝光。')
         import metrology_ui
@@ -577,17 +618,30 @@ class Window(W.QMainWindow):
         if self.worker:return
         try:c=config.validate(self.settings.get())
         except Exception as e:return self.error(e)
+        if c['size']>4096 or c['n']>2048:
+            need=sampling.required_grid(c)
+            if need is None or need>c['n']:
+                self.settings.expand(0)
+                return self.error(sampling.grid_hint(c))
+        if kind!='single':
+            try:process._axes(c)
+            except ValueError as e:
+                self.settings.expand(1)
+                return self.error(e)
         self.log_start=self.logs.document().blockCount()
         self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
         source_desc='独立候选池' if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus') else c['source']
         self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {source_desc}")
         self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
-        diag=c
+        diag=dict(c,focus_span=0.,focus_steps=1,dose_mode='fixed') if kind=='single' else c
         if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus'):
             import illumination_solve as illum
             self.log(self.settings.smo_hint.text())
             try:
-                points=illum.start(c,illum.basis(c['smo_mode']))
+                pool=illum.basis(c['smo_mode'])
+                if c['n']>=2048:
+                    self.log(f"高分辨率优化 · 每轮光源搜索有 {len(pool)} 个候选方向，需逐方向传播。建议先用较小的局部版图试算。")
+                points=illum.start(c,pool)
                 diag=dict(c,source='custom',source_points=points.tolist())
             except ValueError as e:return self.error(e)
         for note in sampling.diagnostics(diag):self.log(note)
@@ -622,6 +676,8 @@ class Window(W.QMainWindow):
         self.tabs.setTabEnabled(1,record['kind']!='single')
         if record['kind']!='single':self.analysis.set_result(c,record['goal'],r)
         for slider,axis in zip(self.sliders,['focus','dose']):
+            slider.setTracking(c['n']<2048)
+            slider.setToolTip('大网格下松开滑块后刷新成像与计量。' if c['n']>=2048 else '')
             slider.blockSignals(True);slider.setRange(0,len(r[axis])-1);slider.blockSignals(False)
         self.best()
         if opt is not None:
@@ -688,7 +744,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.84',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.85',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'

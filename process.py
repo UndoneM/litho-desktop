@@ -476,6 +476,8 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     count = int(passed.sum())
     detail = (f"最佳离焦 {focus[i]:+.10g} nm   剂量 {dose[j]:.12g} mJ/cm²"
               if result["found"] else "无可测点")
+    if result["found"] and not count:
+        detail = f"仅候选，未通过公差   离焦 {focus[i]:+.10g} nm   剂量 {dose[j]:.12g} mJ/cm²"
     report(1., f"工艺窗口计算完成   合格 {count}/{nf*nd}   {detail}   "
                f"采样焦深 {result['dof']:.10g} nm   插值焦深 {result['dof_interp']:.10g} nm"
                + (f"（{note}）" if note else ""))
