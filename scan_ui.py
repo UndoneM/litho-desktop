@@ -220,6 +220,7 @@ class Editor(Q.QDialog):
         if self.params["mode"] == "off":
             self.params.update(mode="plane", scheme=saved.get("scheme", "0"))
         self.params["scheme"] = str(self.params["scheme"])
+        self._matrix_source, self._custom_dm = self._matrix_info(self.params.get("objective_matrix"))
         self.job = None
         self.closing = self.pending_save = False
         self.redraw = QTimer(self)
@@ -418,6 +419,12 @@ class Editor(Q.QDialog):
         f.addRow(_label("首场向 +Y。转场用九次 Bézier 曲线，按名义单轴速度、加速度和加加速度上界校验。"
                          "时间含稳定段，不含首场起步、对准与上下片。"))
         f = self._page("狭缝与 ETC")
+        self.matrix_btn = Q.QPushButton("编辑物镜灵敏度矩阵…")
+        self.matrix_btn.setAutoDefault(False)
+        self.matrix_btn.clicked.connect(self._edit_matrix)
+        f.addRow(self.matrix_btn)
+        self.matrix_info = _label("")
+        f.addRow(self.matrix_info)
         for key, label in (("slit", "缝宽 mm"), ("sag", "弓高 mm"), ("profile", "相对光强"),
                            ("samples", "沿 Y 分区"), ("sub", "时间子采样"),
                            ("weights", "从 −Y 至 +Y，逗号分隔"), ("mode", "双台调平"), ("share_z", "掩模台分担 %"),
@@ -473,6 +480,36 @@ class Editor(Q.QDialog):
         _button(row, "清除栅格", self.clear_grid)
         f.addRow(row)
 
+    @staticmethod
+    def _matrix_info(spec):
+        if spec is None:
+            return "内置五镜与变形镜", False
+        import objective_matrix
+        shape = objective_matrix.matrix(spec).shape
+        columns = shape[-1]
+        scope = "逐场 5×13" if len(shape) == 4 else "全场相同"
+        units = "物理单位" if spec["units"] == "physical" else "归一化"
+        dm = "自定义变形镜" if columns == 46 else "内置变形镜"
+        return f"自定义 · {scope} · {units} · {columns} 列\n{dm}", columns == 46
+
+    def _edit_matrix(self):
+        import objective_matrix_ui
+        current = self.params.get("objective_matrix")
+        accepted, spec = objective_matrix_ui.edit(
+            self, deepcopy(current), dm_gain=self.inputs["dm_gain"].value())
+        if not accepted:
+            return
+        try:
+            source, custom_dm = self._matrix_info(spec)
+        except ValueError as exc:
+            Q.QMessageBox.warning(self, "物镜灵敏度矩阵无效", str(exc))
+            return
+        if spec == current:
+            return
+        self.params["objective_matrix"] = deepcopy(spec)
+        self._matrix_source, self._custom_dm = source, custom_dm
+        self.changed()
+
     def _expand(self, checked):
         self.expand.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
         self.mirrors.setVisible(checked)
@@ -527,8 +564,12 @@ class Editor(Q.QDialog):
         self.inputs["mirror_gain"].setEnabled(scheme in ("2", "3", "4"))
         for key in ("mirror_stroke", "mirror_rate", "mirror_reg"):
             self.inputs[key].setEnabled(scheme in ("3", "4"))
-        for key in ("dm_gain", "dm_rate"):
-            self.inputs[key].setEnabled(scheme == "4")
+        self.inputs["dm_rate"].setEnabled(scheme == "4")
+        gain = self.inputs["dm_gain"]
+        gain.setEnabled(scheme == "4" and not self._custom_dm)
+        gain.setToolTip("46 列矩阵已包含变形镜响应，不再乘增益。" if self._custom_dm else "")
+        state = "当前生效" if scheme in ("2", "3", "4") else "当前暂不生效"
+        self.matrix_info.setText(f"{self._matrix_source}\n{state} · 适用③④⑤，变形镜仅⑤")
         self._update_imported()
         self.redraw.stop()
         self.overviews.clear()

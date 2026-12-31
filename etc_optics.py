@@ -192,6 +192,12 @@ class _Optics:
         return gram, step, w @ self.xy_rhs, w @ self.z
 
 
+def _dm(x, pos, gain):
+    u, v = np.meshgrid(np.linspace(-1, 1, 4), np.linspace(-1, 1, 4))
+    r2 = (x[:, None, None]/13-u.ravel())**2+(pos[:, None]-v.ravel())**2
+    return gain*np.exp(-r2/.36)
+
+
 def prepare(c, p, x_mm, pos, weights):
     """固定 13 列拟合静态指令，再在所需横坐标求值。pos 为缝内归一化 Y。"""
     x, pos, weights = (np.asarray(v, float) for v in (x_mm, pos, weights))
@@ -201,18 +207,29 @@ def prepare(c, p, x_mm, pos, weights):
             or not np.isfinite(weights).all() or np.any(weights < 0) or not weights.any()):
         raise ValueError('ETC 采样位置或权重无效')
     gain = p.get('mirror_gain', 10.)
-    rigid = _rigid(_X, pos)
+    spec = p.get("objective_matrix")
+    if spec is not None:
+        import objective_matrix
+        calibration = objective_matrix.normalized(spec)
+
+    def response(x_axis):
+        if spec is None:
+            return _rigid(x_axis, pos), None
+        grid = objective_matrix.evaluate(calibration, x_axis, pos)
+        return grid[..., 1:, :30], grid[..., 30:] if grid.shape[-1] == 46 else None
+
+    rigid, dm = response(_X)
     wave = _wave(c, _X, pos)
     static = _static(wave, rigid, weights, gain)
     if not np.array_equal(x, _X):
-        del rigid
-        rigid = _rigid(x, pos)
+        del rigid, dm
+        rigid, dm = response(x)
         wave = _wave(c, x, pos)
     wave[..., 1:] += rigid @ static
     sensitivity = np.zeros(wave.shape+(46,))
     sensitivity[..., 1:, :30] = rigid
-    del rigid
-    u, v = np.meshgrid(np.linspace(-1, 1, 4), np.linspace(-1, 1, 4))
-    r2 = (x[:, None, None]/13-u.ravel())**2+(pos[:, None]-v.ravel())**2
-    sensitivity[..., 3, 30:] = p.get('dm_gain', .15)*np.exp(-r2/.36)
+    if dm is None:
+        sensitivity[..., 3, 30:] = _dm(x, pos, p.get("dm_gain", .15))
+    else:
+        sensitivity[..., 30:] = dm
     return _Optics(wave, static, sensitivity, c, p, pos, gain)

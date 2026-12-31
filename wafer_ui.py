@@ -14,6 +14,76 @@ from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QImage
 import scan
 
 
+def _exposure_inputs(c, p, step):
+    """比较地图用到的输入。p 由 scan.options 补齐，步长以当前控件为准。"""
+    keys = set("pattern size n mask_reference dose focus target wavelength na mag polarization "
+               "source scan_tilt drift_x drift_y threshold".split())
+    if c.get("pattern") == "custom":
+        keys.add("layout")
+    if c.get("pattern") != "custom" or c.get("mask_reference"):
+        keys.update(("cd", "gap", "length", "count"))
+    source = c.get("source", "disk")
+    if source == "custom":
+        keys.add("source_points")
+    elif source != "point":
+        keys.add("source_count")
+        keys.update({"disk": ("outer",), "ring": ("inner", "outer")}.get(source, ("pole", "radius")))
+    inputs = {"focus_step": step}
+    for switch, fields in (
+            ("aberration_on", "coeff field_coeff arc_delta"), ("mask3d_on", "mask_height angle mask_axis"),
+            ("jitter_on", "jitter"), ("apo_on", "apo_edge"), ("pupil_on", "pupil_map"),
+            ("flare_on", "flare flare_sigma"), ("oob_on", "oob"), ("resist_on", "blur contrast"),
+            ("stochastic_on", "absorption seed")):
+        inputs[switch] = c.get(switch, switch != "stochastic_on")
+        if inputs[switch]:
+            keys.update(fields.split())
+    if "arc_delta" in keys and c.get("arc_delta") is not None:
+        keys.add("scan_count")
+    inputs.update((k, c.get(k)) for k in keys)
+    active = set("scheme extent route edge speed wait pre post slit sag vmax aw am jerk "
+                 "profile samples sub surface datum".split())
+    if p["extent"] == "custom":
+        active.add("centers")
+    if p["profile"] == "custom":
+        active.add("weights")
+    if p["datum"] == "manual":
+        active.add("origin")
+    active.update({"matrix": ("matrix", "degree", "bow"), "poly": ("poly",),
+                   "xyz": ("xyz", "xyz_method")}.get(p["surface"], ()))
+    if p["surface"] == "xyz" and p["xyz_method"] == "fit":
+        active.add("degree")
+    code = p["scheme"]
+    if code != "0":
+        active.update(("mode", "smooth", "z_limit"))
+        if p["mode"] == "plane":
+            active.update(("x_limit", "y_limit"))
+    if code in ("2", "3", "4"):
+        active.add("mirror_gain")
+        spec = p.get("objective_matrix")
+        custom_dm = False
+        if spec is not None:
+            values = np.asarray(spec["values"], dtype=float)
+            custom_dm = values.shape[-1] == 46
+            inputs["units"] = spec["units"]
+            # Z1 不参与成像，③④ 也不使用 DM 列。
+            columns = 46 if code == "4" else 30
+            inputs["response"] = values[..., 1:, :columns]
+        if code == "4":
+            active.add("dm_rate")
+            if not custom_dm:
+                active.add("dm_gain")
+    if code in ("3", "4"):
+        active.update(("mirror_stroke", "mirror_rate", "mirror_reg"))
+    inputs.update(("scan12c."+k, p.get(k)) for k in active)
+    return inputs
+
+
+def _same_inputs(a, b):
+    return a.keys() == b.keys() and all(
+        np.array_equal(v, b[k]) if isinstance(v, np.ndarray) or isinstance(b[k], np.ndarray)
+        else v == b[k] for k, v in a.items())
+
+
 class Exposure(QThread):
     progress = Signal(float, str)
 
@@ -298,6 +368,8 @@ class Editor(Q.QDialog):
         self.embedded = False
         self.base = deepcopy(c)
         self.result_config = self.job = self.data = None
+        self.map_config = self.map_inputs = None
+        self.stale = False
         self.closing = False
         self.setWindowTitle("计算光刻工具 · 全片曝光结果")
         self.setStyleSheet(STYLE)
@@ -337,7 +409,24 @@ class Editor(Q.QDialog):
         planning.addWidget(self.plan_btn)
         self.step_hint = Q.QLabel("动态波前下建议离焦步长 0，避免量化误差")
         self.step_hint.setStyleSheet("color:#96500b")
-        root.addWidget(self.step_hint)
+        hints = Q.QHBoxLayout()
+        root.addLayout(hints)
+        self.matrix_info = Q.QLabel()
+        self.matrix_info.setWordWrap(True)
+        hints.addWidget(self.matrix_info, 1)
+        hints.addWidget(self.step_hint)
+        history = Q.QHBoxLayout()
+        root.addLayout(history)
+        self.stale_hint = Q.QLabel()
+        self.stale_hint.setStyleSheet("color:#96500b; font-weight:bold")
+        self.stale_hint.setWordWrap(True)
+        history.addWidget(self.stale_hint, 1)
+        self.history_exact = Q.QPushButton("按历史方案精算选点")
+        self.history_csv = Q.QPushButton("导出历史 CSV")
+        self.history_exact.clicked.connect(lambda: self.start(True))
+        self.history_csv.clicked.connect(self.export)
+        history.addWidget(self.history_exact)
+        history.addWidget(self.history_csv)
         body = Q.QHBoxLayout()
         root.addLayout(body, 1)
 
@@ -443,7 +532,6 @@ class Editor(Q.QDialog):
         self.detail.picked.connect(self.select)
         self.step.valueChanged.connect(self.settings_changed)
         self.settings_changed()
-        self.controls()
 
     def reject(self):
         if self.isWindow():
@@ -468,18 +556,57 @@ class Editor(Q.QDialog):
             self.base = config
             self.settings_changed()
 
+    def _matches_map(self, params):
+        # 允许单独切换方案。分别按历史和当前方案比较，避免切换后
+        # 隐藏原方案使用的矩阵，或漏掉新启用的 DM 列、增益等变化。
+        original = self.data.scheme_code
+        step = self.step.value()
+        previous = dict(params, scheme=original)
+        if not _same_inputs(self.map_inputs, _exposure_inputs(self.base, previous, step)):
+            return False
+        if original == params["scheme"]:
+            return True
+        saved = dict(self.data.plan["settings"], scheme=params["scheme"])
+        return _same_inputs(_exposure_inputs(self.map_config, saved, step),
+                            _exposure_inputs(self.base, params, step))
+
     def update_scheme(self):
         if self.job:
             action = "正在导出" if self.job.export_path else "正在精算" if self.job.point else "正在运行"
             code = self.job.scheme_code
+            params = self.job.config.get("scan12c", {})
             self.scheme.setText(f"{action}方案 · {scan.SCHEMES[code]}")
         else:
             try:
-                code = scan.options(self.base)["scheme"]
+                params = scan.options(self.base)
+                code = params["scheme"]
                 self.scheme.setText("当前方案 · " + scan.SCHEMES[code])
             except ValueError as exc:
                 code = None
                 self.scheme.setText(f"请检查规划设置 · {exc}")
+            self.stale = self.data is not None and (
+                code is None or self.map_inputs is None or
+                not self._matches_map(params))
+            history = self.data is not None and not self.stale and code != self.data.scheme_code
+            # 跨越物镜启停边界时，将操作放在历史矩阵来源旁，避免误认当前方案。
+            self.history_actions = history and ((code in ("2", "3", "4")) !=
+                                                (self.data.scheme_code in ("2", "3", "4")))
+            if self.stale:
+                self.stale_hint.setText("配置已变更，历史地图仅供查看。请重新运行曝光后再精算或导出。")
+            elif history:
+                origin = "未启用物镜补偿"
+                if self.data.scheme_code in ("2", "3", "4"):
+                    from objective_matrix import describe
+                    origin = describe(self.map_config["scan12c"].get("objective_matrix"))
+                self.stale_hint.setText(f"历史地图 · {self.data.scheme} · {origin}　精算和导出使用历史配置。")
+            self.stale_hint.setVisible(self.stale or history)
+        if code in ("2", "3", "4"):
+            from objective_matrix import describe
+            source = describe(params.get("objective_matrix"))
+            self.matrix_info.setText(f"物镜矩阵 · {source}　到规划页「狭缝与 ETC」编辑")
+        else:
+            self.matrix_info.clear()
+        self.matrix_info.setVisible(code in ("2", "3", "4"))
         self.step_hint.setVisible(code in ("3", "4"))
 
     def settings_changed(self):
@@ -490,8 +617,7 @@ class Editor(Q.QDialog):
                   "87": "87 场", "custom": "导入布局"}.get(extent, extent)
         self.summary.setText(f"  {layout}    ·    {self.base.get('dose', 40):g} mJ/cm²"
                              f"    ·    焦面 {self.base.get('focus', 0):g} nm")
-        if self.data and not self.job:
-            self.status.setText(f"现有地图步长 {self.data.stats['step']:g} nm，修改后请重新运行。")
+        self.controls()
 
     def config(self):
         c = deepcopy(self.base)
@@ -506,21 +632,43 @@ class Editor(Q.QDialog):
         self.step.setEnabled(idle)
         self.cancel_btn.setText("停止导出" if self.job and self.job.export_path else "停止计算")
         self.cancel_btn.setEnabled(not idle)
-        for w in (self.csv, self.field, self.wafer, self.detail, self.exact):
+        for w in (self.field, self.wafer, self.detail):
             w.setEnabled(idle and self.data is not None)
+        ready = idle and self.data is not None and not self.stale
+        for w in (self.csv, self.exact):
+            w.setVisible(not self.history_actions)
+            w.setEnabled(ready and not self.history_actions)
+        for w in (self.history_csv, self.history_exact):
+            w.setVisible(self.history_actions)
+            w.setEnabled(ready and self.history_actions)
+
+    def _map_ready(self):
+        if self.job is not None or self.data is None:
+            return False
+        self.update_scheme()
+        self.controls()
+        return not self.stale
 
     def start(self, local, export_path=None):
         if self.job is not None:
             return
+        if local or export_path:
+            if not self._map_ready():
+                return
+            # 旧图操作始终使用产生该图的独立配置，避免重复校验大矩阵。
+            config = self.map_config
+            code = self.data.scheme_code
+        else:
+            config = self.config()
+            try:
+                params = scan.options(config)
+            except ValueError as exc:
+                self.status.setText(str(exc))
+                return
+            code = params["scheme"]
         self.progress.setValue(0)
-        config = self.map_config if local or export_path else self.config()
-        try:
-            scheme_code = scan.options(config)["scheme"]
-        except ValueError as exc:
-            self.status.setText(str(exc))
-            return
         self.job = Exposure(self, config)
-        self.job.scheme_code = scheme_code
+        self.job.scheme_code = code
         if export_path:
             self.status.setText("正在导出 CSV…")
             self.job.export_path = export_path
@@ -530,6 +678,7 @@ class Editor(Q.QDialog):
             idx = int(np.ravel_multi_index(self.detail.index, self.data.inside.shape))
             self.job.point = (self.data.plan, idx)
         else:
+            self.job.inputs = _exposure_inputs(config, params, self.step.value())
             self.job.planned = self.planned
             self.status.setText("正在规划扫描…")
         self.update_scheme()
@@ -558,7 +707,6 @@ class Editor(Q.QDialog):
         job.wait()
         self.job = None
         job.deleteLater()
-        self.update_scheme()
         if self.closing:
             self.reject()
             return
@@ -574,8 +722,10 @@ class Editor(Q.QDialog):
             self.progress.setValue(1000)
         else:
             self.map_config = job.config
+            self.map_inputs = job.inputs
             self.show_result(job.data)
             self.progress.setValue(1000)
+        self.update_scheme()
         self.controls()
         if self.log:
             self.log("晶圆曝光 · "+self.status.text())
@@ -668,6 +818,8 @@ class Editor(Q.QDialog):
         self.status.setText("所选点精算完成 · "+msg)
 
     def export(self):
+        if not self._map_ready():
+            return
         path, _ = Q.QFileDialog.getSaveFileName(self, "导出全片逐点结果", "wafer.csv", "CSV 文件 (*.csv)")
         if path:
             self.start(False, export_path=path)

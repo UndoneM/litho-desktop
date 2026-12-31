@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFontDatabase
 
 import machine
+import objective_matrix
 import zernike
 
 
@@ -131,6 +132,8 @@ class Editor(Q.QDialog):
                 QFontDatabase.addApplicationFont(str(fonts / file))
         self.base = c
         self.result_config = None
+        self.original_matrix = c.get("scan12c", {}).get("objective_matrix")
+        self.matrix_spec = self.original_matrix
         self.timer = QTimer(self, singleShot=True, interval=300)
         self.timer.timeout.connect(self.refresh)
         self.setObjectName("machine")
@@ -147,6 +150,13 @@ class Editor(Q.QDialog):
         head.addWidget(title)
         head.addStretch()
         head.addWidget(Q.QLabel("本地离线处理  ·  模板仅含示例值  ·  不改变曝光剂量"))
+        lens = Q.QHBoxLayout()
+        root.addLayout(lens)
+        self.matrix_button = _button(lens, "物镜灵敏度矩阵…", self.edit_matrix)
+        self.matrix_button.setToolTip("编辑镜组指令到 Zernike 系数的响应，按「应用所选数据」写入工程。")
+        self.matrix_source = Q.QLabel()
+        self.matrix_source.setWordWrap(True)
+        lens.addWidget(self.matrix_source, 1)
         body = Q.QHBoxLayout()
         root.addLayout(body, 1)
         self.tabs = Q.QTabWidget()
@@ -190,6 +200,14 @@ class Editor(Q.QDialog):
         self.show_page()
         self.selection()
 
+    def edit_matrix(self):
+        import objective_matrix_ui
+        gain = self.base.get("scan12c", {}).get("dm_gain", .15)
+        ok, value = objective_matrix_ui.edit(self, self.matrix_spec, dm_gain=gain)
+        if ok:
+            self.matrix_spec = value
+            self.selection()
+
     def selection(self):
         names = []
         for k, page in self.pages.items():
@@ -197,6 +215,10 @@ class Editor(Q.QDialog):
             self.tabs.setTabText(self.tabs.indexOf(page), machine.NAMES[k] + ("  ●" if use else ""))
             if use:
                 names.append(machine.NAMES[k])
+        self.matrix_source.setText(objective_matrix.describe(self.matrix_spec)
+                                   + "　仅用于扫描曝光中的补偿方案 ③ ④ ⑤")
+        if self.matrix_spec != self.original_matrix:
+            names.append("物镜灵敏度矩阵" if self.matrix_spec is not None else "物镜矩阵（恢复内置）")
         self.selected.setText("将替换  " + "、".join(names) if names else "未勾选任何数据，应用将保留当前配置")
 
     def show_page(self):
@@ -330,7 +352,13 @@ class Editor(Q.QDialog):
                 except ValueError as exc:
                     self.tabs.setCurrentWidget(page)
                     raise ValueError(f"「{machine.NAMES[k]}」{exc}") from exc
-        return machine.apply(self.base, data, apo_on=self.pages["pupil"].apo.isChecked())
+        out = machine.apply(self.base, data, apo_on=self.pages["pupil"].apo.isChecked())
+        if self.matrix_spec != self.original_matrix:
+            if self.matrix_spec is None:
+                out["scan12c"].pop("objective_matrix", None)
+            else:
+                out.setdefault("scan12c", {})["objective_matrix"] = objective_matrix.validate(self.matrix_spec)
+        return out
 
     def accept(self):
         try:

@@ -287,7 +287,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.83');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.84');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -421,7 +421,7 @@ class Window(W.QMainWindow):
             self.results[self.mode]=(self.record,self.stale)
             self.positions[self.mode]=([w.value() for w in self.sliders],self.tabs.currentIndex())
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.83    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.84    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -506,7 +506,13 @@ class Window(W.QMainWindow):
             obj=importlib.import_module(module)
             out=obj.edit(self,copy.deepcopy(config_in or self.settings.get()))
             if isinstance(out,dict):
+                # Scan panels own a snapshot. Discard it when the shared
+                # calibration was changed through the machine data editor.
+                old = self.settings.params.get('scan12c',{}).get('objective_matrix')
+                new = out.get('scan12c',{}).get('objective_matrix')
                 self.settings.load(out)
+                if self.plan and old != new:
+                    self.reset_scan()
                 return True
         except Exception:self.error(traceback.format_exc())
     def adopt_source(self):
@@ -518,7 +524,13 @@ class Window(W.QMainWindow):
     def edit_result(self):
         r=self.record
         if r is None or not r['opt']:return
-        if self.editor('cad_ui',layout.replay(r)):
+        # An older optimization snapshot must not replace current stage
+        # settings or the objective calibration when replaying the mask.
+        replay=layout.replay(r)
+        replay.pop('scan12c',None)
+        if 'scan12c' in self.settings.params:
+            replay['scan12c']=self.settings.params['scan12c']
+        if self.editor('cad_ui',replay):
             self.nav.setCurrentIndex(0)
             self.status.setText('已锁定原目标。单点曝光或扫焦只复算成像与显影。')
     def stats(self):
@@ -676,7 +688,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.83',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.84',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'
@@ -705,12 +717,22 @@ def app():
     window_chrome.install(q)
     return q
 def smoke(q,w):
-    for module in ('machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
+    for module in ('objective_matrix_ui','objective_matrix_io','machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
         importlib.import_module(module)
     for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()
+    # A packaged calibration must survive a MAT round trip and reach ETC.
+    import objective_matrix as om, objective_matrix_io as matrix_io, etc_optics, tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        a=np.zeros((64, 30))
+        a[3, 2]=.02
+        path=Path(folder)/"物镜标定.mat"
+        matrix_io.save(path,om.make(a,"physical"))
+        spec=matrix_io.load(path)
+        result=etc_optics.prepare({},dict(scheme="3",objective_matrix=spec),[0.],[0.],[1.])
+        assert result.sensitivity[0,0,3,2]==1.
     # 验证打包后的 GDS 读取进程能启动、应答并退出。
-    import tempfile, gds_ui
+    import gds_ui
     with tempfile.TemporaryDirectory() as folder:
         path=Path(folder)/"测试.gds"
         gds_ui.write_gds(path,c)

@@ -64,6 +64,9 @@ def options(c):
     for key, choices in CHOICES.items():
         if p[key] not in choices:
             raise ValueError(f"{key} 选项无效")
+    if p.get("objective_matrix") is not None:
+        from objective_matrix import validate
+        validate(p["objective_matrix"])
     if p["speed"] > p["vmax"]:
         raise ValueError("扫描速度超过单轴速度上限")
     return p
@@ -494,7 +497,15 @@ def _signature(c,p):
         if isinstance(value,np.ndarray):return freeze(value.tolist())
         if isinstance(value,(list,tuple)):return tuple(map(freeze,value))
         return value
-    return freeze(({k:c.get(k) for k in keys}, {k:v for k,v in p.items() if k!="focus_step"}))
+    params = {k:v for k,v in p.items() if k not in ("focus_step", "objective_matrix")}
+    spec = p.get("objective_matrix")
+    if spec is not None:
+        # A fixed-size signature avoids freezing 191,360 Python numbers
+        # on each attempt to reuse the plan. It owns no mutable data.
+        from hashlib import sha256
+        values = np.asarray(spec["values"], dtype="<f8", order="C")
+        params["objective_matrix"] = (spec["units"], values.shape, sha256(values).hexdigest())
+    return freeze(({k:c.get(k) for k in keys}, params))
 
 
 def _stats(values, weights):
@@ -572,7 +583,8 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
     etc = None
     if int(scheme)>=2:
         import etc_optics
-        report(.29,title+" · 计算五镜的静态修正及狭缝灵敏度")
+        from objective_matrix import describe
+        report(.29, title+" · "+describe(p.get("objective_matrix"))+" · 计算五镜静态修正")
         etc = etc_optics.prepare(c,p,ax,pos,weights)
     z4 = etc.wave[:,:,3] if etc is not None else _uncorrected_z4(c,pos,ax)
     correction = float(c.get("focus",0)) + pos*float(c.get("scan_tilt",0)) - factor*z4

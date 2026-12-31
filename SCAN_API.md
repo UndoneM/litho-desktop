@@ -1,4 +1,4 @@
-# 扫描曝光 V1.83 · 轨迹规划接口
+# 扫描曝光 V1.84 · 轨迹规划接口
 
 ## 规划视图与取值
 
@@ -68,9 +68,52 @@ assert exposure["valid"].shape == (1, 19, 13)
 | `"1"` | 仅双台 | 按晶圆高度减基准拟合合成台面 |
 | `"2"` | 双台＋静态五镜 | 有界加权拟合静态波前修正，台面目标加入设定焦移、扫描倾斜和静态修正后的 Z4 等效项 |
 | `"3"` | 双台＋动态五镜 | 在方案 2 上逐场求解 30 个刚体动态增量 |
-| `"4"` | 双台＋动态五镜＋变形镜 | 在方案 3 的求解中加入 4 × 4 个仅响应 Z4 的变形镜通道 |
+| `"4"` | 双台＋动态五镜＋变形镜 | 在方案 3 的求解中加入 16 个变形镜通道（内置为 4 × 4，仅响应 Z4） |
 
-`mode="plane"` 拟合 Z 和两个斜率，`"z"` 只拟合 Z。轴限值为零时该轴停用。`f.limited` 标记台面样条系数裁剪。动态求解考虑等效离焦、Z2/Z3 与漂移、正则化、行程、速率及首尾归零，迭代中的临时调焦量不写回台面。五镜灵敏度为教学模型，双台指令由合成平面分配得到。结果不能验证独立伺服跟踪、反馈误差或补偿后整机动力学。
+`mode="plane"` 拟合 Z 和两个斜率，`"z"` 只拟合 Z。轴限值为零时该轴停用。`f.limited` 标记台面样条系数裁剪。动态求解考虑等效离焦、Z2/Z3 与漂移、正则化、行程、速率及首尾归零，迭代中的临时调焦量不写回台面。内置五镜灵敏度为教学模型，双台指令由合成平面分配得到。结果不能验证独立伺服跟踪、反馈误差或补偿后整机动力学。
+
+## 物镜灵敏度矩阵
+
+`c["scan12c"]["objective_matrix"]` 缺省或为 `None` 时沿用内置模型。自定义值是仅含 `units` 和 `values` 的字典。`values` 为有限实数嵌套列表，最后两维依次为 Fringe Z1–64 和指令通道，响应系数按晶圆侧 RMS nm 计。Z1 活塞保留在文件中，拟合与成像均忽略。
+
+| `values` 形状 | 应用范围 |
+|---|---|
+| `(64,30)` 或 `(64,46)` | 所有位置共用一块矩阵 |
+| `(5,13,64,30)` 或 `(5,13,64,46)` | 按缝内 Y、场内 X、Z、通道索引，各曝光场共用同一套标定 |
+
+逐场表的外层 Y 为归一化缝内位置 −0.8、−0.4、0、0.4、0.8，内层 X 从 −12 到 +12 mm，步长 2 mm。仅自定义逐场表按这两轴双线性插值，越界轴取最近边界值。内置模型按连续 X 求值。将内置节点导出后再作为逐场表导入，非节点响应可能改变，进而影响规划指令。
+
+- 前 30 列按 M1、M2、M3、M4、M6 逐镜排列，每镜依次为 Tx、Ty、Tz、Rx、Ry、Rz。30 列替换方案 2～4 的五镜响应，方案 4 保留内置 DM 和 `dm_gain`。46 列追加 DM01–16，方案 4 直接使用这 16 列，不再乘 `dm_gain`。方案 0、1 不调镜。
+- `units="normalized"` 表示每单位标称行程的 nm 响应。每镜六轴标称行程依次为 100、100、50 nm 和 2、2、5 μrad。`units="physical"` 表示平移列用 nm/nm、转动列用 nm/μrad。DM 始终为 nm/单位指令。`etc.static` 和 `commands[i]` 中的五镜指令始终按标称行程计。
+
+### 文件交换与最小示例
+
+下例在项目根目录运行，取内置五镜的逐场样本，将 M1 的 Tx 响应放大 10% 后做单场规划。示例文件写入已有的 `tmp` 目录。
+
+```python
+import config
+import scan
+from tempfile import TemporaryDirectory
+import objective_matrix as om
+from objective_matrix_io import load, save
+
+a = om.nominal()[..., :30].copy()
+a[..., om.CHANNELS.index("M1_Tx")] *= 1.1
+with TemporaryDirectory(dir="tmp") as folder:
+    path = f"{folder}/objective.csv"
+    save(path, om.make(a))
+    spec = load(path)
+
+c = config.defaults()
+c["scan12c"] = dict(extent="single", scheme="4", objective_matrix=spec)
+planned = scan.run(c)
+```
+
+`objective_matrix_io.save(path, spec)` 按扩展名保存原单位数值和通道数。`load(path, units="normalized")` 返回可直接写入工程的字典，文件内单位优先，参数仅为缺省单位。导入上限 16 MiB。文件可省略每块的 Z1 行，仅给 Z2–64，导入时自动在首行补零。直接构造工程字典须给足 64 行。
+
+- CSV、TSV、TXT 使用 UTF-8。导出首行为 `# units=normalized` 或 `# units=physical`，表头为 `Z,M1_Tx,…`，逐场时前置 `Y_norm,X_mm`。每块按 Z1 到 Z64 排列，X 先变化。导入会核对所给标签和顺序。
+- MAT 的实数数组名为 `S`，可附字符串 `units`。NPY 只存数值，物理单位文件应显式调用 `load(path, units="physical")`，以免误读。
+- `objective_matrix.make(values, units="normalized")` 生成经校验的字典，`validate(spec)` 返回原值或抛出 `ValueError`，`matrix(spec)` 读取原单位的 float64 数组。`convert(values, src, dst)` 返回换算后的数组。`CHANNELS` 和 `SCALES` 分别给出 46 个通道名和换算因子。`nominal(dm_gain=.15)` 返回形状为 `(5,13,64,46)` 的归一化内置样本，后 16 列已含所给增益。
 
 ## 双台调焦与调平分配
 
