@@ -1,26 +1,74 @@
-# 扫描曝光 V1.5 · 轨迹规划接口
+# 扫描曝光 V1.6 · 轨迹规划接口
 
-`scan_ui.edit(parent, c)` 打开轨迹规划，确认时返回完整新配置，取消时返回 `None`。`wafer_ui.edit(parent, c)` 打开晶圆曝光，可调用轨迹规划。两者共用扫描参数，均不修改传入配置。
+`scan.run(c, progress=None, cancel=None, *, grid="plan", planned=None)` 返回内存字典。主配置 `c` 中的 `scan12c` 保存扫描设置，`scan.options(c)` 补齐默认值并校验。输入错误通常抛出 `ValueError`，进度回调为 `progress(fraction, message)`，取消回调 `cancel()` 返回真时抛出 `InterruptedError`。
 
-- 用 `scan.options(c)` 读取补齐默认值的规划参数。它们独立于「曝光成像」的 `scan_on`、`scan_count` 等局部积分参数。
-- [实测数据导入](INPUT_API.md) 提供面形、场中心、栅格和狭缝数据。[晶圆曝光](IMAGE_API.md) 使用 `scan.run` 的完整结果计算逐点成像。
-- 规划仅给出几何补偿，不包含双台控制或反馈。
+界面入口为 `scan_ui.edit(parent, c)` 和 `wafer_ui.edit(parent, c)`。两者共用扫描设置，确认时返回新配置，取消时返回 `None`。
 
-## scan.run(c, progress=None, cancel=None) -> dict
+## 先规划，再按曝光位置求值
 
-c 为主程序完整配置。progress(fraction,中文消息)，cancel() 为真抛 InterruptedError，输入问题 ValueError。默认 96 场 A，13 列 × 19 行，5 个缝内时间样本。结果只在内存中使用，不写入 c。
+```python
+import config
+import scan
 
-- r["fields"] 为按访问顺序排列的 Field 列表。f.x, f.y 为中心 mm，f.sign 为 +1 或 -1，f.entry, f.exit 为场内扫描起止 Y mm，f.start, f.end 为匀速扫描起止绝对时间 ms，f.transfer 为此前转场 ms，f.path 为 (P,3) 数组，列为绝对时间 ms、弧缝顶点晶圆 X 和 Y mm，包含转场与稳定段。
-- r["x"], r["y"], r["valid"], r["height"], r["ma"], r["msd"] 均为 (F,R,13) 数组，依次为全片 X、Y mm、片内有效 bool、原始晶圆高度 nm、规划 NCEz MA 和 MSD nm。场、行、列索引均从 0 开始，行从 -Y 到 +Y，列从 -X 到 +X。无效指标为 nan。仅一个正权样本时 MSD 为 nan。
-- r["pos"], r["weights"] 为 (S,) 缝内归一化 Y 位置（-1 到 1，按 Y 递增）和归一化曝光权重。r["nce"], r["time"] 均为 (F,R,13,S)，逐点逐样本的规划几何残差 nm 与绝对时刻 ms，片外 nan。样本轴同 pos，正扫时刻递减，反扫递增，勿再反转权重。NCE = 晶圆高度 − 初始基准 − ETC 补偿面，向上为正，与 CONTRACT.md 的向物镜为正同号。未加 c["focus"]、光学像差、振动等。
-- r["reference"] 为初始基准 nm，r["total"] 为全程 ms，r["settings"] 为补齐默认值的扫描参数 dict。r["trajectory"][i] 为第 i 场匀速段 (N,5) 数组，列为绝对时间 ms、场内 Y mm、合成 Z nm、X 和 Y 方向高度斜率 μrad。
-- scan.options(c) 返回扫描参数 dict，常用键 extent（"96"/"shift"/"87"/"single"）、mesh（行数）、speed（mm/s）、slit、sag（mm）、samples、sub、profile、mode（"plane"/"z"/"off"）。以结果数组形状为准。
+c = config.defaults()
+c["scan12c"] = dict(extent="single", scheme="4", surface="matrix", bow=25.0)
+planned = scan.run(c)
+exposure = scan.run(c, grid="exposure", planned=planned)
+assert exposure["planning"] is planned
+assert planned["valid"].shape == (1, 65, 17)
+assert exposure["valid"].shape == (1, 19, 13)
+```
 
+网格名称按列 × 行书写。数组按场、行、列存放。下表坐标相对场中心，单位 mm。
 
-## 数据导入和显示
+| `grid` | 每场点数 | X 列坐标 | Y 行坐标 | 用途 |
+|---|---:|---|---|---|
+| `"plan"`（默认） | 17 × 65 = 1105 | −12 到 12，步长 1.5 | −16 到 16，步长 0.5 | 求解轨迹和动态指令，统计规划残差 |
+| `"exposure"` | 13 × 19 = 247 | −12 到 12，步长 2 | −9 到 9 的整数乘以 33/19 | 按曝光点重算高度、过缝时刻、残差和波前响应，供[晶圆成像](IMAGE_API.md)使用 |
 
-- 以 [实测数据导入](INPUT_API.md) 的六类模板为准。自定义场序使用 extent="custom" 和 centers=[[cx_mm,cy_mm],...]，首场向 +Y。route="nn" 时会重排后续访问次序。
-- surface="matrix" 用等距高度残差矩阵文本 matrix 进行最小二乘，叠加 bow。surface="xyz" 按片内 XYZ 测点文本 xyz 拟合。surface="poly" 使用 poly 文本，每行 i,j,c，基函数为 (X/150)^i (Y/150)^j。surface="flat" 为零平面。r["model"](X_mm,Y_mm) 返回原始面形模型高度 nm。
-- 可选 grid 非空时附加 r["grid_dx"]、r["grid_dy"]，均为 (F,) 数组，场中心面内栅格误差 nm，独立显示，不参与 ETC 或成像。
-- f.limited 表示已启用轴的样条控制系数发生过限幅。设为零的轴限值表示不参与拟合。
-- 默认参数见 scan.DEFAULTS。全程时间包含场间转场、逐场等待、入退场缓冲和匀速扫描。扫描用 C⁵ 六次样条，名义转场用 C⁴ 九次 Bézier 曲线，未校验补偿叠加后的整机动态。曲线图和 CSV 仅报告匀速段的合成补偿。
+旧工程的 `mesh` 载入后统一为 19，不能调节任一网格。`scan12c.grid` 是[实测面内偏移](INPUT_API.md)，与函数关键字 `grid` 无关。
+
+曝光复用面形模型、基准、场序、样条、轨迹和动态指令。每个曝光点按自己的时刻求值，不从规划残差图插值。静态五镜始终以固定 13 列拟合，各网格按自身横坐标计算波前和灵敏度。返回的 `exposure["planning"]` 指向实际采用的规划。两份结果共享对象，请按只读使用。
+
+只有 `grid="exposure"` 会检查 `planned`。省略、传入非规划结果或签名不匹配时，函数自动重新规划。签名包括补齐后的全部扫描设置（除 `focus_step`）及顶层 `mag, na, focus, scan_tilt, aberration_on, coeff, field_coeff, arc_delta, scan_count, drift_x, drift_y`。只改剂量、图形或离焦缓存步长可复用规划，仍需重新成像。修改波前或方案后请重新调用曝光网格接口。
+
+## 四种 ETC 与无补偿对照
+
+`scan12c.scheme` 使用字符串。默认 `"1"`。旧配置的 `mode="off"` 会转换为 `mode="plane"`，未显式指定方案时同时取 `scheme="0"`。
+
+| `scheme` | 方案 | 台面拟合与物镜指令 |
+|---|---|---|
+| `"0"` | 无补偿 | 合成台面为零，保留初始基准、输入波前和设定焦移 |
+| `"1"` | 仅双台 | 按晶圆高度减基准拟合合成台面 |
+| `"2"` | 双台＋静态五镜 | 有界加权拟合静态波前修正，台面目标加入设定焦移、扫描倾斜和静态修正后的 Z4 等效项 |
+| `"3"` | 双台＋动态五镜 | 在方案 2 上逐场求解 30 个刚体动态增量 |
+| `"4"` | 双台＋动态五镜＋变形镜 | 在方案 3 的求解中加入 4 × 4 个仅响应 Z4 的变形镜通道 |
+
+`mode="plane"` 拟合 Z 和两个斜率，`"z"` 只拟合 Z。轴限值为零时该轴停用。`f.limited` 标记台面样条系数裁剪。动态求解考虑等效离焦、Z2/Z3 与漂移、正则化、行程、速率及首尾归零，迭代中的临时调焦量不写回台面。五镜灵敏度为教学模型，双台指令由合成平面分配得到。结果不能验证独立伺服跟踪、反馈误差或补偿后整机动力学。
+
+## 双台调焦与调平分配
+
+`p = scan.options(c)` 中的 `p['share_z']` 对应网页 `shareZ`，表示掩模台（RS）分担合成 Z 和两个斜率的百分比。通过 `c["scan12c"]["share_z"]` 设置，范围 0～100，默认 15。取 0 时全部由晶圆台（WS）承担，取 100 时全部由掩模台承担。
+
+`plan['stage_commands'][i]` 为第 i 场的双台指令数组，形状 `(T,6)`。T 为该场匀速段的轨迹节点数，时间取 `plan['trajectory'][i][:,0]`。六列依次为 `z_ws_nm, P_ws_urad, R_ws_urad, z_rs_nm, P_rs_urad, R_rs_urad`。物镜动态增量另见 `commands[i]`。
+
+在同一节点，取轨迹最后三列为合成高度 S（nm）、X 方向斜率 A 和 Y 方向斜率 B（μrad）。令 β = share_z / 100，M 为缩小倍率 `c["mag"]`。按网页 `encode` 的符号约定，两台的指令均按 (Z, P, R) 排列。
+
+```text
+WS = (−(1−β)S, −(1−β)B, +(1−β)A)
+RS = (   M²βS,    MβB,    −MβA)
+```
+
+折算到晶圆侧，Z 分量引起的几何离焦变化为 `z_ws_nm − z_rs_nm / M² = −S`。两个斜率也按相同比例互补。只改变 `share_z` 会改变两台各自的指令，合成补偿面和 NCEz 保持不变。
+
+## 结果字段与符号
+
+令 `F` 为场数，`R,C` 为当前网格行列数，`S = samples × sub`。默认 96 场 A、5 个缝内样本。`extent` 可选 `"96"/"shift"/"87"/"single"/"custom"`。首场向 +Y，`route="nn"` 可重排后续场。场序按访问顺序，行从 −Y 到 +Y，列从 −X 到 +X，索引从 0 开始。
+
+- `grid, scheme, settings, model, reference, total` 分别为网格名、方案码、扫描设置副本、可调用面形模型、基准高度 nm、总时长 ms。`datum="center"/"zero"/"manual"` 分别取模型中心高度、零、`origin`。
+- `x, y, valid, height, ma, msd, focus_ma, focus_msd` 形状均为 `(F,R,C)`。全片坐标单位 mm，`valid` 表示半径 150 mm 内含边界。高度和离焦统计单位 nm，片外为 NaN。可选 `grid_dx, grid_dy` 是各场中心偏移，形状 `(F,)`。
+- `pos, weights` 为 `(S,)`，按缝内 Y 递增的小区中心归一化位置和归一化权重。`time, nce` 为 `(F,R,C,S)`，分别是绝对时刻 ms 和几何残差 nm，片外为 NaN。正扫样本时刻递减，反扫递增，无需翻转权重。
+- `NCEz = height − reference − 合成台面高度`，向上、向物镜为正。`ma, msd` 是 NCEz 的曝光加权均值、标准差。`focus_ma, focus_msd` 对逐样本的 `NCEz + focus + pos × scan_tilt − 4√3 × Z4 / NA²` 做相同统计，Z4 含该方案的静态及动态响应。仅一个正权样本时两种标准差均为 NaN。
+- `fields[i]` 给出中心 `x,y`、方向 `sign`、场内起止 Y `entry,exit`、匀速段起止时刻 `start,end` 和此前转场耗时 `transfer`。`path` 为 `(P,3)` 的绝对时间、弧缝顶点全片 X、Y，含转场和稳定段。总时长包括转场、等待、缓冲和扫描。
+- `curves[i]` 为合成台面样条，`trajectory[i]` 为匀速段 `(N,5)`，依次为时间 ms、场内 Y mm、Z nm、X 和 Y 方向斜率 μrad。`commands[i]` 在方案 0～2 为 `None`，方案 3、4 为同时间节点的 `(N,46)` 动态增量。前 30 列按 M1、M2、M3、M4、M6 各 Tx、Ty、Tz、Rx、Ry、Rz 排列，后 16 列仅方案 4 启用。
+- `etc` 在方案 0、1 为 `None`。其余方案的 `etc.static` 为 30 项静态指令，已计入 `etc.wave`，形状 `(C,S,64)`。`etc.sensitivity` 形状为 `(C,S,64,46)`，用于把动态增量映射到波前。

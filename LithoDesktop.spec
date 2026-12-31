@@ -3,12 +3,12 @@ from pathlib import Path
 
 root = Path(SPECPATH)
 name = "计算光刻工具"
-resources = ("HANDBOOK.md", "references.md", "README.md", "app.ico")
+resources = ("HANDBOOK.md", "references.md", "README.md", "AUDIT.md", "app.ico")
 
 # 也收集按需打开的编辑器和计算模块，避免缺失模块时仍生成看似成功的包。
 modules = (
     "layout", "source", "zernike", "optics", "resist", "optimize", "process",
-    "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan_ui",
+    "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan", "scan_ui",
     "wafer_ui", "wafer_imaging", "wafer_inputs", "fidelity", "metrology_ui",
     "orders_ui", "optimization_ui", "gds_ui", "drc_ui",
 )

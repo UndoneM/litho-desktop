@@ -28,7 +28,7 @@ class ImportTests(unittest.TestCase):
         return path
 
     def test_templates_scan(self):
-        settings = {"mesh": 3, "slit": 3., "sub": 3}
+        settings = {"slit": 3., "sub": 3}
         for kind in ("layout", "slit", "grid"):
             settings.update(getattr(inputs, "load_" + kind)(self.csv(inputs.template_csv(kind))))
         for kind in ("poly", "matrix", "xyz"):
@@ -37,7 +37,10 @@ class ImportTests(unittest.TestCase):
                 self.assertEqual(settings["surface"], kind)
                 c = json.loads(json.dumps({"scan12c": settings}, allow_nan=False))
                 r = scan.run(c)
-                self.assertEqual(r["height"].shape, (6, 3, 13))
+                self.assertEqual(r["height"].shape, (6, 65, 17))
+                if kind == "xyz":
+                    exposure = scan.run(c, grid="exposure")
+                    self.assertEqual(exposure["height"].shape, (6, 19, 13))
                 self.assertTrue(np.isfinite(r["ma"]).all())
                 self.assertEqual(len(r["weights"]), 15)
                 self.assertAlmostEqual(sum(r["weights"]), 1.)
@@ -46,6 +49,81 @@ class ImportTests(unittest.TestCase):
                     self.assertAlmostEqual(r["model"](50, 0), 6.)
                 if kind == "matrix":
                     self.assertEqual(settings["bow"], 0.)
+
+    def test_xyz_units_and_legacy_text(self):
+        path = self.csv(".012,-.025,3e-9\n")
+        for mode in ("auto", "xyz"):
+            result = inputs.load_surface(path, mode=mode)
+            self.assertEqual(result, {"surface": "xyz", "xyz": "12.0,-25.0,3.0"})
+        result = inputs.load_surface(path, xy_unit="mm", z_unit="nm")
+        self.assertEqual(result["xyz"], "0.012,-0.025,3e-09")
+        value = "x,y,z\n1，2，3\n\n4 5 6"
+        self.assertEqual(inputs.xyz_count(value), 2)
+        np.testing.assert_array_equal(inputs.xyz_array(value), [[1, 2, 3], [4, 5, 6]])
+
+    def test_text_fallback_and_validation(self):
+        path = self.csv('x_mm,y_mm,z_nm\n"1","2","3"\n# 注释\n4，5，6\n')
+        value = inputs.load_surface(path)["xyz"]
+        np.testing.assert_array_equal(inputs.xyz_array(value), [[1, 2, 3], [4, 5, 6]])
+        for text in ("1,2", "1,2,nan", "1,2,3\nx,y,z", "1,,3"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                inputs.xyz_array(text)
+        with self.assertRaises(ValueError):
+            inputs.load_surface(self.csv("1,2,3"), mode="xyz")
+
+    def test_xyz_binary_boundary(self):
+        points = np.random.default_rng(17).normal(size=(2001, 3))
+        for n in (2000, 2001):
+            result = inputs.load_surface(self.mat(xyz=points[:n]), mode="xyz",
+                                         xy_unit="mm", z_unit="nm")
+            self.assertEqual(set(result), {"surface", "xyz"})
+            value = json.loads(json.dumps(result))["xyz"]
+            self.assertIsInstance(value, str if n == 2000 else dict)
+            self.assertEqual(inputs.xyz_count(value), n)
+            a = inputs.xyz_array(value)
+            self.assertEqual(a.dtype, np.float64)
+            np.testing.assert_array_equal(a, points[:n])
+        with self.assertRaises(ValueError):
+            inputs.xyz_array(dict(value, count=2000))
+        with self.assertRaises(ValueError):
+            inputs.xyz_array(dict(value, data="!" * len(value["data"])))
+
+    def test_large_xyz(self):
+        n = 600_000
+        points = np.arange(n * 3, dtype=float).reshape(n, 3)
+        points[:, :2] *= 1e-8
+        points[:, 2] *= 1e-14
+        expected = points * [1e3, 1e3, 1e9]
+        for ext, sep in (("csv", ","), ("txt", " "), ("mat", None)):
+            with self.subTest(ext=ext):
+                path = self.root / ("points." + ext)
+                if sep:
+                    np.savetxt(path, points, delimiter=sep, fmt="%.17g")
+                else:
+                    savemat(str(path), {"xyz": points})
+                events = []
+                result = inputs.load_surface(path, progress=lambda f, m: events.append((f, m)))
+                self.assertEqual(result["surface"], "xyz")
+                self.assertEqual(set(result), {"surface", "xyz"})
+                fractions = [f for f, m in events if m]
+                self.assertEqual(fractions, sorted(fractions))
+                self.assertEqual((fractions[0], fractions[-1]), (0., 1.))
+                self.assertGreater(len(fractions), 2)
+                encoded = json.dumps({"scan12c": result}, allow_nan=False)
+                self.assertLess(len(encoded), 33 * n)
+                value = json.loads(encoded)["scan12c"]["xyz"]
+                self.assertEqual(inputs.xyz_count(value), n)
+                np.testing.assert_array_equal(inputs.xyz_array(value), expected)
+
+    def test_cancel(self):
+        path = self.csv(".001 .002 3e-9\n" * 100000)
+        seen = []
+        with self.assertRaises(InterruptedError):
+            inputs.load_surface(path, cancel=lambda: len(seen) >= 2,
+                                progress=lambda f, m: seen.append(f))
+        self.assertLess(seen[-1], 1.)
+        with self.assertRaises(InterruptedError):
+            inputs.load_surface(self.mat(xyz=[[1, 2, 3]]), cancel=lambda: True)
 
     def test_mixed_units(self):
         path = self.csv("# 测量\nZ [μm],x_m,y(µm)\n0.025,0.05,-1000\n")

@@ -1,6 +1,8 @@
-"""全片曝光结果。仅保存离焦步长设置，曝光数据随窗口释放。"""
+"""全片曝光结果。保存规划和离焦步长设置，曝光数据随窗口释放。"""
 import csv
 from copy import deepcopy
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Event
 from time import monotonic
 
@@ -19,6 +21,8 @@ class Exposure(QThread):
         super().__init__(parent)
         self.config = config
         self.point = None
+        self.planned = None
+        self.export_path = None
         self.stop = Event()
         self.data = None
         self.error = ""
@@ -38,11 +42,15 @@ class Exposure(QThread):
 
     def run(self):
         try:
-            if self.point:
+            if self.export_path:
+                self.data.export(self.export_path, self.stop.is_set, self.report)
+            elif self.point:
                 import wafer_imaging
                 self.data = wafer_imaging.local(self.config, *self.point, self.report, self.stop.is_set)
-            else:
+            elif self.planned is None:
                 self.data = calculate(self.config, self.report, self.stop.is_set)
+            else:
+                self.data = calculate(self.config, self.report, self.stop.is_set, planned=self.planned)
         except InterruptedError:
             self.stop.set()
         except Exception as exc:
@@ -69,12 +77,14 @@ LUT = palette()
 
 METRICS = dict(cd="CD · 线宽", ler="LER · 线边粗糙度", lwr="LWR · 线宽粗糙度",
                epe="EPE · 边缘位置误差", focus="平均离焦", effective_focus="等效离焦 · 含 Z4",
-               blur="轴向虚化", motion="运动虚化", error="离焦量化误差")
+               blur="几何轴向虚化", motion="外加漂移 · 横向波动", error="离焦量化误差",
+               effective_blur="等效轴向虚化 · 含 Z4", effective_motion="等效横向波动 · 含 Z2/Z3")
 
 
-def calculate(config, progress, cancel):
+def calculate(config, progress, cancel, planned=None):
     import wafer_imaging
-    plan = scan.run(config, lambda v, m: progress(.12*v, m), cancel)
+    plan = scan.run(config, lambda v, m: progress(.12*v, m), cancel,
+                    grid="exposure", planned=planned)
     if cancel():
         raise InterruptedError
     result = wafer_imaging.run(config, plan, lambda v, m: progress(.12+.88*v, m), cancel)
@@ -83,6 +93,8 @@ def calculate(config, progress, cancel):
 
 class Results:
     def __init__(self, plan, result):
+        self.scheme_code = plan.get("settings", {}).get("scheme", "")
+        self.scheme = scan.SCHEMES.get(self.scheme_code, "")
         self.plan = plan
         self.fields = plan["fields"]
         self.inside = np.asarray(plan["valid"], bool)
@@ -90,7 +102,9 @@ class Results:
         self.note = result["note"]
         self.grid = {key: np.asarray(result[key]).reshape(self.inside.shape)
                      for key in (*METRICS, "reason", "valid") if key in result}
-        for key in ("motion", "effective_focus"):
+        if "reason" not in self.grid:
+            self.grid["reason"] = np.full(self.inside.shape, "")
+        for key in METRICS:
             if key not in self.grid:
                 self.grid[key] = np.full(self.inside.shape, np.nan)
 
@@ -101,20 +115,41 @@ class Results:
         d = (self.plan["x"][field]-x)**2 + (self.plan["y"][field]-y)**2
         return (field, *np.unravel_index(np.where(self.inside[field], d, np.inf).argmin(), d.shape))
 
-    def export(self, path):
-        with open(path, "w", newline="", encoding="utf-8-sig") as file:
-            rows = csv.writer(file)
-            rows.writerow(["场序", "扫描方向", "行", "列", "X_mm", "Y_mm", "片内", "测量有效",
-                           "原因", *(k+"_nm" for k in METRICS), "离焦步长_nm"])
-            for idx in np.ndindex(self.inside.shape):
-                i, r, c = idx
-                inside = self.inside[idx]
-                vals = [self.grid[k][idx] for k in METRICS]
-                rows.writerow([i+1, "+Y" if self.fields[i].sign > 0 else "-Y", r+1, c+1,
-                               self.plan["x"][idx], self.plan["y"][idx], int(inside),
-                               int(inside and self.grid["valid"][idx]),
-                               self.grid["reason"][idx] if inside else "片外",
-                               *(v if inside and np.isfinite(v) else "" for v in vals), self.stats["step"]])
+    def export(self, path, cancel=None, progress=None):
+        path = Path(path)
+        # 取消或写入失败时保留原文件。
+        temporary = NamedTemporaryFile(dir=path.parent, mode="w", newline="", encoding="utf-8-sig",
+                                      delete=False)
+        try:
+            with temporary as file:
+                self._write_csv(file, cancel, progress)
+            if cancel and cancel():
+                raise InterruptedError
+            Path(temporary.name).replace(path)
+        finally:
+            Path(temporary.name).unlink(missing_ok=True)
+
+    def _write_csv(self, file, cancel, progress):
+        _, height, width = self.inside.shape
+        rows = csv.writer(file)
+        rows.writerow(["场序", "扫描方向", "行", "列", "X_mm", "Y_mm", "片内", "测量有效",
+                       "原因", *(k+"_nm" for k in METRICS), "离焦步长_nm", "方案编号", "补偿方案",
+                       "曝光网格", "每场点数"])
+        for idx in np.ndindex(self.inside.shape):
+            i, r, c = idx
+            if r == c == 0:
+                if cancel and cancel():
+                    raise InterruptedError
+                if progress:
+                    progress(i/len(self.fields), f"正在导出 CSV · 第 {i+1} / {len(self.fields)} 场")
+            inside = self.inside[idx]
+            vals = [self.grid[k][idx] for k in METRICS]
+            rows.writerow([i+1, "+Y" if self.fields[i].sign > 0 else "-Y", r+1, c+1,
+                           self.plan["x"][idx], self.plan["y"][idx], int(inside),
+                           int(inside and self.grid["valid"][idx]),
+                           self.grid["reason"][idx] if inside else "片外",
+                           *(v if inside and np.isfinite(v) else "" for v in vals), self.stats["step"],
+                           self.scheme_code, self.scheme, f"{width}×{height}", width*height])
 
 
 class Map(Q.QWidget):
@@ -254,9 +289,13 @@ QProgressBar::chunk { background: #09a5a7; border-radius: 4px; }
 
 
 class Editor(Q.QDialog):
+    request_plan = Signal()
+
     def __init__(self, parent, c):
         super().__init__(parent)
         self.log = None
+        self.planned = None
+        self.embedded = False
         self.base = deepcopy(c)
         self.result_config = self.job = self.data = None
         self.closing = False
@@ -285,6 +324,20 @@ class Editor(Q.QDialog):
         header.addWidget(self.step)
         header.addWidget(self.run_btn)
         header.addWidget(self.cancel_btn)
+        planning = Q.QHBoxLayout()
+        root.addLayout(planning)
+        self.scheme = Q.QLabel()
+        self.scheme.setWordWrap(True)
+        self.scheme.setStyleSheet("font-weight:bold; color:#007e84")
+        planning.addWidget(self.scheme, 1)
+        self.grids = Q.QLabel("曝光每场 13×19，共 247 点   ·   规划与 MA/MSD 默认 17×65")
+        planning.addWidget(self.grids)
+        self.plan_btn = Q.QPushButton("设置扫描方案")
+        self.plan_btn.clicked.connect(self.open_plan)
+        planning.addWidget(self.plan_btn)
+        self.step_hint = Q.QLabel("动态波前下建议离焦步长 0，避免量化误差")
+        self.step_hint.setStyleSheet("color:#96500b")
+        root.addWidget(self.step_hint)
         body = Q.QHBoxLayout()
         root.addLayout(body, 1)
 
@@ -325,7 +378,12 @@ class Editor(Q.QDialog):
         for col, name in enumerate(["指标", "地图", "精算"]):
             grid.addWidget(Q.QLabel(name), 0, col)
         for row, (key, name) in enumerate(METRICS.items(), 1):
-            grid.addWidget(Q.QLabel("等效离焦 (Z4)" if key == "effective_focus" else name.split(" · ")[0]), row, 0)
+            title, _, detail = name.partition(" · ")
+            if detail.startswith("含 "):
+                title += f" ({detail[2:]})"
+            label = Q.QLabel(title)
+            label.setToolTip(name)
+            grid.addWidget(label, row, 0)
             for col in (1, 2):
                 label = Q.QLabel("—")
                 label.setStyleSheet("color:#007e84; font-weight:bold")
@@ -380,7 +438,7 @@ class Editor(Q.QDialog):
         self.close_btn.clicked.connect(self.reject)
         self.field.currentIndexChanged.connect(self.jump)
         self.metric_box.currentIndexChanged.connect(self.refresh)
-        self.view.currentIndexChanged.connect(self.refresh)
+        self.view.currentIndexChanged.connect(self.refresh_wafer)
         self.wafer.picked.connect(self.select)
         self.detail.picked.connect(self.select)
         self.step.valueChanged.connect(self.settings_changed)
@@ -392,20 +450,47 @@ class Editor(Q.QDialog):
             super().reject()
 
     def embed(self, log):
+        self.embedded = True
+        self.plan_btn.setText("返回规划页设置")
         self.log = log
         self.setWindowFlags(Qt.WindowType.Widget)
         self.save.hide()
         self.close_btn.hide()
         return self
 
+    def open_plan(self):
+        if self.embedded:
+            self.request_plan.emit()
+            return
+        import scan_ui
+        config = scan_ui.edit(self, self.config())
+        if config is not None:
+            self.base = config
+            self.settings_changed()
+
+    def update_scheme(self):
+        if self.job:
+            action = "正在导出" if self.job.export_path else "正在精算" if self.job.point else "正在运行"
+            code = self.job.scheme_code
+            self.scheme.setText(f"{action}方案 · {scan.SCHEMES[code]}")
+        else:
+            try:
+                code = scan.options(self.base)["scheme"]
+                self.scheme.setText("当前方案 · " + scan.SCHEMES[code])
+            except ValueError as exc:
+                code = None
+                self.scheme.setText(f"请检查规划设置 · {exc}")
+        self.step_hint.setVisible(code in ("3", "4"))
+
     def settings_changed(self):
+        self.update_scheme()
         params = self.base.get("scan12c", {})
         extent = params.get("extent", "96")
         layout = {"96": "96 场 A", "shift": "96 场 B", "single": "单场",
                   "87": "87 场", "custom": "导入布局"}.get(extent, extent)
         self.summary.setText(f"  {layout}    ·    {self.base.get('dose', 40):g} mJ/cm²"
                              f"    ·    焦面 {self.base.get('focus', 0):g} nm")
-        if self.data:
+        if self.data and not self.job:
             self.status.setText(f"现有地图步长 {self.data.stats['step']:g} nm，修改后请重新运行。")
 
     def config(self):
@@ -415,22 +500,39 @@ class Editor(Q.QDialog):
 
     def controls(self):
         idle = self.job is None
+        self.plan_btn.setEnabled(idle)
         self.run_btn.setEnabled(idle)
         self.save.setEnabled(idle)
         self.step.setEnabled(idle)
+        self.cancel_btn.setText("停止导出" if self.job and self.job.export_path else "停止计算")
         self.cancel_btn.setEnabled(not idle)
         for w in (self.csv, self.field, self.wafer, self.detail, self.exact):
             w.setEnabled(idle and self.data is not None)
 
-    def start(self, local):
+    def start(self, local, export_path=None):
         if self.job is not None:
             return
         self.progress.setValue(0)
-        self.status.setText("正在精算…" if local else "正在规划扫描…")
-        self.job = Exposure(self, self.config())
-        if local:
+        config = self.map_config if local or export_path else self.config()
+        try:
+            scheme_code = scan.options(config)["scheme"]
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.job = Exposure(self, config)
+        self.job.scheme_code = scheme_code
+        if export_path:
+            self.status.setText("正在导出 CSV…")
+            self.job.export_path = export_path
+            self.job.data = self.data
+        elif local:
+            self.status.setText("正在精算…")
             idx = int(np.ravel_multi_index(self.detail.index, self.data.inside.shape))
             self.job.point = (self.data.plan, idx)
+        else:
+            self.job.planned = self.planned
+            self.status.setText("正在规划扫描…")
+        self.update_scheme()
         self.job.progress.connect(self.report)
         self.job.finished.connect(self.finish)
         self.controls()
@@ -456,16 +558,22 @@ class Editor(Q.QDialog):
         job.wait()
         self.job = None
         job.deleteLater()
+        self.update_scheme()
         if self.closing:
             self.reject()
             return
         if job.stop.is_set() or job.error:
-            self.status.setText("已取消" if job.stop.is_set() else "计算失败 · "+job.error)
+            failure = "导出失败" if job.export_path else "计算失败"
+            self.status.setText("已取消" if job.stop.is_set() else f"{failure} · {job.error}")
             self.progress.setValue(0)
+        elif job.export_path:
+            self.status.setText(f"已导出全片逐点结果 · {job.export_path}")
+            self.progress.setValue(1000)
         elif job.point:
             self.show_local(job.data)
             self.progress.setValue(1000)
         else:
+            self.map_config = job.config
             self.show_result(job.data)
             self.progress.setValue(1000)
         self.controls()
@@ -492,20 +600,33 @@ class Editor(Q.QDialog):
                 self.field.model().item(i).setEnabled(False)
         self.field.blockSignals(False)
         self.refresh()
-        centers = [f.x*f.x + f.y*f.y for f in data.fields]
-        self.jump(int(np.argmin(np.where(data.inside.any(axis=(1, 2)), centers, np.inf))))
+        fields = np.flatnonzero(data.inside.any(axis=(1, 2)))
+        if fields.size:
+            self.jump(int(fields[0]))
         stats = data.stats
-        self.info.setText(f"{len(data.fields)} 场   ·   片内 {stats['points']} 点   ·   "
+        self.info.setText(f"地图方案 · {data.scheme}   ·   {len(data.fields)} 场   ·   片内 {stats['points']} 点   ·   "
                           f"测量有效 {np.count_nonzero(data.grid['valid'] & data.inside)} 点   ·   "
                           f"独立显影 {stats['unique']} 次   ·   光学计算 {stats['images']} 次   ·   "
                           f"步长 {stats['step']:g} nm   ·   最大离焦偏差 {number(stats['max_error'])} nm\n{data.note}")
         self.status.setText("曝光完成，点击晶圆地图查看场内分布。")
 
+    def refresh_wafer(self):
+        if self.data is None:
+            return
+        if self.view.currentIndex():
+            self.wafer.render_data(self.data, self.metric_box.currentData(), True)
+        else:
+            # 两张逐点地图共用同一组只读场图，切换场均值时也无需重建场内图。
+            self.wafer.data = self.data
+            self.wafer.images = self.detail.images
+            self.wafer.low, self.wafer.high = self.detail.low, self.detail.high
+            self.wafer.update()
+
     def refresh(self):
         if self.data is None:
             return
-        for widget in (self.wafer, self.detail):
-            widget.render_data(self.data, self.metric_box.currentData(), self.view.currentIndex())
+        self.detail.render_data(self.data, self.metric_box.currentData(), False)
+        self.refresh_wafer()
         self.range_label.setText(f"逐点色标 · nm\n{number(self.detail.low)}  —  {number(self.detail.high)}")
 
     def jump(self, i):
@@ -549,11 +670,7 @@ class Editor(Q.QDialog):
     def export(self):
         path, _ = Q.QFileDialog.getSaveFileName(self, "导出全片逐点结果", "wafer.csv", "CSV 文件 (*.csv)")
         if path:
-            try:
-                self.data.export(path)
-                self.status.setText("已导出全片逐点结果 · "+path)
-            except OSError as exc:
-                self.status.setText(f"导出失败 · {exc}")
+            self.start(False, export_path=path)
 
 
 def edit(parent, c):

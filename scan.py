@@ -1,12 +1,13 @@
 """扫描曝光 晶圆侧几何规划。长度 mm，时间 ms，高度 nm，斜率 nm/mm = μrad。
 
 run(c) 从 c['scan12c'] 读取独立参数，返回场序、扫描样条和片内点阵。
-坐标为弧缝在晶圆上的位置。ETC 只计算合成平面，不分配执行器。
+合成台面与光学修正分开保存。规划按 17×65 求解，成像在 13×19 上重采样。
 """
 from dataclasses import dataclass
 from functools import lru_cache
 from math import ceil, comb, sqrt
 import logging
+from copy import deepcopy
 import re
 
 import numpy as np
@@ -17,7 +18,11 @@ _log = logging.getLogger(__name__)
 ROWS = {"96": (6, 8, 10, 12, 12, 12, 12, 10, 8, 6),
         "shift": (8, 10, 12, 12, 12, 12, 12, 10, 8),
         "87": (7, 9, 11, 11, 11, 11, 11, 9, 7), "single": (1,)}
-DEFAULTS = dict(extent="96", route="dp", edge="clip", mesh=19, speed=500.,
+SCHEMES = {"0":"① 对照 · 不加补偿", "1":"② 仅双台", "2":"③ 双台＋静态五镜",
+           "3":"④ 双台＋动态五镜", "4":"⑤ 双台＋动态五镜＋变形镜"}
+DEFAULTS = dict(scheme="1", share_z=15., xyz_method="direct", mirror_gain=10., mirror_stroke=10.,
+                mirror_rate=2., dm_rate=30., dm_gain=.15, mirror_reg=8.,
+                extent="96", route="dp", edge="clip", mesh=19, speed=500.,
                 wait=5., pre=1., post=1., slit=2.5, sag=1., vmax=1200.,
                 aw=50., am=200., jerk=30000., mode="plane", smooth=1.5,
                 z_limit=1e8, x_limit=10000., y_limit=10000.,
@@ -25,19 +30,31 @@ DEFAULTS = dict(extent="96", route="dp", edge="clip", mesh=19, speed=500.,
                 surface="matrix", degree=4, bow=25., matrix="", xyz="",
                 poly="0,0,3\n1,0,8\n0,1,-5\n2,0,32\n1,1,-18\n0,2,14\n2,1,9\n3,3,-12",
                 datum="center", origin=1000.)
-RANGES = dict(mesh=(2, 101), speed=(10, 2000), wait=(0, 100), pre=(0, 10),
+RANGES = dict(share_z=(0,100), mirror_gain=(0,1000), mirror_stroke=(0,100), mirror_rate=(0,200),
+              dm_rate=(0,1000), dm_gain=(0,2), mirror_reg=(.001,10000),
+              mesh=(2, 101), speed=(10, 2000), wait=(0, 100), pre=(0, 10),
               post=(0, 10), slit=(.2, 8), sag=(0, 6), vmax=(100, 5000),
               aw=(1, 500), am=(1, 2000), jerk=(100, 1000000), smooth=(0, 20),
               z_limit=(0, 1e8), x_limit=(0, 1e5), y_limit=(0, 1e5),
               samples=(1, 41), degree=(2, 6), bow=(-300, 300), origin=(-1e8, 1e8))
-CHOICES = dict(extent=(*ROWS, "custom"), route=("dp", "alternate", "up", "nn"),
+CHOICES = dict(scheme=tuple(SCHEMES), xyz_method=("direct","fit"), extent=(*ROWS, "custom"), route=("dp", "alternate", "up", "nn"),
                edge=("clip", "full"), mode=("plane", "z", "off"),
                profile=("gauss", "flat", "trap", "custom"), sub=(1, 3, 6),
                surface=("matrix", "poly", "xyz", "flat"), datum=("center", "zero", "manual"))
 
 
 def options(c):
-    p = DEFAULTS | c.get("scan12c", {})
+    raw = c.get("scan12c", {})
+    p = DEFAULTS | raw
+    if ("xyz_method" not in raw and "scheme" not in raw and raw.get("surface")=="xyz"
+            and "mesh" in raw and "degree" in raw):
+        p["xyz_method"]="fit"  # V1.5 保存的完整扫描工程采用全局拟合。
+    if p["mode"] == "off":
+        if "scheme" not in raw:
+            p["scheme"] = "0"
+        p["mode"] = "plane"
+    # 旧工程 mesh 仅用于兼容载入，两个网格固定独立。
+    p["mesh"] = 19
     for key, (low, high) in RANGES.items():
         v = p[key]
         if not isinstance(v, (int, float)) or not low <= v <= high or (
@@ -92,9 +109,15 @@ class Surface:
         return np.polynomial.polynomial.polyval2d(u, v, self.coeff)
 
 
-def surface(p):
+def surface(p, cancel=None, progress=None):
     """片内等权最小二乘。矩阵片内秩不足时按网页改用完整方阵范围。"""
     kind = p["surface"]
+    if kind == "xyz":
+        from wafer_inputs import xyz_array
+        import scatter_surface
+        data = xyz_array(p["xyz"])
+        return scatter_surface.build(data, p.get("xyz_method","direct"), p["degree"],
+                                     cancel=cancel, progress=progress)
     model = Surface(np.zeros((7, 7)))
     a = model.coeff
     if kind == "poly":
@@ -102,22 +125,14 @@ def surface(p):
             if min(i, j) < 0 or i+j > 6 or int(i) != i or int(j) != j or abs(v) > 1e8:
                 raise ValueError("多项式指数须为非负整数，总阶 ≤ 6，系数限 ±10⁸ nm")
             a[int(i), int(j)] += v
-    elif kind in ("matrix", "xyz"):
-        matrix = kind == "matrix"
-        if not matrix or p["matrix"].strip():
-            data = _table(p[kind], None if matrix else 3)
-            if matrix:
-                ny, nx = data.shape
-                if min(nx, ny) < 2 or max(nx, ny) > 201 or abs(data).max() > 500:
-                    raise ValueError("高度矩阵需 2 至 201 行和列，高度在 ±500 nm 内")
-                u, v = np.meshgrid(np.linspace(-1, 1, nx), np.linspace(1, -1, ny))
-                u, v, z = u.ravel(), v.ravel(), data.ravel()
-            else:
-                nx = ny = 7
-                x, y, z = data.T
-                if abs(z).max() > 1e8:
-                    raise ValueError("XYZ 高度限 ±10⁸ nm，请核对单位")
-                u, v = x/150, y/150
+    elif kind == "matrix":
+        if p["matrix"].strip():
+            data = _table(p[kind])
+            ny, nx = data.shape
+            if min(nx, ny) < 2 or max(nx, ny) > 201 or abs(data).max() > 500:
+                raise ValueError("高度矩阵需 2 至 201 行和列，高度在 ±500 nm 内")
+            u, v = np.meshgrid(np.linspace(-1, 1, nx), np.linspace(1, -1, ny))
+            u, v, z = u.ravel(), v.ravel(), data.ravel()
             terms = [(d-j, j) for d in range(p["degree"]+1) for j in range(d+1)
                      if d-j < nx and j < ny]
             use = np.hypot(u, v) <= 1+1e-12
@@ -130,7 +145,7 @@ def surface(p):
                 coeff, _, rank, _ = np.linalg.lstsq(design, centered, rcond=None)
                 if rank == len(terms):
                     break
-                if not matrix or use.all():
+                if use.all():
                     raise ValueError("片内测点不足或分布退化，无法拟合，请降阶或增加测点")
                 model.square = True
                 use[:] = True
@@ -138,9 +153,8 @@ def surface(p):
             a[0, 0] += baseline
             model.count = int(use.sum())
             model.rms = float(np.sqrt(np.mean((design @ coeff-centered)**2)))
-        if matrix:
-            a[2, 0] += p["bow"]
-            a[0, 2] += p["bow"]
+        a[2, 0] += p["bow"]
+        a[0, 2] += p["bow"]
     model.coeff = a[:np.flatnonzero(a.any(axis=1)).max(initial=0)+1,
                     :np.flatnonzero(a.any(axis=0)).max(initial=0)+1]
     return model
@@ -370,122 +384,249 @@ def _evaluate(curves, u):
     return value
 
 
-def _fit(f, p, model, reference, offsets, weights, cancel):
+def _stage_commands(path, fraction, mag):
+    """WS/RS 调焦调平的指令增量。Z 指令向上，P 绕 X、R 绕 Y。"""
+    z, sx, sy = path[:,2:].T
+    w, r = 1.-fraction, fraction*mag
+    return np.column_stack((-w*z,-w*sy,w*sx,mag*r*z,r*sy,-r*sx))
+
+
+def _axes(grid):
+    if grid == "plan":
+        return np.arange(-8, 9)*1.5, np.arange(-32, 33)*.5
+    if grid == "exposure":
+        return np.arange(-6, 7)*2., np.arange(-9, 10)*(33./19)
+    raise ValueError("未知点阵，须为 plan 或 exposure")
+
+
+def _check(cancel):
+    if cancel and cancel():
+        raise InterruptedError("扫描已取消")
+
+
+def _fit(f, p, x, h, u, target, weights, cancel):
+    """每个晶圆点按曝光时刻、狭缝权重直接进入六次样条的加权最小二乘。"""
     length = abs(f.exit-f.entry)
     k = max(7, ceil(length/4-1e-12))
     n = k*ceil(max(64, f.duration*.96, length*3)/k)
-    u = np.linspace(0, 1, n+1)
-    y = f.entry+(f.exit-f.entry)*u
+    times = np.linspace(0, 1, n+1)
+    y = f.entry+(f.exit-f.entry)*times
     basis = _basis(k)
-    a = _evaluate(basis, u)
+    a = _evaluate(basis, times)
     m = k-2
     bounds = np.array([p["z_limit"], p["x_limit"], p["y_limit"]])
-    if p["mode"] == "off":
+    if p["scheme"] == "0":
         bounds[:] = 0
     if p["mode"] == "z":
         bounds[1:] = 0
     coef = np.zeros((3, m))
-    if bounds.any():
-        x, h = np.meshgrid(np.arange(-12., 13., 2.), offsets)
-        w = np.repeat(weights, 13)
-        x = x.ravel()
-        h = h.ravel()+p["sag"]*(x/13)**2
-        plane = np.column_stack((np.ones_like(x), x, h))
-        products = (plane[:, :, None]*plane[:, None, :]).reshape(-1, 9)
-        # 每时刻先累加 3×3 平面矩，再与样条基组合，避免展开整场设计矩阵。
-        gram = np.empty((n+1, 9))
-        rhs = np.empty((n+1, 3))
-        chunk = max(1, 150000//len(x))
-        for first in range(0, n+1, chunk):
-            if cancel and cancel():
-                raise InterruptedError
-            sl = slice(first, first+chunk)
-            local_y = y[sl, None]+h
-            on = (abs(local_y) <= 16.5) & ((x+f.x)**2+(local_y+f.y)**2 <= 150**2)
-            lit = on*w
-            z = model(x+f.x, local_y+f.y)-reference
-            gram[sl] = lit @ products
-            rhs[sl] = (lit*z) @ plane
-        gram = gram.reshape(-1, 3, 3)
-        system = np.einsum("tia,tj,tk->ijak", gram, a, a, optimize=True).reshape(3*m, 3*m)
+    if bounds.any() and x.size:
         diff = np.diff(a, axis=0)
-        system += np.kron(np.diag([1., 56., .6]), diff.T @ diff)*(.08*p["smooth"])
+        system = np.kron(np.diag([1., 56., .6]), diff.T @ diff)*(.08*p["smooth"])
         system += np.diag(np.repeat([1e-10, 1e-5, 1e-5], m))
+        rhs = np.zeros(3*m)
+        root = np.sqrt(weights)[None, :, None]
+        # 缝内子采样最多 246 点，按空间点分块，限制临时设计阵的内存。
+        chunk = max(1, 16384//len(weights))
+        for first in range(0, len(x), chunk):
+            _check(cancel)
+            sl = slice(first, first+chunk)
+            v = _evaluate(basis, u[sl])*root
+            design = np.concatenate((v, v*x[sl, None, None], v*h[sl,:,None]), axis=2)
+            design = design.reshape(-1, 3*m)
+            system += design.T @ design
+            rhs += np.einsum("ij,i->j",design,(target[sl]*root[:,:,0]).ravel())
         active = np.repeat(bounds > 0, m)
-        coef.ravel()[active] = np.linalg.solve(system[np.ix_(active, active)],
-                                              (rhs.T @ a).ravel()[active])
+        coef.ravel()[active] = np.linalg.solve(system[np.ix_(active, active)], rhs[active])
         unconstrained = coef.copy()
         np.clip(coef, -bounds[:, None], bounds[:, None], out=coef)
         for end, side in ((0, 1), (-1, -2)):
             margin = bounds-abs(coef[:, end])
             coef[:, side] = np.clip(coef[:, side], -margin, margin)
         f.limited = bool(np.any(coef != unconstrained))
-    return basis @ coef.T, np.column_stack((f.start+f.duration*u, y, a @ coef.T))
+    return basis @ coef.T, np.column_stack((f.start+f.duration*times, y, a @ coef.T))
 
 
-def run(c, progress=None, cancel=None):
-    """按 SCAN_API.md 返回全片规划。数组的前三维依次为访问场、行、列。"""
-    if cancel and cancel():
-        raise InterruptedError
-    if progress:
-        progress(0., "拟合晶圆面形与规划场序")
+def _dispatch(etc, residual, column, u, path, weights, cancel):
+    """将每个曝光样本的剂量按线性插值权重分到相邻的两个物镜时间节点。"""
+    n = len(path)-1
+    size = len(path)*etc.wave.shape[0]*len(weights)
+    t = np.clip(u*n,0,n)
+    i = np.minimum(t.astype(int),n-1)
+    r = t-i
+    stride = etc.wave.shape[0]*len(weights)
+    idx = (i*stride + column[:, None]*len(weights) + np.arange(len(weights))).ravel()
+    def deposit(field):
+        return (np.bincount(idx, ((1-r)*field).ravel(), minlength=size)
+                + np.bincount(idx+stride, (r*field).ravel(), minlength=size)).reshape(
+                    len(path), etc.wave.shape[0], len(weights))
+    lit = deposit(weights)
+    err = deposit(weights*residual)
+    np.divide(err, lit, where=lit>0, out=err)
+    return etc.solve(err, lit, (path[-1,0]-path[0,0])/n, cancel=cancel)
+
+
+def _dynamic_z4(etc, commands, column, u):
+    n = len(commands)-1
+    t = np.clip(u*n,0,n)
+    i = np.minimum(t.astype(int), n-1)
+    r = t-i
+    # 先把每个时刻的指令映射到瞳面，避免物化 点×样本×64×46 的张量。
+    g = etc.sensitivity[:,:,3,:]
+    s = np.arange(0,len(g[0]))
+    if len(commands)*g.shape[0]*len(s) <= 2000000:
+        a = np.einsum("tk,xsk->txs", commands,g)
+        return a[i,column[:,None],s]*(1-r) + a[i+1,column[:,None],s]*r
+    out = np.empty_like(t)
+    for k in range(len(g)):
+        use = column==k
+        v = np.einsum("tk,sk->ts", commands,g[k])
+        out[use]=v[i[use],s]*(1-r[use])+v[i[use]+1,s]*r[use]
+    return out
+
+
+def _signature(c,p):
+    # 规划仅依赖这些光路输入，剂量、图形和离焦缓存步长不影响已拟合轨迹。
+    keys = ("mag","na","focus","scan_tilt","aberration_on","coeff","field_coeff",
+            "arc_delta","scan_count","drift_x","drift_y")
+    def freeze(value):
+        if isinstance(value,dict):return {k:freeze(v) for k,v in value.items()}
+        if isinstance(value,np.ndarray):return freeze(value.tolist())
+        if isinstance(value,(list,tuple)):return tuple(map(freeze,value))
+        return value
+    return freeze(({k:c.get(k) for k in keys}, {k:v for k,v in p.items() if k!="focus_step"}))
+
+
+def _stats(values, weights):
+    # 相对最大权重点求矩，以保留大基准高度上的极小波动。
+    anchor = values[:, np.argmax(weights)]
+    delta = values-anchor[:,None]
+    mean = np.sum(delta*weights, axis=1)
+    msd = np.full_like(mean,np.nan)
+    if np.count_nonzero(weights)>1:
+        msd = np.sqrt(np.sum(weights*(delta-mean[:,None])**2,axis=1))
+    return anchor+mean,msd
+
+
+def _uncorrected_z4(c,pos,x_axis):
+    # 输入的弧场是 13 列，规划时沿 X 插值到 17 列，禁止把旧列号直接当作新列号。
+    if not c.get("aberration_on",True):
+        return np.zeros((len(x_axis),len(pos)))
+    from wafer_imaging import _profiles
+    states, columns = _profiles(c,pos,13)
+    z = np.array([[states[j][0][3] for j in col] for col in columns])
+    if len(z)==1:return np.broadcast_to(z,(len(x_axis),len(pos)))
+    return np.array([np.interp(x_axis,_axes("exposure")[0],row) for row in z.T]).T
+
+
+def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
+    """规划与曝光共用一组补偿指令。曝光点直接计算高度和曝光时刻，不插值残差图。"""
+    _check(cancel)
     p = options(c)
-    model = surface(p)
-    ref = {"center": float(model(0, 0)), "zero": 0., "manual": p["origin"]}[p["datum"]]
-    # 在多项式常数项上扣除基准，保留小于绝对高度舍入间隔的面形变化。
-    relative = Surface(model.coeff.copy())
-    relative.coeff[0, 0] -= ref
-    offsets, weights = illumination(p)
-    fs = route(p, float(c.get("mag", 4)), cancel)
-    rows = p["mesh"]
-    lx, ly = np.meshgrid(np.arange(-12., 13., 2.), ((np.arange(rows)+.5)/rows-.5)*33)
+    ax,ay = _axes(grid)
+    signature = _signature(c,p)
+    reuse = grid=="exposure"
+    if reuse and (not planned or planned.get("grid")!="plan" or planned.get("_signature")!=signature):
+        planned = run(c,(lambda v,msg:progress(.85*v,msg)) if progress else None,cancel)
+        if progress:
+            outer = progress
+            progress = lambda v,msg:outer(.85+.15*v,msg)
+    scheme = p["scheme"]
+    title = SCHEMES[scheme]
+    def report(frac, msg):
+        _check(cancel)
+        if progress:progress(frac,msg)
+        _check(cancel)
+    report(0.,f"{title} · "+("复用 17×65 规划，在 13×19 计算曝光时刻" if reuse
+                             else "轨迹求解与 NCEz 统计 · 每场 17×65"))
+    if reuse:
+        model,ref,fs = (planned[k] for k in ("model","reference","fields"))
+    else:
+        model = surface(p,cancel,lambda v,msg:report(.02+.12*v,msg))
+        if hasattr(model,"_cancel"):
+            model._cancel=None  # 不让已完成的结果持有旧线程，曝光复用改用新任务的取消回调。
+        ref = {"center":float(model(0,0)),"zero":0.,"manual":p["origin"]}[p["datum"]]
+        report(.15,"规划场序和转场")
+        fs = route(p,float(c.get("mag",4)),cancel)
+    offsets,weights = illumination(p)
+    pos = offsets*2/p["slit"]
+    lx,ly = np.meshgrid(ax,ay)
     x = np.array([f.x+lx for f in fs])
     y = np.array([f.y+ly for f in fs])
-    valid = x*x+y*y <= 150**2
-    height = np.where(valid, model(x, y), np.nan)
-    deviation = relative(x, y) if ref else height
-    nce = np.full((*x.shape, len(weights)), np.nan)
-    time = np.full_like(nce, np.nan)
-    ma, msd = np.full_like(x, np.nan), np.full_like(x, np.nan)
-    trajectory = []
-    anchor = int(np.argmax(weights))
-    slit_y = p["sag"]*(lx[..., None]/13)**2+offsets
-    for i, f in enumerate(fs):
-        if cancel and cancel():
-            raise InterruptedError
-        curve, path = _fit(f, p, relative, 0., offsets, weights, cancel)
-        trajectory.append(path)
-        # 对同一个固定晶圆点，逐缝内样本反解曝光时刻。反扫仍按缝内 +Y 排序。
+    valid = x*x+y*y<=150**2
+    height = np.full_like(x,np.nan)
+    report(.18,f"计算 {int(valid.sum()):,} 个片内点的高度")
+    if model.coeff is None:
+        height[valid] = model(x[valid],y[valid],cancel=cancel,
+                              progress=lambda v,msg:report(.18+.10*v,msg))
+    else:
+        height[valid] = model(x[valid],y[valid])
+    deviation = height-ref
+    if ref and model.coeff is not None:
+        rel = Surface(model.coeff.copy())
+        rel.coeff[0,0] -= ref
+        deviation[valid] = rel(x[valid],y[valid])
+    na = float(c.get("na",.33))
+    if not 0<na<=1:raise ValueError("NA 须大于零且不超过 1")
+    factor = 4*np.sqrt(3)/na**2
+    etc = None
+    if int(scheme)>=2:
+        import etc_optics
+        report(.29,title+" · 计算五镜的静态修正及狭缝灵敏度")
+        etc = etc_optics.prepare(c,p,ax,pos,weights)
+    z4 = etc.wave[:,:,3] if etc is not None else _uncorrected_z4(c,pos,ax)
+    correction = float(c.get("focus",0)) + pos*float(c.get("scan_tilt",0)) - factor*z4
+    if not np.isfinite(correction).all():raise ValueError("曝光离焦或 Z4 非有限")
+    nce = np.full((*x.shape,len(weights)),np.nan)
+    time = np.full_like(nce,np.nan)
+    ma,msd,focus_ma,focus_msd = (np.full_like(x,np.nan) for _ in range(4))
+    trajectory,curves,commands = [],[],[]
+    slit_y = p["sag"]*(lx[...,None]/13)**2+offsets
+    for i,f in enumerate(fs):
+        _check(cancel)
         use = valid[i]
+        column = np.nonzero(use)[1]
         dy = slit_y[use]
-        u = (ly[use, None]-dy-f.entry)/(f.exit-f.entry)
-        time[i, use] = f.start+f.duration*u
-        z, sx, sy = np.moveaxis(_evaluate(curve, u), -1, 0)
-        compensation = z+sx*lx[use, None]+sy*dy
-        nce[i, use] = deviation[i, use, None]-compensation
-        # 同一点的高度不随曝光时刻改变，直接统计补偿变化。
-        delta = compensation-compensation[:, anchor, None]
-        mean = np.sum(delta*weights, axis=-1)
-        ma[i, use] = nce[i, use, anchor]-mean
-        if np.count_nonzero(weights) > 1:
-            variance = np.sum(weights*(delta-mean[:, None])**2, axis=-1)
-            msd[i, use] = np.sqrt(variance)
-        if progress and i+1 < len(fs):
-            progress((i+1)/len(fs), f"几何 ETC · 第 {i+1} / {len(fs)} 场")
-    result = dict(fields=fs, settings=p, x=x, y=y, valid=valid, height=height,
-                  nce=nce, time=time, ma=ma, msd=msd, weights=weights,
-                  pos=offsets*2/p["slit"], reference=ref, total=fs[-1].end,
-                  trajectory=trajectory, model=model)
+        u = (ly[use,None]-dy-f.entry)/(f.exit-f.entry)
+        time[i,use] = f.start+f.duration*u
+        optical = correction[column]
+        if reuse:
+            curve,path,cmd = (planned[k][i] for k in ("curves","trajectory","commands"))
+        else:
+            target = deviation[i,use,None] + (optical if etc is not None else np.zeros_like(u))
+            curve,path = _fit(f,p,lx[use],dy,u,target,weights,cancel)
+            cmd = None
+        trajectory.append(path)
+        curves.append(curve)
+        z,sx,sy = np.moveaxis(_evaluate(curve,u),-1,0)
+        compensation = z+sx*lx[use,None]+sy*dy
+        geom = deviation[i,use,None]-compensation
+        nce[i,use]=geom
+        ma[i,use],msd[i,use]=_stats(geom,weights)
+        effective = geom+optical
+        if int(scheme)>=3:
+            if not reuse:
+                cmd = _dispatch(etc,effective,column,u,path,weights,cancel)
+            effective -= factor*_dynamic_z4(etc,cmd,column,u)
+        commands.append(cmd)
+        focus_ma[i,use],focus_msd[i,use]=_stats(effective,weights)
+        report(.30+.69*(i+1)/len(fs),f"{title} · 第 {i+1}/{len(fs)} 场 · {use.sum()} 个片内点")
+    result = dict(fields=fs,settings=deepcopy(p),x=x,y=y,valid=valid,height=height,
+                  nce=nce,time=time,ma=ma,msd=msd,weights=weights,pos=pos,
+                  focus_ma=focus_ma,focus_msd=focus_msd,reference=ref,total=fs[-1].end,
+                  trajectory=trajectory,curves=curves,model=model,commands=commands,etc=etc,
+                  grid=grid,scheme=scheme,_signature=signature)
+    result["stage_commands"] = (planned["stage_commands"] if reuse else [
+        _stage_commands(path, p["share_z"]/100, float(c.get("mag",4.))) for path in trajectory])
+    if reuse:
+        result["planning"]=planned
     if p.get("grid"):
         from wafer_inputs import grid_offsets
-        result["grid_dx"], result["grid_dy"] = grid_offsets(
-            p["grid"], np.array([f.x for f in fs]), np.array([f.y for f in fs]))
-    if cancel and cancel():
-        raise InterruptedError
-    summary = (f"扫描规划已完成，共 {len(fs)} 场，片内 {valid.sum()} 点，"
-               f"限幅 {sum(f.limited for f in fs)} 场，总时长 {fs[-1].end:.3f} ms")
-    _log.info("%s，面形拟合 RMS %.6g nm，方阵回退 %s", summary, model.rms, model.square)
-    if progress:
-        progress(1., summary)
+        result["grid_dx"],result["grid_dy"]=grid_offsets(
+            p["grid"],np.array([f.x for f in fs]),np.array([f.y for f in fs]))
+    summary=(f"{title} · {len(ax)}×{len(ay)}，共 {len(fs)} 场，片内 {valid.sum()} 点，"
+             f"限幅 {sum(f.limited for f in fs)} 场，总时长 {fs[-1].end:.3f} ms")
+    _log.info("%s",summary)
+    report(1.,summary)
     return result
 

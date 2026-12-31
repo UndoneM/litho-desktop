@@ -253,12 +253,12 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.5');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.6');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.5'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.6'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -353,8 +353,13 @@ class Window(W.QMainWindow):
             p['focus_step']=self.wafer.step.value()
             self.settings.params['scan12c']=p
     def sync_scan(self,index):
+        if self.wafer and self.scan_busy():
+            with C.QSignalBlocker(self.scanTabs):
+                self.scanTabs.setCurrentIndex(0 if self.plan.busy else 1)
+            return
         if index==1 and self.wafer:
             self.capture_scan()
+            self.wafer.planned=self.plan.result
             self.wafer.base=copy.deepcopy(self.settings.get());self.wafer.settings_changed()
     def scan_busy(self):
         return self.wafer is not None and (self.wafer.job is not None or self.plan.busy)
@@ -374,8 +379,9 @@ class Window(W.QMainWindow):
                 self.plan=scan_ui.Editor(self.scanTabs,c).embed(self.log)
                 self.plan.initial_preview=False
                 self.plan.summary.setMaximumHeight(70)
-                self.plan.summary.setText('配置场布局、调平方式及面形后，点击左下方计算扫描规划。')
+                self.plan.summary.setText('先选 ETC 方案和面形。规划与 NCEz 采用 17 × 65，晶圆曝光在同一条轨迹上取 13 × 19 个点。')
                 self.wafer=wafer_ui.Editor(self.scanTabs,c).embed(self.log)
+                self.wafer.request_plan.connect(lambda:self.scanTabs.setCurrentIndex(0))
                 for page,title in [(self.plan,'轨迹规划与调焦调平'),(self.wafer,'晶圆曝光与计量')]:
                     scroll=W.QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(page)
                     self.scanTabs.addTab(scroll,title)
@@ -438,6 +444,7 @@ class Window(W.QMainWindow):
         self.plan=self.wafer=None
         if self.mode==2:self.switch(2)
     def save(self):
+        if self.scan_busy():return self.log('导入或计算尚未结束，完成后再保存配置。')
         if self.mode==2:self.capture_scan()
         f,_=W.QFileDialog.getSaveFileName(self,'保存当前配置','曝光配置.json','配置 (*.json)')
         if f:
@@ -598,7 +605,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.5',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.6',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'

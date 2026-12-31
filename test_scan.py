@@ -22,18 +22,33 @@ def single(**kwargs):
 
 
 class PlanTests(unittest.TestCase):
-    def test_web_reference(self):
+    def test_web_route_and_dual_sampling(self):
         # 对照网页 route92 / prepare91 几何分支，固定狭缝、无挡板或反馈。
         r = scan.run({})
         self.assertAlmostEqual(r["total"], 14541.129564880634)
-        self.assertEqual(r["valid"].shape, (96, 19, 13))
-        self.assertEqual(r["valid"].sum(), 20272)
-        np.testing.assert_allclose(r["nce"][0, -1, -1],
-                                   [.07121374088, .05597537482, .04494719371,
-                                    .03528423595, .02090358884], atol=1e-8)
-        np.testing.assert_allclose(r["nce"][47, 9, 0],
-                                   [.06798091552, .06194463278, .05601485717,
-                                    .04953290485, .04195455106], atol=1e-8)
+        self.assertEqual(r["valid"].shape, (96, 65, 17))
+        self.assertEqual(r["valid"].sum(), 90744)
+        q = scan.run({},grid="exposure",planned=r)
+        self.assertEqual(q["valid"].shape, (96, 19, 13))
+        self.assertEqual(q["valid"].sum(), 20272)
+        self.assertIs(q["planning"],r)
+        for key in ("nce","time","ma","msd"):
+            # 每场中心行有五个 X 重合的采样点。两网格必须按同一条轨迹计算。
+            np.testing.assert_allclose(r[key][:,32,::4],q[key][:,9,::3],atol=1e-10,equal_nan=True)
+        # 与原网页的连续时间拟合采样不同，独立用每个样本的物理坐标回代新拟合曲线。
+        for data in (r,q):
+            for i in (0,47,95):
+                field=data["fields"][i]
+                use=data["valid"][i]
+                x=data["x"][i,use,None]-field.x
+                y=data["y"][i,use,None]-field.y
+                t=data["time"][i,use]
+                dy=y-field.entry-field.sign*(t-field.start)*.5
+                np.testing.assert_allclose(dy,(x/13)**2+data["pos"]*1.25,atol=1e-11)
+                u=(t-field.start)/field.duration
+                z,sx,sy=scan._evaluate(data["curves"][i],u).transpose(2,0,1)
+                pred=data["height"][i,use,None]-data["reference"]-z-sx*x-sy*dy
+                np.testing.assert_allclose(pred,data["nce"][i,use],atol=1e-10)
         self.assertTrue(np.isnan(r["ma"][~r["valid"]]).all())
         np.testing.assert_array_equal(np.isfinite(r["nce"]).all(axis=-1), r["valid"])
         for i, field in enumerate(r["fields"]):
@@ -151,19 +166,20 @@ class DialogTests(unittest.TestCase):
 
         def accept():
             dialog = self.app.activeModalWidget()
-            dialog.inputs["mesh"].setValue(3)
             dialog.save()
         QTimer.singleShot(0, accept)
         saved = scan_ui.edit(None, c)
         self.assertEqual(saved["scan12c"]["focus_step"], .5)
-        self.assertEqual(saved["scan12c"]["mesh"], 3)
+        self.assertNotIn("mesh", saved["scan12c"])
+        self.assertEqual(saved["scan12c"]["scheme"], "1")
         self.assertEqual(saved["scan_count"], 7)
         json.dumps(saved, allow_nan=False)
         saved["other"]["v"].append(2)
         self.assertEqual(json.dumps(c), before)
 
     def test_views_and_imports(self):
-        d = scan_ui.Editor(None, {})
+        d = scan_ui.Editor(None, {"scan12c": {"extent": "single"}})
+        d.initial_preview = False
         self.addCleanup(d.deleteLater)
         d.show()
         self.app.processEvents()
@@ -180,14 +196,19 @@ class DialogTests(unittest.TestCase):
                 self.assertTrue(d.calculate(), d.summary.text())
             self.assertEqual(len(d.result["fields"]), 6)
             self.assertEqual(d.result["grid_dx"].shape, (6,))
+            self.assertEqual(d.result["valid"].shape, (6, 65, 17))
             d.field.setValue(1)
+            d.draw()
             d.pick(SimpleNamespace(button=1, inaxes=d.canvas.figure.axes[0], xdata=0, ydata=0))
             self.assertEqual(d.field.value(), 2)
-            d.pick(SimpleNamespace(button=1, inaxes=d.canvas.figure.axes[1], xdata=10, ydata=0))
-            self.assertEqual(d.point, (9, 11))
+            d.draw()
+            x = d.result["x"][1, 32, 14]
+            d.pick(SimpleNamespace(button=1, inaxes=d.canvas.figure.axes[1], xdata=x, ydata=0))
+            self.assertEqual(d.point, (32, 14))
             d.metric_box.setCurrentIndex(1)
             for tab in range(d.tabs.count()):
                 d.tabs.setCurrentIndex(tab)
+                d.draw()
                 d.canvas.draw()
                 self.assertTrue(d.canvas.figure.axes)
             for trajectory in (False, True):
@@ -198,7 +219,11 @@ class DialogTests(unittest.TestCase):
                 self.assertTrue(all(len(row) == len(rows[0]) for row in rows))
             d.clear_grid()
             d.inputs["pre"].setValue(9)
-            d.save()
+            d.save_btn.click()
+            self.assertTrue(d.busy)
+            self.assertTrue(d.job.wait(5000))
+            self.app.processEvents()
+            self.assertFalse(d.busy)
             self.assertIsNone(d.result_config)
             self.assertIn("40 mm", d.summary.text())
         d.reject()

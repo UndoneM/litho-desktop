@@ -1,0 +1,218 @@
+"""ETC 五镜与变形镜教学模型。波前为晶圆侧 nm、单位 RMS Fringe。
+
+刚体顺序 M1/2/3/4/6 各 Tx Ty Tz Rx Ry Rz，指令单位为标称单侧
+行程 (100,100,50 nm, 2,2,5 μrad)。静态已计入 wave，动态只返回增量。
+"""
+from functools import lru_cache
+
+import numpy as np
+from scipy.optimize import lsq_linear
+
+from zernike import MODES
+
+
+_X = np.arange(-12., 13., 2.)
+
+
+@lru_cache(maxsize=1)
+def _coefficients():
+    """网页 build18 首次生成的标称灵敏度，不引入网页随机初始波像差。"""
+    seed = 18
+
+    def rnd():
+        nonlocal seed
+        seed = seed*16807 % 2147483647
+        return 2*seed/2147483647-1
+
+    # 跳过初始 30 个偏置和每阶最后 8 个噪声系数。
+    draws = np.fromiter((rnd() for _ in range(30+63*248)), float)
+    a = draws[30:].reshape(63, 248)[:, :240].reshape(63, 30, 8)
+    n = np.array([n for n, m in MODES[1:]])
+    a *= (.36/(1+.28*n)**1.65)[:, None, None]
+    a *= [1., .63, .63, .32, .32, .32, .32, .32]
+    a[:, 5::6] *= .28
+    a *= (1+.2*np.sin(np.arange(1, 64)[:, None]+np.arange(30)))[:, :, None]
+    return a
+
+
+def _rigid(x, pos):
+    # sensitivity94 在五条 y 中心线上采样后线性插值，端点常值延拓。
+    # 对 y² 插值，不能直接使用插值后 y 的平方。
+    nodes = np.arange(-2, 3)*.4
+    y = np.clip(pos, -.8, .8)
+    yy = np.interp(y, nodes, nodes**2)
+    x = x[:, None]/13
+    phi = np.stack(np.broadcast_arrays(1., x, y, x*y, x*x-.4, yy-.5,
+                                       x*x*y, x*yy), axis=-1)
+    return np.einsum('xsp,kjp->xskj', phi, _coefficients())
+
+
+def _interpolate(rows, indices):
+    t = np.clip(indices, 0, len(rows)-1)
+    i = t.astype(int)
+    f = (t-i).reshape((-1,)+(1,)*(rows.ndim-1))
+    return rows[i]*(1-f)+rows[np.minimum(i+1, len(rows)-1)]*f
+
+
+def _wave(c, x, pos):
+    wave = np.zeros((len(x), len(pos), 64))
+    if not c.get('aberration_on', True):
+        return wave
+    base = np.asarray(c.get('coeff', np.zeros(64)), float)
+    if base.shape != (64,):
+        raise ValueError('公共波前需要 64 项')
+    wave += base
+    rows = np.asarray(c.get('field_coeff', []), float)
+    if rows.size:
+        if rows.ndim != 2 or rows.shape[1] != 64 or not np.isfinite(rows).all():
+            raise ValueError('多场波像差每行须为 64 个有限数')
+        wave += _interpolate(rows, (pos+1)*len(rows)/2-.5)
+    if c.get('arc_delta') is not None:
+        arc = np.asarray(c['arc_delta'], float)
+        if (arc.shape != (c.get('scan_count', 5), 13, 64)
+                or not len(arc) or not np.isfinite(arc).all()):
+            raise ValueError('弧场增量需要扫描点数 × 13 × 64 个有限数')
+        grid = _interpolate(arc, (pos+1)*len(arc)/2-.5)
+        wave += _interpolate(grid.swapaxes(0, 1), x/2+6)
+    if not np.isfinite(wave).all():
+        raise ValueError('波像差须为有限数')
+    return wave
+
+
+def _static(wave, rigid, weights, gain):
+    """lens91 的有界加权岭回归，Cholesky 将问题压缩到 30 维。"""
+    if not gain or not wave[..., 1:].any():
+        return np.zeros(30)
+    w = (weights/weights.sum()/13)[None, :, None]
+    design = rigid.reshape(-1, 30)
+    gram = design.T @ (rigid*w[..., None]).reshape(-1, 30)
+    rhs = -design.T @ (wave[..., 1:]*w).ravel()
+    upper = np.linalg.cholesky(gram+.002*np.eye(30)).T
+    fit = lsq_linear(upper, np.linalg.solve(upper.T, rhs),
+                     bounds=(-gain, gain), method='bvls', tol=1e-12)
+    if not fit.success:
+        raise ValueError('静态五镜拟合未收敛')
+    return np.clip(fit.x, -gain, gain)
+
+
+class _Optics:
+    def __init__(self, wave, static, sensitivity, c, p, pos, gain):
+        self.wave = wave
+        self.static = static
+        self.sensitivity = sensitivity
+        dim = {'2': 0, '3': 30, '4': 46}[p['scheme']]
+        na = float(c.get('na', .33))
+        if not 0 < na <= 1:
+            raise ValueError('数值孔径须大于 0 且不超过 1')
+        stroke = gain*p.get('mirror_stroke', 10.)/100
+        self.lo = np.r_[np.maximum(-stroke, -gain-static), -np.ones(16)][:dim]
+        self.hi = np.r_[np.minimum(stroke, gain-static), np.ones(16)][:dim]
+        self.speed = np.repeat([gain*p.get('mirror_rate', 2.),
+                                p.get('dm_rate', 30.)], [30, 16])[:dim]
+        self.reg = p.get('mirror_reg', 8.)*np.repeat([1., .05], [30, 16])[:dim]
+        # 固定或无光学响应的列不能参与预调节和步长计算。
+        response = np.any(sensitivity[:, :, 1:4, :dim], axis=(0, 1, 2))
+        active = np.flatnonzero((self.speed > 0) & (self.lo < self.hi) & response)
+        self.dim = dim = len(active)
+        if not dim:
+            return
+        # 连续前缀保留原切片及内存布局，关 DM 时两种方案走相同路径。
+        cols = slice(dim) if active[-1] == dim-1 else active
+        self.cols = cols
+        self.lo, self.hi = self.lo[cols], self.hi[cols]
+        self.speed, self.reg = self.speed[cols], self.reg[cols]
+        # residual 已扣除静态 Z4。正 Z4 使正离焦减小，Z2/Z3 对应正 X/Y。
+        self.z = (-4*np.sqrt(3)/na**2*sensitivity[:, :, 3, cols]).reshape(-1, dim)
+        xy = (2/na*sensitivity[:, :, 1:3, cols]).reshape(-1, 2, dim)
+        drift = np.array([c.get('drift_x', 0.), c.get('drift_y', 0.)])
+        error = wave[:, :, 1:3]*(2/na)+pos[:, None]*drift
+        self.xy_rhs = 8*np.einsum('nij,ni->nj', xy, error.reshape(-1, 2))
+        self.xy = xy
+
+    def solve(self, residual, lit, dt, cancel=None):
+        """输入 (时间, 横列, 缝内位置)，lit 已含照明权重，dt 单位 ms。"""
+        if cancel and cancel():
+            raise InterruptedError
+        r, w = np.asarray(residual, float), np.asarray(lit, float)
+        if (r.ndim != 3 or r.shape[1:] != self.wave.shape[:2] or w.shape != r.shape
+                or not np.isfinite(dt) or dt <= 0 or not np.isfinite(w).all()
+                or np.any(w < 0) or np.any((w > 0) & ~np.isfinite(r))):
+            raise ValueError('动态 ETC 输入维度、权重、残差或时间步长无效')
+        count, d = len(r), self.dim
+        out = np.zeros((count, 46))
+        if not d or count < 3:
+            return out
+        rate = self.speed*(dt/1000)
+        if not rate.any():
+            return out
+        r, w = r.reshape(count, -1), w.reshape(count, -1)
+        # 同一照明区域共用法方程。按块限制长轨迹内存，不展开 T×X×S×46。
+        for start in range(1, count-1, 128):
+            stop = min(start+128, count-1)
+            weights = w[start:stop].copy()
+            total = weights.sum(axis=1, keepdims=True)
+            weights /= np.where(total > 0, total, 1.)
+            wr = weights*np.where(weights > 0, r[start:stop], 0.)
+            rhs = wr @ self.z
+            mean_r = wr.sum(axis=1)
+            systems = {}
+            for i, mask in enumerate(weights):
+                t = start+i
+                if cancel and cancel():
+                    raise InterruptedError
+                # 同一块内按照明权重缓存法方程。
+                key = mask.tobytes()
+                if key not in systems:
+                    systems[key] = self._system(mask)
+                gram, step, lateral, mean_z = systems[key]
+                prev = out[t-1, self.cols]
+                room = rate*(count-1-t)
+                lo = np.maximum(np.maximum(self.lo, prev-rate), -room)
+                hi = np.minimum(np.minimum(self.hi, prev+rate), room)
+                b = rhs[i]+lateral-self.reg*prev
+                q = prev
+                trim = 0.
+                # optics94 四轮局部调焦。整组投影梯度替代逐轴 Python 循环。
+                # trim 仅用于拟合，不写回台面或波前。
+                for _ in range(4):
+                    grad = gram @ q+b+trim*mean_z
+                    q = np.minimum(hi, np.maximum(lo, q-step*grad))
+                    trim = -mean_r[i]-mean_z @ q
+                out[t, self.cols] = q
+        return out
+
+    def _system(self, w):
+        gram = self.z.T @ (w[:, None]*self.z)
+        for a in self.xy.transpose(1, 0, 2):
+            gram += 8*(a.T @ (w[:, None]*a))
+        gram += np.diag(2*self.reg)
+        # 对角预调节，缩放后 Frobenius 范数为最大特征值上界。
+        scale = 1/np.sqrt(gram.diagonal())
+        step = scale**2/np.linalg.norm(gram*scale[:, None]*scale)
+        return gram, step, w @ self.xy_rhs, w @ self.z
+
+
+def prepare(c, p, x_mm, pos, weights):
+    """固定 13 列拟合静态指令，再在所需横坐标求值。pos 为缝内归一化 Y。"""
+    x, pos, weights = (np.asarray(v, float) for v in (x_mm, pos, weights))
+    if (x.ndim != 1 or not x.size or pos.ndim != 1 or not pos.size
+            or weights.shape != pos.shape or not np.isfinite(x).all()
+            or not np.isfinite(pos).all() or np.any(abs(pos) > 1)
+            or not np.isfinite(weights).all() or np.any(weights < 0) or not weights.any()):
+        raise ValueError('ETC 采样位置或权重无效')
+    gain = p.get('mirror_gain', 10.)
+    rigid = _rigid(_X, pos)
+    wave = _wave(c, _X, pos)
+    static = _static(wave, rigid, weights, gain)
+    if not np.array_equal(x, _X):
+        del rigid
+        rigid = _rigid(x, pos)
+        wave = _wave(c, x, pos)
+    wave[..., 1:] += rigid @ static
+    sensitivity = np.zeros(wave.shape+(46,))
+    sensitivity[..., 1:, :30] = rigid
+    del rigid
+    u, v = np.meshgrid(np.linspace(-1, 1, 4), np.linspace(-1, 1, 4))
+    r2 = (x[:, None, None]/13-u.ravel())**2+(pos[:, None]-v.ravel())**2
+    sensitivity[..., 3, 30:] = p.get('dm_gain', .15)*np.exp(-r2/.36)
+    return _Optics(wave, static, sensitivity, c, p, pos, gain)

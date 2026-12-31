@@ -1,4 +1,5 @@
 """扫描曝光 实测数据。只生成 scan12c 增量，拟合与扫描均由 scan 负责。"""
+import base64
 import csv
 from pathlib import Path
 import re
@@ -6,6 +7,8 @@ import re
 import numpy as np
 
 
+_XYZ_FORMAT = "xyz-f64le-base64"
+_XYZ_TEXT_LIMIT = 2000
 _UNITS = {"m": 1e9, "mm": 1e6, "um": 1e3, "nm": 1}
 _COLUMNS = {"xyz": ("x", "y", "z"), "poly": ("i", "j", "c"),
             "layout": ("x", "y"), "grid": ("x", "y", "dx", "dy"),
@@ -56,33 +59,76 @@ def _real(a):
     a = np.asarray(a)
     if a.ndim > 2 or not a.size or a.dtype.kind not in "fiu" or not np.isfinite(a).all():
         raise ValueError("请输入非空、有限的实数向量或矩阵")
-    return np.atleast_2d(a.astype(float))
+    return np.atleast_2d(a.astype(float, copy=False))
 
 
-def _csv(path):
-    raw = path.read_bytes()
+def _cells(line):
+    line = line.strip().replace("，", ",")
+    sep = next((c for c in ",;\t" if c in line), None)
+    return (next(csv.reader([line], delimiter=sep, skipinitialspace=True))
+            if sep else line.split())
+
+
+def _numeric_block(lines, start, delimiter, report):
+    # 常规表格交给 NumPy。混合分隔符、引号和错误行沿用逐行解析。
     try:
-        data = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        data = raw.decode("gb18030")
-    header, rows = [], []
-    for number, line in enumerate(data.splitlines(), 1):
-        line = line.strip().replace("，", ",")
-        if not line or line.startswith("#"):
-            continue
-        sep = next((c for c in ",;\t" if c in line), None)
-        cells = next(csv.reader([line], delimiter=sep, skipinitialspace=True)) if sep else line.split()
-        try:
-            row = list(map(float, cells))
-        except ValueError:
-            if not rows and not header and all(c.strip() for c in cells):
-                header = cells
+        return np.loadtxt(lines, delimiter=delimiter, ndmin=2, comments=None)
+    except ValueError:
+        rows = []
+        for number, line in enumerate(lines, start):
+            if number % 4096 == 0:
+                report()
+            if not line.strip() or line.lstrip().startswith("#"):
                 continue
-            raise ValueError(f"第 {number} 行含空值或非数字") from None
-        if rows and len(row) != len(rows[0]):
-            raise ValueError(f"第 {number} 行列数不一致")
-        rows.append(row)
-    a = _real(rows)
+            try:
+                row = list(map(float, _cells(line)))
+            except ValueError:
+                raise ValueError(f"第 {number} 行含空值或非数字") from None
+            if rows and len(row) != len(rows[0]):
+                raise ValueError(f"第 {number} 行列数不一致")
+            rows.append(row)
+        return np.asarray(rows, dtype=float)
+
+
+def _csv(path, report):
+    size = path.stat().st_size
+    header, blocks = [], []
+    number = 0
+    delimiter = None
+    with path.open("rb") as stream:
+        while raw := stream.readlines(1024 * 1024):
+            report(.75 * stream.tell() / size, "读取测量数据")
+            chunk = b"".join(raw)
+            try:
+                lines = chunk.decode("utf-8-sig").splitlines()
+            except UnicodeDecodeError:
+                lines = chunk.decode("gb18030").splitlines()
+            start = number + 1
+            number += len(lines)
+            if not blocks:
+                for i, line in enumerate(lines):
+                    if not line.strip() or line.lstrip().startswith("#"):
+                        continue
+                    cells = _cells(line)
+                    try:
+                        list(map(float, cells))
+                    except ValueError:
+                        if not header and all(c.strip() for c in cells):
+                            header = cells
+                            continue
+                        raise ValueError(f"第 {start+i} 行含空值或非数字") from None
+                    delimiter = next((c for c in ",;\t" if c in line), None)
+                    lines = lines[i:]
+                    start += i
+                    break
+                else:
+                    continue
+            block = _numeric_block(lines, start, delimiter, report)
+            if block.size:
+                if blocks and block.shape[1] != blocks[0].shape[1]:
+                    raise ValueError(f"第 {start} 行列数不一致")
+                blocks.append(block)
+    a = _real(np.concatenate(blocks) if blocks else [])
     if not header:
         return {"data": a}
     if len(header) == 1:
@@ -107,12 +153,15 @@ def _mat(path):
                     if isinstance(v, h5py.Dataset) and not k.startswith("#")}
 
 
-def _read(path, mode, xy_unit="mm", z_unit="nm"):
+def _read(path, mode, xy_unit="mm", z_unit="nm", report=lambda *args: None):
     path = Path(path)
     try:
-        raw = _mat(path) if path.suffix.lower() == ".mat" else _csv(path)
+        raw = _mat(path) if path.suffix.lower() == ".mat" else _csv(path, report)
+    except InterruptedError:
+        raise
     except Exception as exc:
         raise ValueError(f"无法读取 {path.name}，请检查文件格式和编码：{exc}") from exc
+    report(.8, "检查字段和单位")
     is_mat = path.suffix.lower() == ".mat"
     if is_mat and len(raw) == 1:
         name, value = next(iter(raw.items()))
@@ -126,20 +175,22 @@ def _read(path, mode, xy_unit="mm", z_unit="nm"):
             raise ValueError(f"重复字段 {key}")
         values[key], units[key] = value, unit
 
-    if mode == "auto":
+    auto = mode == "auto"
+    if auto:
         if {"i", "j", "c"} <= values.keys() or "poly" in values:
             mode = "poly"
         elif "matrix" in values or ("z" in values and "x" not in values):
             mode = "matrix"
         elif "data" in values:
-            mode = "xyz" if _real(values["data"]).shape[1] == 3 else "matrix"
+            mode = "xyz" if np.atleast_2d(values["data"]).shape[1] == 3 else "matrix"
         else:
             mode = "xyz"
 
     cols = _COLUMNS.get(mode, ())
+    default_xy, default_z = "mm", "nm"
     if cols and all(k in values for k in cols):
         if not is_mat and len(cols) != len(values):
-            raise ValueError("?????????? " + ", ".join(cols))
+            raise ValueError("请核对列数，需要 " + ", ".join(cols))
         arrays = [_real(values[k]) for k in cols]
         if mode in ("xyz", "grid") and min(arrays[2].shape) > 1:
             x, y, z = arrays[:3]
@@ -161,7 +212,8 @@ def _read(path, mode, xy_unit="mm", z_unit="nm"):
             raise ValueError("请核对字段或单位，需要 " + (", ".join(cols) or "matrix"))
         a = _real(values[key])
         if mode == "matrix":
-            return mode, _real(a * _scale(units[key] or z_unit, "nm"))
+            unit = units[key] or (default_z if z_unit is None else z_unit)
+            return mode, _real(a * _scale(unit, "nm"))
         if mode == "slit" and min(a.shape) == 1:
             a = a.reshape(-1, 1)
         if a.shape[1] != len(cols):
@@ -169,7 +221,18 @@ def _read(path, mode, xy_unit="mm", z_unit="nm"):
         if units[key]:
             raise ValueError("多列数值表请按列注明单位")
         units = {}
+        if mode == "xyz":
+            # 无头 XYZ 默认使用米。仅自动模式兼容坐标达到整米且高度超限的旧小表。
+            legacy = (auto and xy_unit is None and z_unit is None
+                      and len(a) <= _XYZ_TEXT_LIMIT and abs(a[:, :2]).max() >= 1
+                      and abs(a[:, 2]).max() > .1)
+            if not legacy:
+                default_xy = default_z = "m"
 
+    if xy_unit is None:
+        xy_unit = default_xy
+    if z_unit is None:
+        z_unit = default_z
     for idx, col in enumerate(cols):
         if col in ("x", "y"):
             a[:, idx] *= _scale(units.get(col) or xy_unit, "mm")
@@ -184,10 +247,76 @@ def _text(a):
     return "\n".join(",".join(str(float(x)) for x in row) for row in a)
 
 
-def load_surface(path, *, mode="auto", xy_unit="mm", z_unit="nm"):
+def _pack_xyz(a):
+    data = np.ascontiguousarray(a, dtype="<f8")
+    return {"format": _XYZ_FORMAT, "count": len(data),
+            "data": base64.b64encode(data).decode("ascii")}
+
+
+def xyz_count(value):
+    """读取测点数。紧凑格式只检查元数据和编码长度。"""
+    if isinstance(value, dict):
+        count = value.get("count")
+        data = value.get("data")
+        if (value.get("format") != _XYZ_FORMAT or type(count) is not int or count <= 0
+                or not isinstance(data, str) or len(data) != count * 32):
+            raise ValueError("XYZ 数据格式或长度错误")
+        return count
+    if not isinstance(value, str):
+        raise ValueError("需要 XYZ 文本或紧凑数据")
+    return sum(1 for _ in _xyz_lines(value))
+
+
+def _xyz_lines(value):
+    first = True
+    for line in value.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if first:
+            first = False
+            if re.fullmatch(r"x[，,\s]+y[，,\s]+z", line, re.I):
+                continue
+        yield line
+
+
+def xyz_array(value):
+    """解包为 n×3 float64，单位依次为 mm、mm、nm。"""
+    if isinstance(value, dict):
+        count = xyz_count(value)
+        raw = base64.b64decode(value["data"], validate=True)
+        return _real(np.frombuffer(raw, dtype="<f8").reshape(count, 3))
+    if not isinstance(value, str):
+        raise ValueError("需要 XYZ 文本或紧凑数据")
+    rows = [re.split(r"\s*[,，]\s*|\s+", line) for line in _xyz_lines(value)]
+    a = _real(np.asarray(rows, dtype=float))
+    if a.shape[1] != 3:
+        raise ValueError("XYZ 需要 3 列数据")
+    return a
+
+
+def load_surface(path, *, mode="auto", xy_unit=None, z_unit=None,
+                 cancel=None, progress=None):
+    """无头 XYZ 默认 m/m，有字段名的旧表默认 mm/nm，表头单位优先。
+    progress(fraction, msg) 报告进度，cancel() 为真时抛出 InterruptedError。
+    """
+    def report(fraction=None, msg=None):
+        if cancel is not None and cancel():
+            raise InterruptedError("面形导入已取消")
+        if fraction is not None and progress is not None:
+            progress(fraction, msg)
+
+    report(0., "开始读取面形")
+    result = _surface_data(path, mode, xy_unit, z_unit, report)
+    report(1., "面形导入完成")
+    return result
+
+
+def _surface_data(path, mode, xy_unit, z_unit, report):
     if mode not in ("auto", "xyz", "matrix", "poly"):
         raise ValueError("面形格式应为 auto、xyz、matrix 或 poly")
-    mode, a = _read(path, mode, xy_unit, z_unit)
+    mode, a = _read(path, mode, xy_unit, z_unit, report)
+    report(.9, "整理面形数据")
     if mode == "matrix":
         if min(a.shape) < 2 or max(a.shape) > 201 or abs(a).max() > 500:
             raise ValueError("高度矩阵需 2 至 201 行和列，高度限 ±500 nm")
@@ -199,6 +328,8 @@ def load_surface(path, *, mode="auto", xy_unit="mm", z_unit="nm"):
         if np.any(powers < 0) or np.any(powers % 1) or np.any(powers.sum(axis=1) > 6):
             raise ValueError("多项式指数须为非负整数，总阶不超过 6")
         _unique(a)
+    elif len(a) > _XYZ_TEXT_LIMIT:
+        return {"surface": "xyz", "xyz": _pack_xyz(a)}
     return {"surface": mode, mode: _text(a)}
 
 
@@ -238,7 +369,7 @@ def grid_offsets(grid, x, y):
                 result[:, i] = LinearTriInterpolator(mesh, v)(*q.T).filled(np.nan)
         except RuntimeError:
             result.fill(np.nan)
-    # ????????????????????????
+    # 凸包外或三角剖分失败时取最近测点。
     for i in np.flatnonzero(~np.isfinite(result).all(axis=1)):
         result[i] = offsets[np.argmin(np.hypot(*(xy-q[i]).T))]
     return tuple(v.reshape(x.shape) for v in result.T)

@@ -1,5 +1,6 @@
 """扫描曝光 逐缝积分、量化复用及扫描接口回归。"""
 import unittest
+from types import SimpleNamespace
 from copy import deepcopy
 
 import numpy as np
@@ -81,7 +82,7 @@ class WaferImaging(unittest.TestCase):
     def test_scan_contract_and_exact_map(self):
         c = dict(self.c, scan12c=dict(extent="single", mesh=2, focus_step=0,
                                     samples=3, sub=3, mode="off"))
-        p = scan.run(c)
+        p = scan.run(c, grid="exposure")
         log = []
         r = imaging.run(c, p, lambda f, text: log.append(f))
         self.assertEqual(log[-1], 1.)
@@ -100,13 +101,129 @@ class WaferImaging(unittest.TestCase):
         delta[0, 3, 3] = 1.2
         c = dict(self.c, scan_count=1, arc_delta=delta.tolist(),
                  scan12c=dict(extent="single", surface="flat", mesh=2))
-        p = scan.run(c)
+        p = scan.run(c, grid="exposure")
         r = imaging.run(c, p)
         self.assertEqual(r["stats"]["unique"], 2)
         self.assertFalse(np.allclose(imaging.local(c, p, 3)["image"],
                                      imaging.local(c, p, 0)["image"]))
         c["aberration_on"] = False
-        self.assertEqual(imaging.run(c, p)["stats"]["unique"], 1)
+        with self.assertRaisesRegex(ValueError,"不匹配"):
+            imaging.run(c,p)
+        self.assertEqual(imaging.run(c,scan.run(c,grid="exposure"))["stats"]["unique"], 1)
+
+    def corrected(self):
+        p = plan(np.zeros((26, 2)))
+        p["valid"] = p["valid"].reshape(2, 1, 13)
+        p["nce"] = p["nce"].reshape(2, 1, 13, 2)
+        p.update(etc=SimpleNamespace(wave=np.zeros((13, 2, 64)),
+                                     sensitivity=np.zeros((13, 2, 64, 46))),
+                 commands=[None, None])
+        return p
+
+    def test_exposure_grid_and_planned_focus(self):
+        for scheme in ("2", "3", "4"):
+            c = dict(self.c, scan_tilt=3., aberration_on=False,
+                     scan12c=dict(extent="single", scheme=scheme))
+            planned = scan.run(c)
+            self.assertEqual(planned["valid"].shape, (1, 65, 17))
+            with self.assertRaises(ValueError):
+                imaging.run(c, planned)
+            p = scan.run(c, grid="exposure", planned=planned)
+            self.assertEqual(p["valid"].shape, (1, 19, 13))
+            grid = imaging.run(c, p)
+            assert_allclose(grid["effective_focus"], p["focus_ma"].ravel(), atol=1e-11)
+            assert_allclose(grid["effective_blur"],p["focus_msd"].ravel(),atol=1e-11)
+            local = imaging.local(c,p,123)
+            for key in ("effective_motion","effective_blur"):
+                self.assertAlmostEqual(grid[key][123],local[key])
+            assert_allclose(grid["focus"], p["ma"].ravel()+c["focus"], atol=1e-11)
+
+    def test_large_pupil_switches_wave(self):
+        c = dict(self.c, size=1024, source="disk")
+        mask = self.mask*(1+.2j)
+        power, model = imaging._corrected_engine(c, mask, None)
+        for sign in (1., -1.):
+            coeff = sign*np.linspace(-.1, .1, 64)
+            actual = model._expand(power(coeff[1:].tobytes(), 0., 0., 11.))
+            expected = optics.Optics(dict(c, coeff=coeff.tolist()), mask).image(11.)
+            assert_allclose(actual, expected, atol=1e-13, rtol=0)
+
+    def test_static_full_wave(self):
+        p = self.corrected()
+        wave = p["etc"].wave
+        wave[4, :, 3] = [.4, -.2]
+        wave[4, 1, 63] = .6
+        c = dict(self.c, coeff=[.3]*64, drift_x=2, scan_tilt=4,
+                 source="disk", polarization="unpolarized", scan12c=dict(focus_step=0))
+        r = imaging.local(c, p, 4)
+        reference = dict(c, coeff=[0]*64, scan_count=2, field_coeff=wave[4].tolist(),
+                         profile="custom", weights=[1, 3])
+        expected = optics.Optics(reference, self.mask).image(c["focus"])
+        assert_allclose(r["image"], expected, atol=1e-13, rtol=0)
+        grid = imaging.run(c, p)
+        self.assertEqual(grid["stats"]["unique"], 2)
+        self.assertAlmostEqual(grid["focus"][4], 5.2)
+        self.assertAlmostEqual(grid["effective_focus"][4], 5.2+.05*4*np.sqrt(3)/.33**2)
+        self.assertAlmostEqual(grid["cd"][4], r["cd"])
+
+    def test_dynamic_interpolation_and_metrology(self):
+        p = self.corrected()
+        p["etc"].sensitivity[:, :, 3, 45] = .1
+        p["etc"].sensitivity[:, :, 8, 0] = -.3
+        p["time"] = np.zeros_like(p["nce"])
+        p["time"][0] = [13, 10.5]
+        p["time"][1] = [20.5, 23]
+        p["trajectory"] = [np.array([[t], [t+2], [t+4]]) for t in (10, 20)]
+        q = np.zeros((3, 46))
+        q[:, 45] = [0, 2, 3]
+        q[:, 0] = [1, 0, 2]
+        p["commands"] = [q, q]
+        c = dict(self.c, aberration_on=False, coeff=[2.]*64, scan_tilt=2,
+                 scan12c=dict(focus_step=0))
+        with self.assertLogs("wafer_imaging", level="INFO") as log:
+            grid = imaging.run(c, p)
+        self.assertIn("动态物镜", log.output[0])
+        self.assertEqual(grid["stats"]["unique"], 2)
+        for index, samples in [(0, [(2.5, 1), (.5, .75)]), (13, [(.5, .75), (2.5, 1)])]:
+            r = imaging.local(c, p, index)
+            expected = np.zeros_like(self.mask, float)
+            for (dm, rigid), z, weight in zip(samples, [3.2, 5.2], [.25, .75]):
+                coeff = np.zeros(64)
+                coeff[3], coeff[8] = .1*dm, -.3*rigid
+                cfg = dict(c, aberration_on=True, coeff=coeff.tolist(), scan_on=False)
+                expected += weight*optics.Optics(cfg, self.mask).image(z)
+            assert_allclose(r["image"], expected, atol=1e-13, rtol=0)
+            assert_allclose(r["focuses"], [3.2, 5.2])
+            z4 = .1*(.25*samples[0][0]+.75*samples[1][0])
+            self.assertAlmostEqual(grid["effective_focus"][index], 4.7-4*np.sqrt(3)*z4/.33**2)
+            metrics = resist.measure(c, self.mask, resist.develop(c, expected, 40))["all"]
+            for key in ("cd", "ler", "lwr", "epe"):
+                self.assertAlmostEqual(grid[key][index], metrics[key])
+        self.assertFalse(p["etc"].wave.any())
+        p["time"][1] = np.nan
+        imaging.local(c, p, 0)
+        with self.assertRaises(ValueError):
+            imaging.local(c, p, 13)
+        messages = []
+        with self.assertRaises(InterruptedError):
+            imaging.run(c, p, lambda f, msg: messages.append(msg),
+                        lambda: any("动态物镜" in msg for msg in messages))
+
+    def test_dynamic_zero_weight_and_constant_command(self):
+        p = self.corrected()
+        p["weights"] = np.array([0., 1.])
+        p["time"] = np.zeros_like(p["nce"])
+        p["time"][..., 0] = np.nan
+        p["trajectory"] = [np.array([[0.]]), None]
+        p["commands"] = [np.ones((1, 46)), None]
+        p["etc"].sensitivity[:, 1, 3, 0] = .4
+        grid = imaging.run(self.c, p)
+        self.assertEqual(grid["stats"]["images"], 2)
+        self.assertAlmostEqual(grid["effective_focus"][0], 4.2-4*np.sqrt(3)*.4/.33**2)
+        self.assertAlmostEqual(grid["effective_focus"][13], 4.2)
+        p["commands"][0] = np.zeros((1, 45))
+        with self.assertRaises(ValueError):
+            imaging.local(self.c, p, 0)
 
     def test_zero_weight_and_missing_target(self):
         p = plan([[4, 45]], [1, 0])

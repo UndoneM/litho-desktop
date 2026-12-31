@@ -2,10 +2,13 @@
 from copy import deepcopy
 import csv
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Event
+from time import monotonic
 
 import numpy as np
 from PySide6 import QtWidgets as Q
-from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.collections import LineCollection
@@ -22,6 +25,8 @@ QDialog#scan {background: #f1f7fb}
 QDialog#scan QWidget {font-family: "Microsoft YaHei UI", "Microsoft YaHei"; font-size: 13px}
 QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton, QPlainTextEdit {color: #153858}
 QDialog#scan QLabel#title {font-size: 19px; font-weight: 600}
+QDialog#scan QComboBox#scheme {font-size: 15px; font-weight: 600; color: #005961;
+  background: #ddf6f3; border: 2px solid #008992; padding: 6px 12px}
 QLabel#note {color: #486984}
 QLabel#summary {color: #006975; background: #e0f5f5; border-radius: 5px; padding: 8px}
 QTabWidget::pane, QScrollArea {background: white; border: 1px solid #ccdee9}
@@ -40,11 +45,12 @@ CHOICES = {
     "route": [("dp", "蛇形 · 方向动态规划"), ("nn", "最近邻 · 场序与方向"),
               ("alternate", "逐场交替"), ("up", "全部向上")],
     "edge": [("clip", "按晶圆交集裁剪"), ("full", "保留完整行程")],
-    "mode": [("plane", "高度 + 双轴调平"), ("z", "仅高度"), ("off", "关闭补偿")],
+    "mode": [("plane", "高度 + 双轴调平"), ("z", "仅高度")],
     "profile": [("gauss", "高斯"), ("flat", "均匀"), ("trap", "梯形"), ("custom", "自定义")],
     "sub": [(1, "不细分"), (3, "每区间 3 点"), (6, "每区间 6 点")],
     "surface": [("matrix", "碗形 + 残差矩阵"), ("poly", "多项式系数"),
-                ("xyz", "XYZ 测点拟合"), ("flat", "零高度平面")],
+                ("xyz", "XYZ 实测点"), ("flat", "零高度平面")],
+    "xyz_method": [("direct", "直接使用测点"), ("fit", "多项式拟合")],
     "datum": [("center", "晶圆中心高度"), ("zero", "固定零位"), ("manual", "指定高度")],
 }
 KINDS = {"xyz": "晶圆面形 XYZ", "matrix": "面形矩阵", "poly": "面形多项式",
@@ -73,25 +79,121 @@ def _value(v):
     return f"{v:.5g}" if np.isfinite(v) else "—"
 
 
-def export_csv(path, result, trajectory=False):
+# 与 etc_optics 的刚体灵敏度列顺序一致，每面镜依次为 Tx Ty Tz Rx Ry Rz。
+MIRROR_CHANNELS = (("M1", TEAL), ("M2", "#4063b3"), ("M3", "#994ca2"),
+                   ("M4", "#39833f"), ("M6", "#b64151"))
+
+MIRRORS = {
+    "mirror_gain": "五镜行程倍率 ×",
+    "mirror_stroke": "刚体动态余量 %",
+    "mirror_rate": "五镜速率（行程/s）",
+    "dm_rate": "变形镜速率（行程/s）",
+    "dm_gain": "变形镜增益（Z4 nm）",
+    "mirror_reg": "正则系数",
+}
+
+
+def _read_file(path, kind, units, progress=None, cancel=None):
+    if kind == "layout":
+        return wafer_inputs.load_layout(path, xy_unit=units["xy_unit"])
+    if kind == "grid":
+        return wafer_inputs.load_grid(path, **units)
+    if kind == "slit":
+        return wafer_inputs.load_slit(path)
+    return wafer_inputs.load_surface(path, mode=kind, **units, cancel=cancel, progress=progress)
+
+
+def _plan(config, progress=None, cancel=None):
+    result = scan.run(config, progress=progress, cancel=cancel, grid="plan")
+    # 在工作线程采样一次，切换场或视图时不再查询大规模 XYZ 数据。
+    axis = np.linspace(-150, 150, 121)
+    x, y = np.meshgrid(axis, axis)
+    inside = x*x + y*y <= 150**2
+    z = np.full_like(x, np.nan)
+    if cancel and cancel():
+        raise InterruptedError
+    z[inside] = result["model"](x[inside], y[inside])
+    return result, (x, y, z)
+
+
+class Job(QThread):
+    progress = Signal(float, str)
+
+    def __init__(self, parent, operation, args):
+        super().__init__(parent)
+        self.operation, self.args = operation, args
+        self.stop = Event()
+        self.data = self.error = None
+        self.last_update = 0.
+
+    def report(self, value, message):
+        now = monotonic()
+        if now - self.last_update >= .12:
+            self.last_update = now
+            self.progress.emit(value, message)
+
+    def run(self):
+        try:
+            if not self.stop.is_set():
+                self.data = self.operation(*self.args, progress=self.report, cancel=self.stop.is_set)
+        except InterruptedError:
+            self.stop.set()
+        except Exception as exc:
+            self.error = str(exc) or type(exc).__name__
+
+
+def _export_file(path, result, trajectory, progress, cancel):
+    # 在目标目录写临时文件，取消或写入失败时保留原文件。
+    dest = Path(path)
+    with NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as file:
+        temp = Path(file.name)
+    try:
+        export_csv(temp, result, trajectory, progress=progress, cancel=cancel)
+        if cancel():
+            raise InterruptedError
+        temp.replace(dest)
+        return dest
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def export_csv(path, result, trajectory=False, *, progress=None, cancel=None):
     """保留晶圆坐标，片外及无法估计的指标留空。"""
     r = result
+    code = r["settings"]["scheme"]
     with open(path, "w", encoding="utf-8-sig", newline="") as file:
         out = csv.writer(file)
+
+        total = (sum(len(f.path)-2 + len(t) for f, t in zip(r["fields"], r["trajectory"]))
+                 if trajectory else r["valid"].size)
+        written = 0
+
+        def row(values):
+            nonlocal written
+            if written % 256 == 0:
+                if cancel and cancel():
+                    raise InterruptedError
+                if progress:
+                    progress(written/total, f"正在导出 CSV · {written:,} / {total:,} 行")
+            written += 1
+            out.writerow([*values, code, scan.SCHEMES[code]])
+
         if trajectory:
-            out.writerow(["场号", "阶段", "时间_ms", "X_mm", "Y_mm", "Z_nm", "X斜率_μrad", "Y斜率_μrad"])
+            out.writerow(["场号", "阶段", "时间_ms", "X_mm", "Y_mm", "Z_nm", "X斜率_μrad", "Y斜率_μrad",
+                          "z_ws_nm","P_ws_urad","R_ws_urad","z_rs_nm","P_rs_urad","R_rs_urad","方案编号", "补偿方案"])
             for i, f in enumerate(r["fields"]):
                 for t, x, y in f.path[:-3]:
-                    out.writerow([i+1, "转场", t, x, y, "", "", ""])
-                out.writerow([i+1, "稳定", *f.path[-3], "", "", ""])
-                for t, y, z, sx, sy in r["trajectory"][i]:
-                    out.writerow([i+1, "扫描", t, f.x, f.y+y, z, sx, sy])
+                    row([i+1, "转场", t, x, y, *([""]*9)])
+                row([i+1, "稳定", *f.path[-3], *([""]*9)])
+                for (t, y, z, sx, sy), stage in zip(r["trajectory"][i], r["stage_commands"][i]):
+                    row([i+1, "扫描", t, f.x, f.y+y, z, sx, sy, *stage])
         else:
-            out.writerow(["场号", "行", "列", "X_mm", "Y_mm", "片内", "高度_nm", "NCEz_MA_nm", "NCEz_MSD_nm"])
+            out.writerow(["场号", "行", "列", "X_mm", "Y_mm", "片内", "高度_nm", "NCEz_MA_nm", "NCEz_MSD_nm",
+                          "等效离焦_MA_nm", "等效离焦_MSD_nm", "方案编号", "补偿方案"])
             for i, j, k in np.ndindex(r["valid"].shape):
                 idx = i, j, k
-                values = (r[key][idx] for key in ("height", "ma", "msd"))
-                out.writerow([i+1, j+1, k+1, r["x"][idx], r["y"][idx], int(r["valid"][idx]),
+                values = (r[key][idx] for key in ("height", "ma", "msd", "focus_ma", "focus_msd"))
+                row([i+1, j+1, k+1, r["x"][idx], r["y"][idx], int(r["valid"][idx]),
                               *(x if np.isfinite(x) else "" for x in values)])
 
 
@@ -102,24 +204,46 @@ class Editor(Q.QDialog):
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
         self.setObjectName("scan")
         self.setStyleSheet(STYLE)
-        self.setWindowTitle("计算光刻工具 · 几何扫描轨迹规划")
+        self.setWindowTitle("计算光刻工具 · 扫描轨迹规划")
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
         self.resize(1260, 820)
         self.log = None
         self.base = deepcopy(c)
         self.result_config = self.result = None
-        self.params = scan.DEFAULTS | self.base.get("scan12c", {})
+        saved = self.base.get("scan12c", {})
+        self.params = scan.DEFAULTS | saved
+        if (saved.get("surface") == "xyz" and "mesh" in saved and "degree" in saved
+                and "scheme" not in saved and "xyz_method" not in saved):
+            self.params["xyz_method"] = "fit"
+        self.params.pop("mesh", None)
+        if self.params["mode"] == "off":
+            self.params.update(mode="plane", scheme=saved.get("scheme", "0"))
+        self.params["scheme"] = str(self.params["scheme"])
+        self.job = None
+        self.closing = self.pending_save = False
+        self.redraw = QTimer(self)
+        self.redraw.setSingleShot(True)
+        self.redraw.timeout.connect(self.draw)
+        self.overviews = {}
         self.inputs = {}
         self.busy = False
         self.point = (0, 0)
         root = Q.QVBoxLayout(self)
         header = Q.QHBoxLayout()
         root.addLayout(header)
-        title = _label("几何扫描与调焦调平", "title")
+        title = _label("扫描补偿方案", "title")
         title.setWordWrap(False)
         header.addWidget(title)
-        header.addStretch()
-        header.addWidget(Q.QLabel("Ø 300 mm    /    26 × 33 mm    /    13 列弧缝"))
+        self.scheme = self.inputs["scheme"] = Q.QComboBox()
+        self.scheme.setObjectName("scheme")
+        for code in "01234":
+            self.scheme.addItem(scan.SCHEMES[code], code)
+        index = self.scheme.findData(self.params["scheme"])
+        self.scheme.setCurrentIndex(index if index >= 0 else self.scheme.findData("1"))
+        self.scheme.currentIndexChanged.connect(self.changed)
+        self.scheme.setMinimumWidth(300)
+        header.addWidget(self.scheme, 1)
+        header.addWidget(Q.QLabel("每场列 × 行    规划 17 × 65    /    曝光 13 × 19"))
         body = Q.QHBoxLayout()
         root.addLayout(body, 1)
         left = Q.QVBoxLayout()
@@ -128,7 +252,14 @@ class Editor(Q.QDialog):
         self.settings.setFixedWidth(346)
         left.addWidget(self.settings)
         self._controls()
-        _button(left, "计算扫描规划", self.calculate, True)
+        actions = Q.QHBoxLayout()
+        left.addLayout(actions)
+        self.run_btn = _button(actions, "计算扫描规划", self.start, True)
+        self.stop_btn = _button(actions, "停止", self.stop)
+        self.stop_btn.setEnabled(False)
+        self.progress = Q.QProgressBar()
+        self.progress.hide()
+        left.addWidget(self.progress)
         right = Q.QVBoxLayout()
         body.addLayout(right, 1)
         self.summary = _label("", "summary")
@@ -136,27 +267,35 @@ class Editor(Q.QDialog):
         bar = Q.QHBoxLayout()
         right.addLayout(bar)
         self.tabs = Q.QTabBar()
-        for name in ("全片点阵", "单点曝光", "扫描轨迹", "晶圆面形", "面内栅格"):
+        for name in ("全片点阵", "单点曝光", "扫描轨迹", "晶圆面形", "面内栅格", "镜组指令"):
             self.tabs.addTab(name)
         bar.addWidget(self.tabs)
         bar.addStretch()
         self.metric_box = Q.QComboBox()
         self.metric_box.addItem("NCEz MA", "ma")
         self.metric_box.addItem("NCEz MSD", "msd")
+        self.metric_box.addItem("等效离焦 MA", "focus_ma")
+        self.metric_box.addItem("等效离焦 MSD", "focus_msd")
         bar.addWidget(self.metric_box)
+        self.stage_box = Q.QComboBox()
+        self.stage_box.addItems(["合成补偿面", "晶圆台 WS", "掩模台 RS"])
+        self.stage_box.currentIndexChanged.connect(self.schedule_draw)
+        self.stage_box.setVisible(False)
+        bar.addWidget(self.stage_box)
         self.field = Q.QSpinBox()
         self.field.setRange(1, 1)
         self.field.setPrefix("场 ")
         self.field.setKeyboardTracking(False)
         bar.addWidget(self.field)
-        self.canvas = FigureCanvasQTAgg(Figure(figsize=(7, 5), layout="constrained"))
+        self.canvas = FigureCanvasQTAgg(Figure(figsize=(7, 5)))
+        self.canvas.figure.subplots_adjust(left=.09, right=.9, bottom=.14, top=.88, wspace=.46, hspace=.55)
         self.canvas.setMinimumSize(380, 280)
         self.canvas.mpl_connect("button_press_event", self.pick)
         right.addWidget(self.canvas, 1)
         self.detail = _label("")
         right.addWidget(self.detail)
-        root.addWidget(_label("仅规划几何 ETC。晶圆向上为正，NCEz = 高度 − 初始基准 − 合成补偿面。"
-                              "MA 为光强加权均值，MSD 为加权标准差。无双台控制、反馈、挡板、光学成像或显影。"))
+        root.addWidget(_label("晶圆向上为正。NCEz 为几何残差，等效离焦另含 Z4、设置离焦和倾斜。"
+                              "MA 为光强加权均值，MSD 为加权标准差。"))
         footer = Q.QHBoxLayout()
         root.addLayout(footer)
         self.exports = [_button(footer, "导出点阵 CSV", lambda: self.export(False)),
@@ -164,18 +303,23 @@ class Editor(Q.QDialog):
         footer.addStretch()
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
-        self.tabs.currentChanged.connect(self.draw)
-        self.metric_box.currentIndexChanged.connect(self.draw)
+        self.tabs.currentChanged.connect(self.schedule_draw)
+        self.metric_box.currentIndexChanged.connect(self.schedule_draw)
         self.field.valueChanged.connect(self.select)
         self.changed()
         self.initial_preview = True
 
     def reject(self):
         if self.isWindow():
-            super().reject()
+            if self.busy:
+                self.closing = True
+                self.stop()
+            else:
+                super().reject()
 
     def embed(self, log):
         self.log = log
+        self.initial_preview = False
         self.setWindowFlags(Qt.WindowType.Widget)
         self.cancel_btn.hide()
         self.save_btn.hide()
@@ -184,7 +328,7 @@ class Editor(Q.QDialog):
     def showEvent(self, event):
         super().showEvent(event)
         if self.initial_preview:
-            self.calculate()
+            self.start()
 
     def _page(self, name):
         scroll = Q.QScrollArea()
@@ -220,7 +364,7 @@ class Editor(Q.QDialog):
             w.setKeyboardTracking(False)
             w.valueChanged.connect(self.changed)
         else:
-            w = Q.QPlainTextEdit(value)
+            w = Q.QPlainTextEdit("" if key == "xyz" else value)
             w.setLineWrapMode(Q.QPlainTextEdit.LineWrapMode.NoWrap)
             w.setMaximumHeight(82 if key == "weights" else 152)
             w.textChanged.connect(self.changed)
@@ -233,7 +377,7 @@ class Editor(Q.QDialog):
 
     def _controls(self):
         f = self._page("场序")
-        for key, label in (("extent", "曝光范围"), ("mesh", "每场行数"), ("route", "扫描策略"),
+        for key, label in (("extent", "曝光范围"), ("route", "扫描策略"),
                            ("edge", "边缘行程"), ("speed", "速度 mm/s"), ("wait", "稳定等待 ms"),
                            ("pre", "入场缓冲 mm"), ("post", "退场缓冲 mm"), ("vmax", "速度上限 mm/s"),
                            ("aw", "晶圆加速度 m/s²"), ("am", "掩模加速度 m/s²"), ("jerk", "加加速度 m/s³")):
@@ -243,35 +387,52 @@ class Editor(Q.QDialog):
         f = self._page("狭缝与 ETC")
         for key, label in (("slit", "缝宽 mm"), ("sag", "弓高 mm"), ("profile", "相对光强"),
                            ("samples", "沿 Y 分区"), ("sub", "时间子采样"),
-                           ("weights", "从 −Y 至 +Y，逗号分隔"), ("mode", "几何补偿"),
+                           ("weights", "从 −Y 至 +Y，逗号分隔"), ("mode", "双台调平"), ("share_z", "掩模台分担 %"),
                            ("smooth", "平滑权重"), ("z_limit", "±Z nm"),
                            ("x_limit", "±X 斜率 μrad"), ("y_limit", "±Y 斜率 μrad")):
             self._add(f, key, label)
+        self.expand = Q.QToolButton()
+        self.expand.setText("五镜与变形镜参数")
+        self.expand.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.expand.setCheckable(True)
+        f.addRow(self.expand)
+        self.mirrors = Q.QWidget()
+        group = Q.QFormLayout(self.mirrors)
+        group.setContentsMargins(0, 0, 0, 0)
+        for key, label in MIRRORS.items():
+            self._add(group, key, label)
+            self.inputs[key].setSingleStep(.01 if key == "dm_gain" else .1)
+        f.addRow(self.mirrors)
+        self.expand.toggled.connect(self._expand)
+        self._expand(False)
         f.addRow(_label("弧缝朝 +Y，反扫保持形状。各区间均分自身权重。整场六次样条联合拟合，限制控制系数。"
                          "行程含缓冲、缝宽和两倍弓高，最多 40 mm。"))
         f = self._page("面形")
         for key, label in (("datum", "初始基准"), ("origin", "指定高度 nm"), ("surface", "面形模型"),
-                           ("degree", "拟合总阶"), ("bow", "边缘弯曲 nm"),
+                           ("xyz_method", "XYZ 处理"), ("degree", "拟合总阶"), ("bow", "边缘弯曲 nm"),
                            ("matrix", "可留空，残差矩阵 nm"), ("poly", "每行 i,j,系数 nm"),
                            ("xyz", "每行 X mm,Y mm,Z nm")):
             self._add(f, key, label)
+        self.xyz_info = _label("")
+        f.addRow(self.xyz_info)
+        self._set_xyz(self.params["xyz"])
         f.addRow(_label("矩阵左上角 (−150, +150) mm，右下角 (+150, −150) mm。矩阵拟合后叠加碗形。"
-                         "多项式项为 c·(X/150)ⁱ·(Y/150)ʲ，总阶 ≤ 6。XYZ 仅拟合片内测点，局部起伏可能被平滑。"))
+                         "多项式项为 c·(X/150)ⁱ·(Y/150)ʲ，总阶 ≤ 6。XYZ 可直接使用测点，或拟合以平滑局部起伏。"))
         f = self._page("导入")
         self.kind = Q.QComboBox()
         for key, name in KINDS.items():
             self.kind.addItem(name, key)
         f.addRow("数据类型", self.kind)
         self.xy_unit, self.z_unit = Q.QComboBox(), Q.QComboBox()
-        for w, unit, label in ((self.xy_unit, "mm", "X、Y"), (self.z_unit, "nm", "高度 / 偏差")):
+        for w, unit, label in ((self.xy_unit, "m", "X、Y"), (self.z_unit, "m", "高度 / 偏差")):
             w.addItems(["m", "mm", "um", "nm"])
             w.setCurrentText(unit)
             f.addRow(label, w)
         row = Q.QHBoxLayout()
         _button(row, "保存模板", self.template)
-        _button(row, "导入 CSV / MAT", self.load)
+        self.load_btn = _button(row, "导入 CSV / MAT", self.load)
         f.addRow(row)
-        f.addRow(_label("显式表头单位优先。导入替换对应参数，点击计算检查结果。场中心按文件顺序起扫，"
+        f.addRow(_label("无单位时默认 m / m，显式表头单位优先。导入替换对应参数，点击计算检查结果。场中心按文件顺序起扫，"
                          "首行即首场。面内偏差仅供查看，不参与调焦或成像。"))
         self.imported = _label("")
         f.addRow(self.imported)
@@ -279,20 +440,66 @@ class Editor(Q.QDialog):
         _button(row, "清除栅格", self.clear_grid)
         f.addRow(row)
 
+    def _expand(self, checked):
+        self.expand.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
+        self.mirrors.setVisible(checked)
+
+    def _set_xyz(self, value):
+        self.large_xyz = isinstance(value, dict) or len(value) > 128000
+        w = self.inputs["xyz"]
+        with QSignalBlocker(w):
+            w.setPlainText("" if self.large_xyz else value)
+        self._count_xyz(value)
+        self.xyz_info.setText(self.xyz_summary + "。重新导入可替换。" if self.large_xyz else "")
+
+    def _count_xyz(self, value):
+        try:
+            count = wafer_inputs.xyz_count(value)
+            self.xyz_summary = f"已载入 {count:,} 个 XYZ 测点" if count else ""
+        except ValueError as exc:
+            self.xyz_summary = f"XYZ 数据错误 · {exc}"
+
+    def _update_imported(self):
+        if self.sender() is self.inputs["xyz"] and not self.large_xyz:
+            self._count_xyz(self.inputs["xyz"].toPlainText())
+        lines = []
+        if self.xyz_summary:
+            lines.append(f"{self.xyz_summary} · {self.inputs['xyz_method'].currentText()}")
+        for key, name in (("centers", "场中心"), ("grid", "面内栅格点")):
+            count = len(self.params.get(key, []))
+            if count:
+                lines.append(f"已载入 {count:,} 个{name}")
+        self.imported.setText("\n".join(lines))
+        self.imported.setVisible(bool(lines))
+
     def changed(self):
+        if self.busy:
+            self.stop()
         get = lambda key: self.inputs[key].currentData()
+        xyz = get("surface") == "xyz"
         for key in ("matrix", "poly", "xyz"):
-            self.inputs[key].setVisible(get("surface") == key)
+            self.inputs[key].setVisible(get("surface") == key and not (key == "xyz" and self.large_xyz))
+        self.xyz_info.setVisible(xyz and self.large_xyz)
+        self.inputs["xyz_method"].setEnabled(xyz)
         self.inputs["weights"].setVisible(get("profile") == "custom")
-        self.inputs["degree"].setEnabled(get("surface") in ("matrix", "xyz"))
+        self.inputs["degree"].setEnabled(get("surface") == "matrix" or (xyz and get("xyz_method") == "fit"))
         self.inputs["bow"].setEnabled(get("surface") == "matrix")
+        self.inputs["share_z"].setToolTip("调焦与调平按晶圆等效量分担。掩模台的实际 Z 位移按倍率平方折算。")
         self.inputs["origin"].setEnabled(get("datum") == "manual")
-        self.inputs["z_limit"].setEnabled(get("mode") != "off")
+        scheme = get("scheme")
+        for key in ("mode", "z_limit", "smooth", "share_z"):
+            self.inputs[key].setEnabled(scheme != "0")
         for key in ("x_limit", "y_limit"):
-            self.inputs[key].setEnabled(get("mode") == "plane")
-        self.imported.setText(f"已载入 {len(self.params.get('centers', []))} 个场中心，"
-                              f"{len(self.params.get('grid', []))} 个面内栅格点。")
-        self.result = None
+            self.inputs[key].setEnabled(scheme != "0" and get("mode") == "plane")
+        self.inputs["mirror_gain"].setEnabled(scheme in ("2", "3", "4"))
+        for key in ("mirror_stroke", "mirror_rate", "mirror_reg"):
+            self.inputs[key].setEnabled(scheme in ("3", "4"))
+        for key in ("dm_gain", "dm_rate"):
+            self.inputs[key].setEnabled(scheme == "4")
+        self._update_imported()
+        self.redraw.stop()
+        self.overviews.clear()
+        self.result = self.surface_preview = None
         self.summary.setText("参数已变更，请重新计算。")
         self.detail.clear()
         for b in self.exports:
@@ -300,9 +507,11 @@ class Editor(Q.QDialog):
         self.canvas.setVisible(False)
 
     def config(self):
-        c = deepcopy(self.base)
+        c = deepcopy({key: val for key, val in self.base.items() if key != "scan12c"})
         p = c["scan12c"] = deepcopy(self.params)
         for key, w in self.inputs.items():
+            if key == "xyz" and self.large_xyz:
+                continue
             if isinstance(w, Q.QComboBox):
                 p[key] = w.currentData()
             elif isinstance(w, Q.QPlainTextEdit):
@@ -315,19 +524,26 @@ class Editor(Q.QDialog):
         self.params.pop("grid", None)
         self.changed()
 
+    def _file_args(self, path):
+        return path, self.kind.currentData(), dict(xy_unit=self.xy_unit.currentText(), z_unit=self.z_unit.currentText())
+
     def load_file(self, path):
-        kind = self.kind.currentData()
-        units = dict(xy_unit=self.xy_unit.currentText(), z_unit=self.z_unit.currentText())
-        if kind == "layout":
-            data = wafer_inputs.load_layout(path, xy_unit=units["xy_unit"])
-        elif kind == "grid":
-            data = wafer_inputs.load_grid(path, **units)
-        elif kind == "slit":
-            data = wafer_inputs.load_slit(path)
-        else:
-            data = wafer_inputs.load_surface(path, mode=kind, **units)
+        """同步入口，供非交互调用。"""
+        if self.busy:
+            return False
+        args = self._file_args(path)
+        self._apply_file(path, args[1], _read_file(*args))
+        return True
+
+    def _apply_file(self, path, kind, data):
+        self.initial_preview = False
+        if kind == "xyz":
+            data = data | {"xyz_method": "direct"}
         self.params.update(data)
         for key, val in data.items():
+            if key == "xyz":
+                self._set_xyz(val)
+                continue
             w = self.inputs.get(key)
             if w is None:
                 continue
@@ -339,15 +555,12 @@ class Editor(Q.QDialog):
                 else:
                     w.setValue(val)
         self.changed()
-        self.summary.setText(f"已导入 {KINDS[kind]} · {Path(path).name}，请计算扫描规划。")
+        self._status(f"已导入 {KINDS[kind]} · {Path(path).name}，请计算扫描规划。")
 
     def load(self):
         path, _ = Q.QFileDialog.getOpenFileName(self, "读取实测数据", "", "数据文件 (*.csv *.txt *.mat)")
         if path:
-            try:
-                self.load_file(path)
-            except (ValueError, OSError, ImportError) as exc:
-                Q.QMessageBox.warning(self, "导入失败", str(exc))
+            self._start(_read_file, self._file_args(path))
 
     def template(self):
         kind = self.kind.currentData()
@@ -362,45 +575,92 @@ class Editor(Q.QDialog):
         name = "scan_path.csv" if trajectory else "scan_nce.csv"
         path, _ = Q.QFileDialog.getSaveFileName(self, "导出结果", name, "CSV (*.csv)")
         if path:
-            try:
-                export_csv(path, self.result, trajectory)
-            except OSError as exc:
-                Q.QMessageBox.warning(self, "导出失败", str(exc))
+            self._start(_export_file, (path, self.result, trajectory))
 
+    def _status(self, text):
+        self.summary.setText(text)
+        if self.log:
+            label = self.scheme.currentText()
+            self.log("扫描规划 · " + (text if text.startswith(label) else f"{label} · {text}"))
+
+    def start(self):
+        if not self.busy:
+            self._start(_plan, (self.config(),))
+
+    def _start(self, operation, args):
+        if self.busy:
+            return
+        self.initial_preview = False
+        self.job = Job(self, operation, args)
+        self.job.progress.connect(self._report)
+        self.job.finished.connect(self._finish)
+        self._busy(True)
+        message = {_plan: "正在计算扫描规划…", _read_file: "正在导入数据…", _export_file: "正在导出 CSV…"}
+        self._status(message[operation])
+        self.job.start()
+
+    def _busy(self, active):
+        self.busy = active
+        for w in (self.scheme, self.settings, self.run_btn, self.save_btn):
+            w.setEnabled(not active)
+        self.stop_btn.setEnabled(active)
+        self.progress.setValue(0)
+        self.progress.setVisible(active)
+        for w in self.exports:
+            w.setEnabled(not active and self.result is not None)
+
+    def _report(self, value, message):
+        if self.job and not self.job.stop.is_set():
+            self.progress.setValue(round(100*value))
+            self._status(message)
+
+    def stop(self):
+        if self.job:
+            self.job.stop.set()
+            self.stop_btn.setEnabled(False)
+            self.summary.setText("正在取消…")
+
+    def _finish(self):
+        job = self.job
+        job.wait()
+        self.job = None
+        job.deleteLater()
+        self._busy(False)
+        save, self.pending_save = self.pending_save, False
+        if self.closing:
+            self.closing = False
+            self.reject()
+        elif job.operation is _export_file and job.data is not None:
+            self._status(f"已导出 CSV · {job.data.name}")
+        elif job.stop.is_set():
+            self._status("已取消。" + ("保留上次结果。" if self.result is not None else ""))
+        elif job.error:
+            message = {_plan: "请检查参数", _read_file: "导入失败", _export_file: "导出失败"}
+            self._status(f"{message[job.operation]} · {job.error}")
+        elif job.operation is _read_file:
+            self._apply_file(*job.args[:2], job.data)
+        else:
+            self._show_plan(*job.data)
+            if save:
+                self.save()
 
     def calculate(self):
+        """同步入口，按钮及自动预览均走 start。"""
         if self.busy:
             return False
         self.initial_preview = False
-        self.busy = True
-        dlg = Q.QProgressDialog("正在计算扫描规划", "停止", 0, 100, self)
-        dlg.setWindowModality(Qt.WindowModality.WindowModal)
-        dlg.setMinimumDuration(450)
-        dlg.setAutoReset(False)
-
-        def progress(v, msg):
-            dlg.setLabelText(msg)
-            dlg.setValue(round(100*v))
-            if self.log:
-                self.log(f"扫描规划 {v:.0%} · {msg}")
-
         try:
-            self.result = scan.run(self.config(), progress, dlg.wasCanceled)
-        except InterruptedError:
-            self.summary.setText("已停止计算。")
-            if self.log:
-                self.log("扫描规划 · "+self.summary.text())
+            data = _plan(self.config())
+        except (ValueError, TypeError, ArithmeticError, np.linalg.LinAlgError, InterruptedError) as exc:
+            self._status(f"请检查参数　{exc}")
             return False
-        except (ValueError, TypeError, ArithmeticError, np.linalg.LinAlgError) as exc:
-            self.summary.setText(f"请检查参数　{exc}")
-            if self.log:
-                self.log("扫描规划 · "+self.summary.text())
-            return False
-        finally:
-            dlg.close()
-            dlg.deleteLater()
-            self.busy = False
-        r = self.result
+        self._show_plan(*data)
+        self.draw()
+        return True
+
+    def _show_plan(self, r, preview):
+        self.result, self.surface_preview = r, preview
+        self.overviews.clear()
         transfer = sum(f.transfer for f in r["fields"])
         limited = sum(f.limited for f in r["fields"])
         inside = r["valid"]
@@ -408,27 +668,35 @@ class Editor(Q.QDialog):
         msd = r["msd"][np.isfinite(r["msd"])]
         peak = _value(abs(ma).max()) if ma.size else "—"
         spread = _value(msd.max()) if msd.size else "—"
-        self.summary.setText(f"{len(r['fields'])} 场    ·    {inside.sum():,} 个片内点    ·    "
+        self._status(f"{self.scheme.currentText()} · {len(r['fields'])} 场 · {inside.sum():,} 个片内点 · "
                              f"总计 {r['total']/1000:.3f} s    ·    转场 {transfer/1000:.3f} s\n"
-                             f"基准 {r['reference']:.5g} nm    ·    最大 |MA| {peak} nm    ·    最大 MSD {spread} nm"
+                             f"基准 {r['reference']:.5g} nm    ·    NCEz 最大 |MA| {peak} nm    ·    最大 MSD {spread} nm"
                              + (f"    ·    {limited} 场补偿系数触限" if limited else "")
                              + ("    ·    没有片内点" if not ma.size else
                                 "    ·    单个有效样本无法估计 MSD" if not msd.size else ""))
         with QSignalBlocker(self.field):
             first = self.field.maximum() == 1
             self.field.setMaximum(len(r["fields"]))
-            if first:
-                self.field.setValue(1+int(np.argmin([g.x*g.x+g.y*g.y for g in r["fields"]])))
+            if first or not inside[self.field.value()-1].any():
+                self.field.setValue(1 + int(inside.any(axis=(1, 2)).argmax()))
         for b in self.exports:
             b.setEnabled(True)
         self.canvas.show()
         self.select()
-        return True
 
     def save(self):
-        if not self.busy and (self.result is not None or self.calculate()):
+        if self.busy:
+            self.pending_save = self.job.operation is _plan
+        elif self.result is None:
+            self.pending_save = True
+            self.start()
+        else:
             self.result_config = self.config()
             self.accept()
+
+    def schedule_draw(self):
+        if self.result is not None:
+            self.redraw.start(45)
 
     def select(self):
         if self.result is None:
@@ -436,13 +704,13 @@ class Editor(Q.QDialog):
         i = self.field.value()-1
         mask = self.result["valid"][i]
         j, k = np.indices(mask.shape)
-        dist = np.where(mask, (j-(len(mask)-1)/2)**2+(k-6)**2, np.inf)
+        dist = np.where(mask, (j-(len(mask)-1)/2)**2+(k-(mask.shape[1]-1)/2)**2, np.inf)
         self.point = np.unravel_index(dist.argmin(), dist.shape)
-        self.draw()
+        self.schedule_draw()
 
     def pick(self, event):
         r = self.result
-        if r is None or event.inaxes is None or event.button != 1 or event.xdata is None:
+        if r is None or self.redraw.isActive() or event.inaxes is None or event.button != 1 or event.xdata is None:
             return
         x, y = event.xdata, event.ydata
         tab = self.tabs.currentIndex()
@@ -458,14 +726,16 @@ class Editor(Q.QDialog):
                 d = (r["x"][i]-x)**2+(r["y"][i]-y)**2
                 d[~r["valid"][i]] = np.inf
                 self.point = np.unravel_index(d.argmin(), d.shape)
-                self.draw()
+                self.schedule_draw()
 
     def draw(self):
+        self.redraw.stop()
         r = self.result
         if r is None:
             return
         tab = self.tabs.currentIndex()
-        self.metric_box.setEnabled(tab in (0, 1))
+        self.metric_box.setVisible(tab in (0, 1))
+        self.stage_box.setVisible(tab == 2)
         self.field.setEnabled(tab != 3)
         i = self.field.value()-1
         f = r["fields"][i]
@@ -480,8 +750,10 @@ class Editor(Q.QDialog):
         elif tab == 3:
             prefix = ""
             detail = self._surface(fig, r)
-        else:
+        elif tab == 4:
             detail = self._grid(fig, r, i)
+        else:
+            detail = self._commands(fig, r, i)
         self.detail.setText(prefix+detail)
         for ax in fig.axes:
             ax.tick_params(colors=INK, labelsize=8)
@@ -491,6 +763,12 @@ class Editor(Q.QDialog):
                 label.set_fontfamily(["Microsoft YaHei", "DejaVu Sans"])
                 label.set_color(INK)
                 label.set_fontsize(10)
+        if tab == 5 and r["etc"] is not None:
+            # 静态指令为零时也保留动态曲线的颜色图例。
+            for tick, (_, color) in zip(fig.axes[0].get_xticklabels(), MIRROR_CHANNELS):
+                tick.set_color(color)
+                tick.set_fontweight("bold")
+                tick.set_fontsize(9)
         self.canvas.draw_idle()
 
     @staticmethod
@@ -504,15 +782,25 @@ class Editor(Q.QDialog):
         left, right = fig.subplots(1, 2)
         key = self.metric_box.currentData()
         vals = r[key]
-        good = np.isfinite(vals)
+        good = r["valid"] & np.isfinite(vals)
         upper = abs(vals[good]).max(initial=1e-10)
-        colors = dict(cmap="RdBu_r" if key == "ma" else "viridis",
-                      vmin=-upper if key == "ma" else 0, vmax=upper)
+        colors = dict(cmap="RdBu_r" if key.endswith("ma") else "viridis",
+                      vmin=-upper if key.endswith("ma") else 0, vmax=upper)
         if tab == 0:
             self._wafer(left, f)
             left.set_title("全片 " + self.metric_box.currentText() + "  / nm")
-            left.scatter(r["x"][good], r["y"][good], c=vals[good], marker="s",
-                         s=min(22, 58/vals.shape[1]), linewidths=0, **colors)
+            # 缓存全片概览，避免每次选点重绘十万个散点。场内图仍逐点显示。
+            if key not in self.overviews:
+                image = np.full((320, 320), np.nan)
+                col = (r["x"][good]+160).astype(int)
+                row = (r["y"][good]+160).astype(int)
+                # 每个像素选绝对值最大的样本，保留局部峰值。
+                values = vals[good]
+                order = np.argsort(abs(values))
+                image[row[order], col[order]] = values[order]
+                self.overviews[key] = image
+            left.imshow(self.overviews[key], origin="lower", extent=(-160, 160, -160, 160),
+                        interpolation="nearest", **colors)
             local = right
         else:
             local = left
@@ -530,21 +818,22 @@ class Editor(Q.QDialog):
         j, k = self.point
         idx = i, j, k
         if not r["valid"][idx]:
-            return "当前场没有片内采样点，可增加纵向行数或切换场。"
+            return "当前场没有片内采样点，请切换场。"
         local.scatter(xx[j, k], yy[j, k], s=120, facecolors="none", edgecolors=GOLD, lw=2)
         if tab == 1:
             t = r["time"][idx]
             order = np.argsort(t)
             right.plot(t[order], r["nce"][idx][order], "-o", c=TEAL, ms=4)
             right.axhline(r["ma"][idx], ls="--", color=GOLD)
-            right.set(title="曝光残差与 MA（虚线）", xlabel="全程时间 / ms", ylabel="NCEz / nm")
+            right.set(title="几何 NCEz 与 MA（虚线）", xlabel="全程时间 / ms", ylabel="NCEz / nm")
             right.grid(alpha=.18)
             axis = right.twinx()
             axis.vlines(t, 0, r["weights"], color=INK, alpha=.24, lw=4)
             axis.set(ylim=(0, r["weights"].max()*1.4), ylabel="归一权重")
         tip = "点击全片选场，点击场内选点。" if not tab else "灰柱为权重，点击左图换点。"
         return (f"行 {j+1}  列 {k+1}    高度 {_value(r['height'][idx])} nm    "
-                f"MA {_value(r['ma'][idx])} nm    MSD {_value(r['msd'][idx])} nm    {tip}")
+                f"NCEz MA / MSD {_value(r['ma'][idx])} / {_value(r['msd'][idx])} nm    "
+                f"等效离焦 MA / MSD {_value(r['focus_ma'][idx])} / {_value(r['focus_msd'][idx])} nm    {tip}")
 
     def _trajectory(self, fig, r, i):
         layout = fig.add_gridspec(3, 2, width_ratios=[1.2, 1])
@@ -560,36 +849,82 @@ class Editor(Q.QDialog):
         ax.annotate("", (f.x, f.y+f.exit), (f.x, f.y+f.entry),
                     arrowprops=dict(arrowstyle="->", color=INK, lw=2))
         t, _, z, sx, sy = r["trajectory"][i].T
-        for j, (v, unit) in enumerate(((z, "Z / nm"), (sx, "X 斜率 / μrad"), (sy, "Y 斜率 / μrad"))):
+        axis = ((z, "Z / nm"), (sx, "X 斜率 / μrad"), (sy, "Y 斜率 / μrad"))
+        stage = self.stage_box.currentIndex()
+        if stage:
+            start = (stage-1)*3
+            cmd = r["stage_commands"][i][:,start:start+3]
+            axis = zip(cmd.T, ("Z / nm", "P (X) / μrad", "R (Y) / μrad"))
+        for j, (v, unit) in enumerate(axis):
             plot = fig.add_subplot(layout[j, 1])
             plot.plot(t-f.start, v, color=TEAL)
             plot.set_ylabel(unit)
             plot.grid(alpha=.2)
             if j == 0:
-                plot.set_title("合成补偿面" + ("  ·  系数触限" if f.limited else ""))
+                plot.set_title(self.stage_box.currentText() + ("  ·  系数触限" if f.limited else ""))
             if j == 2:
                 plot.set_xlabel("场内时间 / ms")
         return (f"前序转场 {f.transfer:.2f} ms    扫描行程 {abs(f.exit-f.entry):.3f} mm    "
-                "灰色为稳定段。点击左图选场，曲线仅含本场匀速段。")
+                + ("匀速段指令增量，双台 Z 向上为正。掩模台分担 " + f"{r['settings']['share_z']:g}%。"
+                   if stage else "灰色为稳定段。上方可切换 WS 与 RS 的调焦调平指令。"))
 
     def _surface(self, fig, r):
         a = fig.add_subplot(121)
         b = fig.add_subplot(122, projection="3d")
         model = r["model"]
-        axis = np.linspace(-150, 150, 151)
-        x, y = np.meshgrid(axis, axis)
-        z = np.where(x*x+y*y <= 150**2, model(x, y), np.nan)
-        im = a.imshow(z, extent=(-151, 151, -151, 151), origin="lower", cmap="viridis")
+        x, y, z = self.surface_preview
+        im = a.imshow(z, extent=(-151.25, 151.25, -151.25, 151.25), origin="lower", cmap="viridis")
         fig.colorbar(im, ax=a, shrink=.65)
         a.set(xlabel="X / mm", ylabel="Y / mm", title="晶圆原始高度 / nm")
-        b.plot_surface(x, y, z, cmap="viridis", lw=0, rcount=76, ccount=76)
-        b.set(xlabel="X / mm", ylabel="Y / mm", zlabel="Z / nm", title="拟合曲面  ·  拖动旋转")
-        text = f"采样 PV {np.nanmax(z)-np.nanmin(z):.5g} nm    中心 {model(0, 0):.5g} nm"
+        b.plot_surface(x, y, z, cmap="viridis", lw=0, rcount=41, ccount=41)
+        direct = model.coeff is None
+        name = "XYZ 直接插值" if direct else "面形曲面"
+        b.set(xlabel="X / mm", ylabel="Y / mm", zlabel="Z / nm", title=name+"  ·  拖动旋转")
+        center = z[len(z)//2, len(z)//2]
+        text = f"采样 PV {np.nanmax(z)-np.nanmin(z):.5g} nm    中心 {center:.5g} nm"
         if model.count:
-            text += f"    拟合 {model.count} 点    残差 RMS {model.rms:.5g} nm"
+            text += f"    {'直接插值' if direct else '拟合'} {model.count:,} 点"
+            if not direct and np.isfinite(model.rms):
+                text += f"    残差 RMS {model.rms:.5g} nm"
         if model.square:
             text += "    片内样本不足，已使用整张矩阵。"
         return text
+
+    def _commands(self, fig, r, i):
+        etc = r["etc"]
+        if etc is None:
+            ax = fig.subplots()
+            ax.set_axis_off()
+            ax.set_title("当前方案未启用镜组补偿")
+            return "当前方案未启用镜组补偿。"
+        commands = r["commands"][i]
+        ax = fig.add_subplot(211 if commands is not None else 111)
+        labels = []
+        for j, (mirror, color) in enumerate(MIRROR_CHANNELS):
+            start = 6*j
+            labels.append(f"{mirror}\n{start+1}–{start+6}")
+            ax.axvspan(start+.5, start+6.5, color=color, alpha=.055, lw=0)
+            ax.bar(np.arange(start+1, start+7), etc.static[start:start+6], color=color)
+            if j:
+                ax.axvline(start+.5, color="#b7cfde", lw=.8)
+        ax.set_xticks(np.arange(3.5, 31, 6), labels)
+        ax.set(xlim=(.5, 30.5), title="五镜静态指令 · 镜号与通道编号", ylabel="归一化行程")
+        if not np.any(etc.static):
+            ax.axhline(0, color=INK, lw=1)
+            ax.set_title("五镜静态指令（全部为零）")
+        tip = "每面镜从左至右依次为 Tx、Ty、Tz、Rx、Ry、Rz。"
+        if commands is None:
+            return tip + "本场无动态增量。"
+        ax = fig.add_subplot(212)
+        field = r["fields"][i]
+        t = r["trajectory"][i][:, 0] - field.start
+        for j, (_, color) in enumerate(MIRROR_CHANNELS):
+            ax.plot(t, commands[:, 6*j:6*j+6], color=color, alpha=.8, lw=.9)
+        if r["scheme"] == "4":
+            ax.plot(t, commands[:, 30:], color=GOLD, alpha=.8, lw=.9)
+            tip += "金色为变形镜通道 31–46。"
+        ax.set(title="动态指令增量 · 颜色与上图镜号对应", xlabel="场内时间 / ms", ylabel="归一化行程")
+        return tip
 
     def _grid(self, fig, r, i):
         ax = fig.subplots()
@@ -597,7 +932,8 @@ class Editor(Q.QDialog):
         if "grid_dx" not in r:
             ax.set_title("暂无面内栅格数据")
             return "请在导入页选择面内栅格偏差，载入 X、Y、ΔX、ΔY 四列数据。"
-        a = np.array(r["settings"]["grid"])
+        grid = r["settings"]["grid"]
+        a = np.asarray(grid[::max(1, (len(grid)+9999)//10000)])
         ax.scatter(a[:, 0], a[:, 1], s=5, c="#acc2d0")
         x, y = np.array([(g.x, g.y) for g in r["fields"]]).T
         dx, dy = r["grid_dx"], r["grid_dy"]
@@ -606,7 +942,7 @@ class Editor(Q.QDialog):
                            scale=max(size.max(), 1e-12)/18, width=.004)
         fig.colorbar(arrows, ax=ax, shrink=.8)
         ax.set_title("场中心面内偏差模长 / nm  ·  箭头已放大")
-        return (f"ΔX {dx[i]:.5g} nm    ΔY {dy[i]:.5g} nm    灰点为测点，凸包外取最近邻。"
+        return (f"ΔX {dx[i]:.5g} nm    ΔY {dy[i]:.5g} nm    灰点为抽样测点，凸包外取最近邻。"
                 "仅作对准参考，不参与调焦。")
 
 

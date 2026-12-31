@@ -1,17 +1,79 @@
-# 扫描曝光 V1.5 · 晶圆曝光接口
+# 扫描曝光 V1.6 · 晶圆成像接口
 
-先用 `plan = scan.run(c)` 生成[轨迹规划结果](SCAN_API.md)，再用 `wafer_imaging.run` 计算地图，或用 `wafer_imaging.local` 复核片内单点。
+`wafer_imaging.run` 和 `wafer_imaging.local` 的参数名沿用 `plan`，请传入 **13 × 19 曝光结果**。直接传入默认的 17 × 65 [规划结果](SCAN_API.md)会抛出 `ValueError`。已有规划时可按下例复用。省略 `planned` 时，`scan.run` 会先完成规划。
 
-## 地图与局部精算
+```python
+import config
+import numpy as np
+import scan
+import wafer_imaging
 
-- wafer_imaging.run(c, plan, progress=None, cancel=None, mask=None) -> dict。plan 为 scan.run 的完整返回值，mask 缺省 layout.raster(c)。不修改输入。progress(fraction, 中文消息)，cancel() 为真抛 InterruptedError。
-- 输出 cd, ler, lwr, epe, focus, blur, valid, reason, error 均为按 plan 采样点原顺序展平的一维 ndarray。长度单位 nm。focus 为曝光加权平均离焦（含 c.focus），blur 为曝光期间离焦标准差（轴向虚化），error 为缓存近似引入的最大离焦偏差，非 CD 误差。valid 为测量有效布尔值，reason 为中文原因字符串。不可用指标 NaN。另有 stats 字典，含 points, unique（独立显影次数）, images（光学计算次数）, max_error, step；note 中文方法说明。
-- wafer_imaging.local(c, plan, index, progress=None, cancel=None, mask=None) -> dict。index 为上述零基扁平索引。逐狭缝精算，返回 image 二维强度，developed 为 resist.develop 完整结果，metrics 为 resist.measure 完整结果，另有同名 cd/ler/lwr/epe/focus/blur/error/valid/reason 标量，focuses 一维各狭缝离焦 nm，weights 一维归一权重，note 中文说明。
+c = config.defaults()
+c["scan12c"] = dict(extent="single", scheme="2", focus_step=0.1)
+planned = scan.run(c)
+exposure = scan.run(c, grid="exposure", planned=planned)
+result = wafer_imaging.run(c, exposure)
+index = int(np.flatnonzero(exposure["valid"])[0])
+point = wafer_imaging.local(c, exposure, index)
+```
 
-## 采样与误差
+## 配置变更与签名检查
 
-- 扫描参数中的 `focus_step` 默认 0.1 nm，地图逐狭缝规划 NCEz 按此步长就近量化复用，0 精算。局部始终精算。按 c.target='both'/'H'/'V' 选择指标。随机显影沿用 c.stochastic_on 与固定 seed。
+`scan.run` 生成的曝光点阵带有 `_signature`。将它传给 `wafer_imaging.run` 或 `wafer_imaging.local` 时，若当前配置与点阵签名不匹配，成像接口会报错，不会自动重算轨迹。没有签名的点阵无法通过该机制确认配置一致性。
 
-- 片外保留占位；stats.points 只统计片内点。focuses = NCEz + focus + pos × scan_tilt，focus 和 blur 均使用未量化值。只有一个正权样本时 blur 为 NaN。量化仅影响地图光强和显影，局部调用只接受片内索引。
-- 轨迹规划的 `pos`、`weights` 取代「曝光成像」的扫描网格与权重。field_coeff 和可选 arc_delta（局部扫描积分点数 × 13 × 64）按等宽小区中心插值到 pos，横向漂移按 pos 缩放。无横向场差时各列共享波前。只使用规划 NCEz，未将场中心栅格偏移作为缝内运动。
-- 两接口另含 motion（横向漂移相对均值的二维均方根，nm）及 effective_focus（近轴等效离焦，focus 减去 4√3 × 加权平均 Z4 / NA²，nm）。Z4 修正只用于诊断，全波前已进入光学传播。
+- 修改方案、面形、NA、设定离焦、波前或漂移等[参与签名的参数](SCAN_API.md)后，先执行 `exposure = scan.run(c, grid="exposure", planned=planned)`。这一步会检查旧规划，必要时自动重新规划。局部精算前请按新点阵重新确认索引。
+- 仅修改剂量、图形或 `scan12c.focus_step` 不影响规划签名。可以沿用曝光点阵，使用新配置重新成像。
+
+## 地图、局部精算与索引
+
+- `run(c, plan, progress=None, cancel=None, mask=None)` 返回全片地图字典。
+- `local(c, plan, index, progress=None, cancel=None, mask=None)` 只计算一个片内点，越界或片外索引会抛出 `ValueError`。局部结果独立返回，地图保持原值。
+- `progress(fraction, message)` 报告进度，`cancel()` 为真时抛出 `InterruptedError`。`mask` 缺省为 `layout.raster(c)`，也可传入非空方阵。复掩模保留传播相位，计量用振幅确定目标区域。有 `mask_reference` 时使用参考图形计量。
+- 地图按 `(场, 行, 列)` 的 C 顺序展平。零基索引为 `(field * 19 + row) * 13 + column`，包含片外占位。可用 `result["cd"].reshape(exposure["valid"].shape)` 恢复点阵。选择局部精算点应检查 `exposure["valid"]`，它表示片内位置。`result["valid"]` 表示显影后目标测量成功，片内点也可能测量失败。
+
+下列字段在地图中为长度 `场数 × 247` 的一维数组，在局部结果中为标量。长度单位均为 nm。片外数值为 NaN，`valid=False`，`reason="片外"`。
+
+| 字段 | 含义 |
+|---|---|
+| `cd, ler, lwr, epe` | 线宽、边缘粗糙度、线宽粗糙度、边缘位置误差。按 `target="H"/"V"/"both"` 选择，both 读取合并指标 `all` |
+| `valid, reason` | 测量有效标志和原因。不可用指标为 NaN |
+| `focus, blur` | 未量化逐样本离焦的加权均值和标准差。仅一个正权样本时 `blur` 为 NaN |
+| `effective_focus` | 计入近轴 Z4 的加权等效离焦，对应曝光网格的 `focus_ma` |
+| `effective_blur` | 等效轴向虚化 · 含 Z4。逐样本等效离焦的加权标准差，对应曝光网格的 `focus_msd` |
+| `motion` | 设定横向漂移相对其加权均值的二维均方根偏差，仅统计 `pos × (drift_x, drift_y)` |
+| `effective_motion` | 等效横向波动 · 含 Z2/Z3。设定漂移叠加波前倾斜引起的等效位移后，相对加权均值的二维均方根偏差 |
+| `error` | 正权样本中最大绝对离焦量化偏差，局部精算为 0 |
+
+两接口均返回方法说明 `note`。局部另返回二维强度 `image`、完整显影结果 `developed`、完整计量结果 `metrics`，以及按原缝内顺序排列的 `focuses, weights`。这两条向量保留零权位置，实际传播只计算正权样本。
+
+## 轴向虚化、横向波动与实际成像
+
+令 `s` 为缝内样本，`Z2、Z3、Z4` 为该位置和时刻的晶圆侧波前系数（数组下标 1、2、3，单位 nm），包含所选方案的静态和动态修正。下式中 `E` 表示按归一化曝光权重求均值，`std` 表示加权标准差，`R` 对二维位移先去均值再取均方根。所有诊断量均使用未量化的正权样本。
+
+```text
+D[s] = NCEz[s] + c["focus"] + pos[s] × c["scan_tilt"]
+D_eff[s] = D[s] − 4√3 × Z4[s] / NA²
+focus = E(D)                  blur = std(D)
+effective_focus = E(D_eff)    effective_blur = std(D_eff)
+
+U[s] = pos[s] × (drift_x, drift_y)
+U_eff[s] = U[s] + (2 / NA) × (Z2[s], Z3[s])
+R(V) = √E(‖V − E(V)‖²)
+motion = R(U)                 effective_motion = R(U_eff)
+```
+
+正 Z4 会降低等效离焦。若 Z4 在缝内恒定，它只改变均值，`effective_blur` 与 `blur` 相同。恒定的 Z2/Z3 只产生整体平移，`effective_motion` 与 `motion` 相同。波前随样本变化时，等效波动可能增大，也可能因补偿而减小。应先逐样本合并再统计，不能将各项标准差直接相加。
+
+**等效量用于诊断。** 光学传播已经使用逐样本离焦、设定漂移和完整有效波前。再次扣除 Z4 或叠加 Z2/Z3 位移会重复计算。等效波动不能直接解释为图像线宽变化、边缘误差或实际点扩散函数宽度。
+
+- 曝光结果的 `pos, weights` 决定时间积分。顶层 `scan_on, scan_count` 不再生成第二套积分点。`field_coeff` 与可选 `arc_delta` 沿缝内 Y 按等宽小区中心线性插值，端部取最近端值。`arc_delta` 输入维度仍为 `(scan_count,13,64)`。
+- 方案 0、1 使用公共波前和场差。方案 2～4 的 `etc.wave` 已含静态五镜修正。方案 3、4 再按各点的绝对曝光时刻在本场轨迹节点间线性插值 46 项指令，并通过对应列和样本的灵敏度叠加动态波前。反扫保持缝内空间顺序。关闭输入像差不会自动关闭动态补偿。
+- 各光源方向及缝内样本按强度加权，积分后才显影和测量。传播忽略公共活塞。场中心实测栅格偏移不作为缝内运动。每个点使用同一幅局部掩模，地图反映该图形在各采样位置的表现，不能据此还原整片连续图形或真实设备闭环误差。
+
+## 地图复用和误差范围
+
+`scan12c.focus_step` 默认 0.1 nm，须为非负有限数。地图在加入设定离焦及倾斜前，对各正权样本的 NCEz 就近量化。步长为 0 或调用 `local` 时保留原值。量化只影响传播、显影和计量，诊断统计使用原值。精算仍采用同一曝光网格、缝内离散样本及光学模型。
+
+光强和计量缓存限于一次调用，可跨场复用。计量复用要求采样离焦序列和光学状态匹配，动态波前不同的点即使平均离焦相同也可能分别计算。开启 `stochastic_on` 时各点共用配置中的随机种子，不宜把地图当作独立噪声试验。
+
+地图的 `stats` 包含片内点数 `points`、实际显影次数 `unique`、单样本光强缓存未命中次数 `images`、最大离焦偏差 `max_error` 和步长 `step`。缓存淘汰后可能重复计算。`max_error` 不能作为 CD、EPE 或模型总误差上界。需要核对线宽时，可在同一索引比较地图和局部精算结果，并先检查两者的测量有效性。
