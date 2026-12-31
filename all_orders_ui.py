@@ -8,6 +8,7 @@ from PySide6 import QtWidgets as Q
 from PySide6.QtCore import Qt, Signal, QThread, QTimer, QPointF, QRectF, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPen, QImage, QLinearGradient, QFontDatabase
 
+import order_axes
 import pupil_orders
 
 
@@ -165,7 +166,8 @@ class _Pupil(Q.QWidget):
         self.setCursor(Qt.CrossCursor)
         self.drag = None
         self.image = QImage()
-        self.level = None
+        self.level = self.markers = None
+        self.hit_markers = ()
         self.overlay_key = self.overlay = None
 
     def transform(self):
@@ -239,6 +241,54 @@ class _Pupil(Q.QWidget):
             self.overlay_key = key
         painter.drawImage(0, 0, self.overlay)
 
+    def _draw_isolated(self, p, center, scale):
+        # Make isolated orders legible on a large, mostly empty pupil. Use
+        # their original grid positions, never the neighbourhood peak offsets.
+        self.hit_markers = ()
+        if self.panel.mode.currentIndex() or self.panel.result is None:
+            self.markers = []
+            return
+        codes, groups, _ = self.panel.maps[self.index]
+        if self.markers is None:
+            shown = codes <= 20*self.panel.range_db.value()
+            if not 0 < np.count_nonzero(shown) <= 12:
+                self.markers = []
+            else:
+                self.markers = [(int(x), int(y), int(groups[y, x]))
+                                for y, x in zip(*np.nonzero(shown))]
+        if not self.markers:
+            return
+        points = [center + QPointF(2*x/(SIDE-1)-1, 1-2*y/(SIDE-1))*scale
+                  for x, y, _ in self.markers]
+        # Dense clusters must keep the exact peak image and probe behaviour.
+        if any((b-a).manhattanLength() < 22 for i, a in enumerate(points) for b in points[i+1:]):
+            return
+        p.save()
+        self.hit_markers = self.markers
+        boxes = [QRectF(pt.x()-8, pt.y()-8, 16, 16) for pt in points]
+        for pt, (_, _, code) in zip(points, self.markers):
+            if not self.rect().contains(pt.toPoint()):
+                continue
+            tint = QColor.fromRgba(ORDER_PALETTE[code])
+            p.setPen(QPen(QColor(DARK), 1.1))
+            p.setBrush(tint)
+            p.drawEllipse(pt, 4.3, 4.3)
+            if not 1 <= code <= 5 or sum(1 for _, _, k in self.markers if code == k) > 1:
+                continue
+            for dx, dy in ((0, -19), (0, 19), (23, 0), (-23, 0)):
+                rect = QRectF(pt.x()+dx-12, pt.y()+dy-9, 24, 18)
+                if (not QRectF(self.rect()).contains(rect) or
+                        any(b.intersects(rect) for b in boxes)):
+                    continue
+                p.setBrush(QColor(DARK))
+                p.setPen(Qt.NoPen)
+                p.drawRoundedRect(rect, 3, 3)
+                p.setPen(tint)
+                p.drawText(rect, Qt.AlignCenter, ORDER_NAMES[code-1])
+                boxes.append(rect)
+                break
+        p.restore()
+
     def paintEvent(self, event):
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
@@ -264,6 +314,7 @@ class _Pupil(Q.QWidget):
                     self.level = level
                 half = r*SIDE/(SIDE-1)
                 p.drawImage(QRectF(cx-half, cy-half, 2*half, 2*half), self.image)
+                self._draw_isolated(p, center, r)
             p.setPen(QColor("#b6d2e3"))
             if self.index == 0 and len(self.panel.outside_points):
                 self._draw_outside(p, center, r)
@@ -321,12 +372,17 @@ class AllOrders(Q.QWidget):
         self.band, self.axis = Q.QComboBox(), Q.QComboBox()
         for label, code in BANDS:
             self.band.addItem(label, code)
-        self.band.setToolTip("直流只取 FFT 原点。其余级带按选定轴的 f × 节距就近取整，半整数向外。")
-        self.axis.addItems(["X · 竖线", "Y · 横线"])
+        self.band.setToolTip("直流只取 FFT 原点。其余级带按法向频率 × 节距就近取整，半整数向外。")
+        self.axis.addItems(order_axes.LABELS)
+        self.axis.setToolTip(order_axes.HINT)
+        self.axis.setAccessibleName("分带方向和线条走向")
+        self.axis.setSizeAdjustPolicy(Q.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.axis.setMinimumWidth(112)
         self.pitch = Q.QDoubleSpinBox()
         self.pitch.setDecimals(3)
         self.pitch.setRange(.001, 1e6)
         self.pitch.setValue(44.)
+        self.pitch.setToolTip("沿线条法向测量相邻线中心的距离。规则线阵的节距等于 CD 加净间距。")
         self.pitch.setKeyboardTracking(False)
         self.pitch.setSuffix(" nm")
         for text, widget in (("级次", self.band), ("分带方向", self.axis), ("参考节距", self.pitch)):
@@ -516,6 +572,9 @@ class AllOrders(Q.QWidget):
         if self.job is not None:
             self.job.cancelled.set()
         self.result = self.maps = None
+        for view in self.views:
+            view.markers = None
+            view.hit_markers = ()
         if self.outside.isChecked():
             self._set_outside()
         self.placeholder = "计算中…"
@@ -593,7 +652,8 @@ class AllOrders(Q.QWidget):
         if self.cell is not None:
             self._update_readout()
         for view in self.views:
-            view.level = None
+            view.level = view.markers = None
+            view.hit_markers = ()
         self._redraw()
 
     def colour_image(self, index, level):
@@ -673,7 +733,11 @@ class AllOrders(Q.QWidget):
         self.marker = self.cell = None
         self.readout.setText("移动鼠标查看两侧同一瞳坐标的功率")
         self.breakdown.setText("缩图显示邻域最强格，弱点可能被覆盖。放大或按级次筛选可分辨。")
-        self.details.setText("停留查看光源、带次 m 和 FFT 索引。m 由所选方向的频率 × 参考节距就近取整。")
+        axis = self.axis.currentIndex()
+        guide = ("V 线条 │  正级次向右 →", "H 线条 ─  正级次向上 ↑",
+                 "+45° 线条 ↗  正级次朝左上 ↖", "−45° 线条 ↘  正级次朝右上 ↗")[axis]
+        self.details.setText(guide + "。沿法向投影频率分带。悬停查看光源、带次 m 和 FFT 索引。"
+                             if self.axis.isEnabled() else "直流只取频谱中心 (0, 0)，与线条方向无关。")
         self.details.setToolTip("")
         self._redraw()
 
@@ -722,6 +786,12 @@ class AllOrders(Q.QWidget):
             y_peak, x_peak = divmod(row*SIDE + col + int(peaks[level][row, col]), SIDE)
             if codes[y_peak, x_peak] <= 20*self.range_db.value():
                 col, row = x_peak, y_peak
+        markers = self.views[index].hit_markers
+        if markers and codes[row, col] > 20*self.range_db.value():
+            x0, y0 = (1+u)*(SIDE-1)/2, (1+v)*(SIDE-1)/2
+            distance, x, y = min(((x0-a)**2+(y0-b)**2, a, b) for a,b,_ in markers)
+            if distance*(self.views[index].transform()[1]*2/(SIDE-1))**2 <= 4.3**2:
+                col, row = x, y
         changed = (col, row) != self.cell
         self.cell = col, row
         self.probe_side = index

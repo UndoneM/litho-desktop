@@ -51,6 +51,23 @@ class OrderColorsTests(unittest.TestCase):
         self.app.processEvents()
         self.assertTrue(ready(), self.w.summary.text())
 
+    def test_sparse_diagonal_peaks_and_mouse(self):
+        w = self.panel([(0, 0, 1)], [(-m, m, 1) for m in range(-2, 3)])
+        w.set_reference(2, 128/np.sqrt(2))
+        self.wait()
+        w.resize(1100, 820)
+        self.app.processEvents()
+        for view in w.views:
+            view.grab()
+            self.assertEqual(len(view.hit_markers), 5)
+            r = view.transform()[1]
+            w.inspect(-.125 + 3/r, .125, view.index)
+            self.assertEqual(w.cell, (350, 450))
+            self.assertIn("m = +1", w.breakdown.text())
+        w.mode.setCurrentIndex(1)
+        self.app.processEvents()
+        self.assertFalse(w.views[0].hit_markers)
+
     def test_reference_source_dialog(self):
         import config
         import orders_ui

@@ -117,7 +117,7 @@ class _Window:
         self.rule = (f"EPE ≤ {_num(self.cd * self.tol)} nm" if self.custom else
                      f"CD  {_num(self.cd)} nm  ±{self.tol*100:.4g}%")
         if c.get("pattern", "HV") == "HV":
-            self.rule += "  ·  " + {"H": "横线", "V": "竖线"}.get(c.get("target"), "横竖线取最差值")
+            self.rule += "  ·  " + {"H": "H 线条", "V": "V 线条"}.get(c.get("target"), "H、V 线条取最差值")
         limit=c.get("epe_limit",0)
         if self.custom:
             self.rule=f"EPE ≤ {_num(min(limit or float('inf'),self.cd*self.tol))} nm"

@@ -24,7 +24,14 @@ import source
 def baseline():
     module = types.ModuleType("original_ui")
     code = subprocess.check_output(["git", "show", "54fc04a:optimization_ui.py"])
-    exec(compile(code, "54fc04a/optimization_ui.py", "exec"), vars(module))
+    # V1.89 renames just the two ROI labels. Keep comparing every pixel and
+    # all rendered text, using the same vocabulary for the legacy reference.
+    source_text = code.decode("utf-8-sig")
+    for old, new in (("水平线区 H", "H 线条区"), ("竖线区 V", "V 线条区")):
+        if source_text.count(old) != 1:
+            raise AssertionError("Unexpected legacy region label")
+        source_text = source_text.replace(old, new)
+    exec(compile(source_text, "54fc04a/optimization_ui.py", "exec"), vars(module))
     return module
 
 

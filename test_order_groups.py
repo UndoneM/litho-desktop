@@ -23,7 +23,7 @@ class OrderGroups(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pupil.project(d, 5, pitch=pitch, classify=True)
         with self.assertRaises(ValueError):
-            pupil.order_of(d, 0, 1, 2, 32.)
+            pupil.order_of(d, 0, 1, 4, 32.)
 
     def test_cells_filters_and_probe(self):
         d = spectrum()

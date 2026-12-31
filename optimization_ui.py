@@ -367,7 +367,7 @@ def prepare_result(c, original_mask, opt_result, before_image, after_image, befo
     area = (size/n)**2
     target = c.get("target", "both") if c.get("pattern") == "HV" else "both"
     roi = {"H": np.s_[:, :n//2], "V": np.s_[:, n//2:]}.get(target, np.s_[:, :])
-    region = {"H": "水平线区 H", "V": "竖线区 V"}.get(target, "全图")
+    region = {"H": "H 线条区", "V": "V 线条区"}.get(target, "全图")
     extent = f"视场 ±{size/2:g} nm，向右 +X，向上 +Y"
     initial = opt_result.get("initial_source_points")
     before = (source.samples(dict(source="custom", source_points=initial))

@@ -248,6 +248,10 @@ class Settings(W.QScrollArea):
                         w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
                     w.setMinimumWidth(110);form.addRow(desc,w)
                 self.items[key]=w;w.setObjectName(key)
+                if key=='pattern':
+                    self.diagonal_button=button('生成 ±45° 线条…',lambda:window.editor('diagonal_ui'))
+                    self.diagonal_button.setToolTip('生成 ↗ 或 ↘ 周期线阵，设定法向线宽、净间距和周期数。生成后可在版图 CAD 中编辑。')
+                    form.addRow(self.diagonal_button)
                 if key=='source':
                     self.nxe_button=button('3400B · 22 种参考照明图谱…',self.choose_reference)
                     self.nxe_button.setToolTip('点击图谱直接选用。可在照明编辑器查看实际采样，或导出方向和权重。')
@@ -400,6 +404,7 @@ class Settings(W.QScrollArea):
         if pooled:hint+=('均匀起步，忽略前面的照明模式。' if current['smo_seed']=='uniform' else '按最近方向映射当前照明，暗点仍可点亮。')
         self.smo_hint.setText(hint if active else '关闭 SMO，沿用当前照明。')
         self.items['pattern'].setEnabled(not current.get('mask_reference'))
+        self.diagonal_button.setEnabled(not current.get('mask_reference'))
         for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'stochastic_on':['seed','absorption']}.items():
             for item in items:self.items[item].setEnabled(current[k])
         for item in ['dose_min','dose_max']:self.items[item].setEnabled(current['dose_mode']=='range')
@@ -429,7 +434,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.88');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.89');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -621,7 +626,7 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.88    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.89    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -1139,7 +1144,7 @@ def app():
     window_chrome.install(q)
     return q
 def smoke(q,w):
-    for module in ('objective_matrix_ui','objective_matrix_io','machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
+    for module in ('diagonal_ui','objective_matrix_ui','objective_matrix_io','machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
         importlib.import_module(module)
     for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()

@@ -1,10 +1,11 @@
 """衍射级次与实际曝光掩模的二维频谱。"""
 import numpy as np
 from PySide6 import QtWidgets as Q
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal
+from PySide6.QtCore import Qt, QRectF, QPointF, QSignalBlocker, Signal
 from PySide6.QtGui import QFontDatabase, QColor, QImage, QPainter, QPen
 
 import optics
+import order_axes
 import source
 from all_orders_ui import AllOrders, ORDER_COLORS, ORDER_NAMES
 
@@ -17,7 +18,7 @@ class Spectrum:
         self.power = op.full_power
         del op.full_power
         self.total = self.power.sum()
-        self.profiles = tuple(self.power.sum(axis=k) for k in (0, 1))
+        self._profiles = {}
         self.h = len(op.freq) // 2
         self.center = op.n // 2
         self.incident = np.abs(op.spec) ** 2
@@ -32,6 +33,7 @@ class Spectrum:
             self._accumulate(self.average, x, y, weight)
             if progress is not None and (k % max(1, len(op.beams)//150) == 0 or k+1==len(op.beams)):
                 progress((k+1)/len(op.beams), f"计算通光频谱 · 照明点 {k+1}/{len(op.beams)}")
+        self.average_total = self.average.sum()
         op.cancel = None
 
     def _accumulate(self, result, sx, sy, weight):
@@ -61,12 +63,36 @@ class Spectrum:
         self._accumulate(result,sx,sy,1.)
         return result
 
+    def _profile(self, power, axis):
+        if axis < 2:
+            return power.sum(axis=axis)
+        # 逐行平移累加 i+j。反转列后对应 j−i，无需二维级次索引。
+        rows, cols = power.shape
+        profile = np.zeros(rows + cols - 1)
+        for j, row in enumerate(power[:, ::-1] if axis == 2 else power):
+            profile[j:j+cols] += row
+        return profile
+
     def bands(self, power, axis, pitch):
-        # 列依次为 0、−1、+1、−2、+2、其余。半整数向外取整。
-        f = np.arange(power.shape[0]) - power.shape[0] // 2
-        m = np.floor(np.abs(f) * pitch / self.op.size + .5) * np.sign(f)
+        # 只缓存固定频谱的一维投影，不保留拖动前的探针数组。
+        if power is self.power or power is self.average:
+            key = (power is self.power, axis)
+            if key not in self._profiles:
+                self._profiles[key] = self._profile(power, axis)
+            profile = self._profiles[key]
+        else:
+            profile = self._profile(power, axis)
+        rows, cols = power.shape
+        # 偶数 FFT 负侧多一格，反转列时零点也需反转。
+        if axis < 2:
+            zero = len(profile)//2
+        else:
+            zero = rows//2 + ((cols-1)//2 if axis == 2 else cols//2)
+        f = np.arange(len(profile)) - zero
+        # 对角线上的每个点与 (0, j±i) 同带。
+        i, j = (f, 0) if axis == 0 else (0, f)
+        m = order_axes.indices(i, j, axis, pitch, self.op.size)
         index = np.select([m == i for i in (0, -1, 1, -2, 2)], range(5), 5)
-        profile = self.profiles[axis] if power is self.power else power.sum(axis=axis)
         return np.bincount(index, profile, minlength=6)
 
 
@@ -146,13 +172,15 @@ class Plot(Q.QWidget):
         if not self.pupil and (mode != self.last_mode or mode == 2):
             self.last_mode = mode
             values = (d.incident, d.power, transmitted, d.average)[mode]
-            self.peak = float(values.max())
-            # 大视野用最大值降采样，避免窄谱峰因缩图丢失。
+            # 一次按最终块宽取峰值，避免完整 FFT 的半幅临时数组。
             self.block = 1
-            while len(values) > 256:
-                values = np.maximum.reduceat(values, np.arange(0, len(values), 2), axis=0)
-                values = np.maximum.reduceat(values, np.arange(0, len(values.T), 2), axis=1)
+            while len(values) > 256*self.block:
                 self.block *= 2
+            if self.block > 1:
+                starts = np.arange(0, len(values), self.block)
+                values = np.maximum.reduceat(values, starts, axis=1)
+                values = np.maximum.reduceat(values, starts, axis=0)
+            self.peak = float(values.max())
             self.image = _heat(values[::-1], self.peak)
         self.update()
 
@@ -226,16 +254,26 @@ class Plot(Q.QWidget):
             p.drawText(QRectF(-half-66, -tick-10, 62, 20), Qt.AlignRight | Qt.AlignVCenter, f"{val:.4g}")
         p.drawText(QPointF(half+4, -4), "X")
         p.drawText(QPointF(5, -half-4), "+Y")
+        nx, ny = order_axes.normal(self.axis)
+        direction = QPointF(nx, -ny)
+        spacing = step*d.op.size/self.pitch
+        # 瞳面沿源点展开，频谱沿原点展开。只在屏幕坐标中反转 Y。
+        base = shift if self.pupil else QPointF()
+        p.save()
+        p.setClipRect(QRectF(-half, -half, 2*half, 2*half))
+        p.setPen(QPen(QColor("#7497ad"), 1, Qt.DotLine))
+        p.drawLine(base - direction*(3*half), base + direction*(3*half))
+        if not self.pupil and spacing >= 14:
+            tangent = QPointF(ny, nx)*(2*half)
+            for boundary in (-2.5, -1.5, -.5, .5, 1.5, 2.5):
+                if abs(boundary*spacing) <= np.sqrt(2)*half:
+                    point = direction*(boundary*spacing)
+                    p.drawLine(point - tangent, point + tangent)
+        p.restore()
         if not self.pupil:
             return
-        # 标示理想位置，功率只取离散谱，不在此插值。
-        p.setPen(QPen(QColor("#7497ad"), 1, Qt.DotLine))
-        direction = QPointF(0, -1) if self.axis else QPointF(1, 0)
-        p.drawLine(shift - direction*(half + self.source[self.axis]*scale),
-                       shift + direction*(half - self.source[self.axis]*scale))
-        spacing = step*d.op.size/self.pitch
-        # 点位保持物理坐标。大节距下分开文字标签，以引线标明各自的中心。
-        gap = 24 if self.axis else 32
+        # 点位保持物理坐标。大节距下分开文字标签，以引线标明中心。
+        gap = (32, 24, 34, 34)[self.axis]
         marks = []
         for m, label, tint in zip(range(-2, 3), ORDER_NAMES, ORDER_COLORS):
             pos = shift + direction * (m*spacing)
@@ -244,7 +282,10 @@ class Plot(Q.QWidget):
                 marks.append((pos, QColor(tint), label, inside))
         if not marks:
             return
-        if self.axis:
+        if self.axis >= 2:
+            tangent = QPointF(ny, nx)
+            offset = tangent * (-30 if QPointF.dotProduct(shift, tangent) > 0 else 30)
+        elif self.axis == 1:
             offset = QPointF(-28 if shift.x() > half - 46 else 28, 0)
         else:
             offset = QPointF(0, 26 if shift.y() < -half + 36 else -26)
@@ -314,8 +355,9 @@ class OrdersDialog(Q.QDialog):
         self.x, self.y = [_spin(-1, 1, 0, .05, 6) for _ in range(2)]
         reset = Q.QPushButton("轴上")
         self.axis = Q.QComboBox()
-        self.axis.addItems(["X · 竖线", "Y · 横线"])
-        self.axis.setCurrentIndex(int(c.get("pattern", "H") == "H"))
+        self.axis.addItems(order_axes.LABELS)
+        self.axis.setToolTip(order_axes.HINT)
+        self.axis.setCurrentIndex(order_axes.default_axis(c))
         self.pitch = _spin(.001, 1e6, c.get("cd", 20)+c.get("gap", 24), 1, 3)
         for widget in (_label("照明点"), self.beam, _label("σx"), self.x, _label("σy"),
                        self.y, reset, _label("分带方向"), self.axis, _label("参考节距 / nm"), self.pitch):
@@ -347,7 +389,7 @@ class OrdersDialog(Q.QDialog):
         right.addWidget(self.map, 1)
         self.scale_info = _label()
         right.addWidget(self.scale_info)
-        right.addWidget(_label("橙圈为当前点通带，圆心 −σ NA / λ。两图均为 +Y 向上。"))
+        right.addWidget(_label("橙圈为当前点通带，圆心 −σ NA / λ。虚线标示法向与带界，+Y 向上。"))
         bottom = _card(root)
         self.summary = _label("", "metric")
         bottom.addWidget(self.summary)
@@ -368,8 +410,9 @@ class OrdersDialog(Q.QDialog):
                 t.setItem(r, k, item)
         bottom.addWidget(t)
         self.detail = _label()
+        self.detail.setWordWrap(True)
         bottom.addWidget(self.detail)
-        note = _label("沿所选轴按最近整数 m = round(f·p) 分带，半整数向外取整。有限图形的 0 带含邻频，单线与自定义版图的节距仅供参考。\n"
+        note = _label("沿线条法向 n 按 m = round((f·n) p) 分带，半整数向外取整。有限图形的 0 带含邻频，单线与自定义版图的节距仅供参考。\n"
                       "入瞳前为有效掩模 |FFT|²，出瞳功率含切趾与瞳振幅，按全源清场归一。自由探针不改变曝光配置或全源结果。")
         note.setWordWrap(True)
         bottom.addWidget(note)
@@ -393,8 +436,10 @@ class OrdersDialog(Q.QDialog):
             panel.set_reference(self.axis.currentIndex(), self.pitch.value())
             panel.activate()
         else:
-            self.axis.setCurrentIndex(panel.axis.currentIndex())
-            self.pitch.setValue(panel.pitch.value())
+            with QSignalBlocker(self.axis), QSignalBlocker(self.pitch):
+                self.axis.setCurrentIndex(panel.axis.currentIndex())
+                self.pitch.setValue(panel.pitch.value())
+            self.refresh()
 
     def done(self,code):
         self.all_orders.shutdown()
@@ -427,7 +472,8 @@ class OrdersDialog(Q.QDialog):
                                 + (f"    ·    {self.map.block} × {self.map.block} 取峰值" if self.map.block > 1 else ""))
         delta = d.op.size / pitch / d.op.F
         self.order_info.setText(f"级间距  {delta:.4g} 瞳半径    ·    源点半径  {np.hypot(*self.source):.4f}")
-        rho = np.hypot(self.source[axis] + ORDERS*delta, self.source[1-axis])
+        nx, ny = order_axes.normal(axis)
+        rho = np.hypot(self.source[0] + ORDERS*delta*nx, self.source[1] + ORDERS*delta*ny)
         for k, value in enumerate(rho, 1):
             inside = value**2 <= 1 + 3e-12
             item = self.table.item(0, k)
@@ -438,7 +484,7 @@ class OrdersDialog(Q.QDialog):
             for k, v in enumerate(d.bands(power, axis, pitch), 1):
                 self.table.item(r, k).setText(f"{100*v:.5g}%")
         self.summary.setText(f"频带功率     入瞳前  {d.total:.4%}      当前点出瞳  {self.current.sum():.4%}"
-                             f"      全源加权出瞳  {d.average.sum():.4%}      清场透射  {d.op.clear:.4%}")
+                             f"      全源加权出瞳  {d.average_total:.4%}      清场透射  {d.op.clear:.4%}")
         self.inspect(0, 0)
 
     def inspect(self, i, j):
@@ -452,7 +498,13 @@ class OrdersDialog(Q.QDialog):
         r, k = j+d.h, i+d.h
         after, avg = ((a[r, k] for a in (self.current, d.average))
                       if max(abs(i), abs(j)) <= d.h else (0., 0.))
-        self.detail.setText(f"频点 ({i}, {j})    f ({f[0]:.5g}, {f[1]:.5g}) (1/nm)    ρ {rho:.5g}"
+        axis = self.axis.currentIndex()
+        nx, ny = order_axes.normal(axis)
+        projected = (i*nx + j*ny)/d.op.size
+        m = order_axes.indices(i, j, axis, self.pitch.value(), d.op.size)
+        band = f"{int(m):+d}" if m else "0"
+        self.detail.setText(f"频点 ({i}, {j})    f ({f[0]:.5g}, {f[1]:.5g})"
+                            f"    法向 {projected:.5g} (1/nm)    m={band}    ρ {rho:.5g}"
                             f"     入瞳前 {before:.5g}     当前点出瞳 {after:.5g}     全源 {avg:.5g}")
 
 
