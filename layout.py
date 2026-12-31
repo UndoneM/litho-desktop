@@ -122,7 +122,17 @@ def standard(c):
 def paint(out, axis, row):
     """矩形左闭右开、下闭上开；多边形采用奇偶填充。"""
     if isinstance(row,dict):
-        pts = np.asarray(row["points"])
+        # GDS 轴对齐矩形常以四点多边形输入。用原始端点切片，避免逐行求交或重算边界。
+        vertices = row["points"]
+        if len(vertices) == 4:
+            (x0,y0),(x1,y1),(x2,y2),(x3,y3) = vertices
+            if ((x0 == x1 and x2 == x3 and y0 == y3 and y1 == y2) or
+                    (y0 == y1 and y2 == y3 and x0 == x3 and x1 == x2)):
+                l,r = axis.searchsorted(sorted((x0,x2)))
+                b,t = axis.searchsorted(sorted((y0,y2)))
+                out[b:t,l:r] = 1
+                return
+        pts = np.asarray(vertices)
         x,y = pts.T
         u,v = np.roll(pts,-1,axis=0).T
         lo,hi = axis.searchsorted([y.min(),y.max()])

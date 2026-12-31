@@ -1,4 +1,9 @@
 """计算光刻工具 · desktop entry point."""
+# 在加载 Qt 和仿真模块前接管打包程序的 GDS 子进程入口。
+if __name__ == '__main__':
+    import multiprocessing
+    multiprocessing.freeze_support()
+
 from pathlib import Path
 from fractions import Fraction
 from math import ceil
@@ -253,12 +258,12 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.6');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.7');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.6'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.7'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -403,7 +408,7 @@ class Window(W.QMainWindow):
                 self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
         else:
             self.status.setText('就绪');self.progress.setValue(0)
-            self.empty.setText('选择版图和照明，运行扫焦或单点曝光' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
+            self.empty.setText('选择版图和照明后，点击右下角的「单点曝光」或「运行扫焦」。' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
     def display(self,ready):
         self.empty.setVisible(not ready)
         for w in (self.tabs,self.stats_box,self.summary,self.browse):w.setVisible(ready)
@@ -605,7 +610,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.6',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.7',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'
@@ -636,6 +641,23 @@ def smoke(q,w):
         importlib.import_module(module)
     for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()
+    # 验证打包后的 GDS 读取进程能启动、应答并退出。
+    import tempfile, gds_ui
+    with tempfile.TemporaryDirectory() as folder:
+        path=Path(folder)/"测试.gds"
+        gds_ui.write_gds(path,c)
+        dialog=gds_ui.GdsDialog(None,c)
+        try:
+            dialog.load_file(path)
+            deadline=time.monotonic()+30
+            while dialog.busy and time.monotonic()<deadline:
+                q.processEvents()
+                time.sleep(.005)
+            assert dialog.apply.isEnabled(),dialog.status.text()
+            np.testing.assert_array_equal(layout.raster(dialog.result_config),layout.raster(c))
+        finally:
+            dialog.reject()
+    assert w.worker is None and w.record is None and w.progress.value()==0
     for kind in ['process','opt']:
         w.nav.setCurrentIndex(int(kind=='opt'))
         a=calculate(c,kind,lambda *_:None,lambda:False);w.present(a);q.processEvents()
@@ -654,7 +676,6 @@ if __name__=='__main__':
             win.show();smoke(q,win)
         else:
             win.showMaximized()
-            C.QTimer.singleShot(250,lambda:win.start('process') if win.mode==0 and not win.record and not win.worker else None)
             sys.exit(q.exec())
     except Exception:
         import tempfile

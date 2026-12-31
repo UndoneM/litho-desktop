@@ -4,7 +4,14 @@ from unittest.mock import patch
 q=main.app()
 w=main.Window()
 w.setAttribute(main.Qt.WA_DontShowOnScreen)
-w.show()
+w.showMaximized()
+# 启动后应保持就绪，直到用户主动点击。
+deadline=time.monotonic()+1
+while time.monotonic()<deadline:
+    q.processEvents()
+    assert w.worker is None and w.record is None and w.progress.value()==0
+    time.sleep(.01)
+assert w.status.text()=='就绪' and w.run.isEnabled() and w.once.isEnabled()
 errors=[]
 w.error=errors.append
 with tempfile.TemporaryDirectory() as d:
@@ -14,7 +21,7 @@ with tempfile.TemporaryDirectory() as d:
         c['aberration_on']=True
         w.settings.load(config.validate(json.loads(main.dump(c))))
         w.nav.setCurrentIndex(int(kind=='opt'))
-        w.start(kind)
+        {'process': w.run, 'opt': w.opt, 'single': w.once}[kind].click()
         start=time.time()
         while w.worker:
             q.processEvents()

@@ -1,4 +1,4 @@
-# 扫描曝光 V1.6 · 轨迹规划接口
+# 扫描曝光 V1.7 · 轨迹规划接口
 
 `scan.run(c, progress=None, cancel=None, *, grid="plan", planned=None)` 返回内存字典。主配置 `c` 中的 `scan12c` 保存扫描设置，`scan.options(c)` 补齐默认值并校验。输入错误通常抛出 `ValueError`，进度回调为 `progress(fraction, message)`，取消回调 `cancel()` 返回真时抛出 `InterruptedError`。
 

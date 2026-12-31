@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -23,10 +24,17 @@ class GdsTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(dir="G:/tmp")
+        folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.path = Path(folder.name)/"光刻测试.gds"
         self.c = dict(size=256, n=128, pattern="HV", mag=4, other={"keep": [1]})
+
+    def wait(self, dialog):
+        deadline = time.monotonic() + 25
+        while dialog.busy and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(.005)
+        self.assertFalse(dialog.busy, dialog.status.text())
 
     def make_file(self):
         lib = gdstk.Library(unit=1e-6, precision=1e-10)
@@ -104,8 +112,10 @@ class GdsTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"invalid")
         child = gdstk.Cell("X").add(gdstk.rectangle((0, 0), (1, 1)))
         parent = gdstk.Cell("Y").add(gdstk.Reference(child, columns=30000, rows=5, spacing=(2, 2)))
-        with self.assertRaises(ValueError):
-            ui.import_config(self.c, parent, [(0, 0)])
+        cfg = ui.import_config(self.c, parent, [(0, 0)])
+        self.assertEqual(len(cfg["layout"]["shapes"]), 64*5)
+        with self.assertRaisesRegex(ValueError, "裁窗内"):
+            ui.import_config(self.c, parent, [(0, 0)], size=100000)
         for specs, center, mag in [([], (0, 0), 1), ([(0, 0)], (900, 900), 1),
                                     ([(0, 0)], (0, 0), 0)]:
             with self.assertRaises(ValueError):
@@ -114,22 +124,70 @@ class GdsTests(unittest.TestCase):
     def test_dialog(self):
         self.make_file()
         dialog = ui.GdsDialog(None, self.c)
+        self.addCleanup(dialog.reject)
         dialog.load_file(self.path)
+        self.wait(dialog)
         self.assertFalse(dialog.apply.isEnabled())
         dialog.mag.setValue(4)
         dialog._center()
+        self.wait(dialog)
         self.assertTrue(dialog.apply.isEnabled(), dialog.status.text())
         self.assertAlmostEqual(dialog.x.value(), 1120)
         dialog.layers.item(1).setCheckState(Qt.Unchecked)
         self.assertIsNone(dialog.result_config)
         dialog.refresh.click()
+        self.wait(dialog)
         self.assertEqual(len(dialog.result_config["layout"]["shapes"]), 2)
         dialog.size.setValue(64)
         self.assertFalse(dialog.apply.isEnabled())
         dialog.cell.setCurrentIndex(1)
         dialog._center()
+        self.wait(dialog)
         self.assertTrue(dialog.apply.isEnabled())
-        dialog.deleteLater()
+        dialog.reject()
+
+    def test_preview_cancel_reopen_and_ink(self):
+        self.make_file()
+        d = ui.GdsDialog(None, self.c)
+        self.addCleanup(d.reject)
+        d.load_file(self.path)
+        d.stop.click()
+        self.assertIsNone(d.process)
+        self.assertFalse(d.apply.isEnabled())
+        d.load_file(self.path)
+        self.wait(d)
+        self.assertFalse(d.apply.isEnabled())
+        d.layers.setCurrentRow(0)
+        d._select(True)
+        d._preview(locate="first")
+        self.wait(d)
+        self.assertTrue(d.apply.isEnabled(), d.status.text())
+        self.assertAlmostEqual(d.x.value(), 1000)
+        self.assertAlmostEqual(d.y.value(), -2000)
+        before = layout.raster(d.result_config)
+        d.mode.setCurrentIndex(1)
+        self.assertFalse(d.apply.isEnabled())
+        d.refresh.click()
+        self.wait(d)
+        self.assertIn("ink", d.result_config["layout"])
+        np.testing.assert_array_equal(layout.raster(d.result_config), before)
+        self.path.write_bytes(b"invalid")
+        d.load_file(self.path)
+        self.wait(d)
+        self.assertFalse(d.apply.isEnabled())
+        self.assertIsNone(d.result_config)
+        self.assertIsNone(d.process)
+
+    def test_dense_grid(self):
+        cell = gdstk.Cell("DENSE")
+        unit = gdstk.Cell("PIXEL").add(gdstk.rectangle((0, 0), (1, 1)))
+        cell.add(gdstk.Reference(unit, (-150, -150), columns=150, rows=150, spacing=(2, 2)))
+        with self.assertRaisesRegex(ValueError, "栅格"):
+            ui.import_config(self.c, cell, [(0, 0)], size=300)
+        cfg = ui.import_config(dict(self.c, n=300), cell, [(0, 0)], size=300, raster=True)
+        expect = np.zeros((300, 300))
+        expect[::2, ::2] = 1
+        np.testing.assert_array_equal(layout.raster(cfg), expect)
 
     def test_export_dialog(self):
         d = ui.GdsDialog(None, self.c)
@@ -152,6 +210,7 @@ class GdsTests(unittest.TestCase):
         def apply():
             d = self.app.activeModalWidget()
             d.load_file(self.path)
+            self.wait(d)
             d.accept()
         QTimer.singleShot(0, apply)
         result = ui.edit(None, self.c)

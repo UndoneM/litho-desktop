@@ -10,7 +10,7 @@ modules = (
     "layout", "source", "zernike", "optics", "resist", "optimize", "process",
     "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan", "scan_ui",
     "wafer_ui", "wafer_imaging", "wafer_inputs", "fidelity", "metrology_ui",
-    "orders_ui", "optimization_ui", "gds_ui", "drc_ui",
+    "orders_ui", "optimization_ui", "gds_ui", "gds_window", "gds_worker", "drc_ui",
 )
 required = [*resources, *(f"{module}.py" for module in modules)]
 missing = [file for file in required if not (root / file).is_file()]
