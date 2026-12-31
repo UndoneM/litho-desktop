@@ -4,6 +4,7 @@
 cKDTree 与网页自建模的等距邻点次序可能不同，重复坐标不合并。
 拟合采用分块 QR，保留 scan.py 的基准扣除、秩判定和高度限制。
 """
+from copy import copy
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,6 +34,14 @@ class Surface:
 
     _cancel = None
 
+    def for_task(self, cancel):
+        """独立保存任务回调与拟合系数，直接插值仅共享只读索引和高度。"""
+        model = copy(self)
+        model._cancel = cancel
+        if self.coeff is not None:
+            model.coeff = self.coeff.copy()
+        return model
+
     def _interpolate(self, xy):
         u, v = xy.T/150
         return np.polynomial.polynomial.polyval2d(u, v, self.coeff)
@@ -56,15 +65,51 @@ class Surface:
         return result.reshape(x.shape)
 
 
+class _ReadOnlyTree:
+    """Share the index, exposing only fresh views of its read-only arrays."""
+    __slots__ = ("__tree",)
+
+    def __init__(self, xy):
+        tree = self.__tree = cKDTree(xy)
+        for array in (tree.data, tree.indices, tree.mins, tree.maxes):
+            array.flags.writeable = False
+
+    def query(self, *args, **kwargs):
+        return self.__tree.query(*args, **kwargs)
+
+    @property
+    def data(self):
+        return self.__tree.data.view()
+
+    @property
+    def indices(self):
+        return self.__tree.indices.view()
+
+    @property
+    def mins(self):
+        return self.__tree.mins.view()
+
+    @property
+    def maxes(self):
+        return self.__tree.maxes.view()
+
+
 class _Direct(Surface):
     def __init__(self, points, pv, cancel):
         super().__init__(len(points), pv)
-        self._tree = cKDTree(np.ascontiguousarray(points[:, :2]))
-        self._z = points[:, 2].copy()
+        self._tree = _ReadOnlyTree(np.ascontiguousarray(points[:, :2]))
+        self.__heights = points[:, 2].copy()
+        self.__heights.flags.writeable = False
         self._cancel = cancel
 
+    @property
+    def _z(self):
+        return self.__heights.view()
+
     def _interpolate(self, xy):
-        distance, index = self._tree.query(xy, k=min(8, self.count))
+        # 仅并行独立查询，仍按原树顺序精确查找全部近邻。
+        workers = 4 if len(xy) >= 4096 and self.count >= 10000 else 1
+        distance, index = self._tree.query(xy, k=min(8, self.count), workers=workers)
         # 极大坐标可能导致距离溢出，树以 count 标记缺失邻点。
         missing = index[:, -1] == self.count
         index[missing] = 0

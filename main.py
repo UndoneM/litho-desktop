@@ -7,7 +7,7 @@ if __name__ == '__main__':
 from pathlib import Path
 from fractions import Fraction
 from math import ceil
-import os,sys,json,csv,copy,time,traceback,threading,importlib
+import os,sys,json,copy,time,traceback,threading,importlib
 ROOT=Path(__file__).resolve().parent
 if not getattr(sys,'frozen',False): sys.path.insert(0,str(ROOT/'.deps'))
 if '--smoke-test' in sys.argv: os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
@@ -19,7 +19,8 @@ import result_browser
 import layout,source,zernike,config,process,resist,optimize,optics
 from viewer import Viewer
 from analysis_ui import Analysis
-from optimization_ui import Comparison
+from optimization_ui import Comparison, prepare_result
+import replay_resist, desktop_io
 
 STYLE="""
 QWidget {font-size:13px;color:#19334a}
@@ -82,7 +83,7 @@ def calculate(c,kind,notify,stop):
     if kind != "single":
         process._axes(c)
     actual=layout.raster(c)
-    cfg=copy.deepcopy(c)
+    cfg=config.snapshot(c)
     goal,bars=layout.reference(c,actual)
     if c.get('mask_reference'):
         if kind=='opt':
@@ -130,6 +131,33 @@ def axial_stack(record, notify, stop):
     return focus, images
 
 
+class FileTask(C.QThread):
+    tick=C.Signal(float,str)
+    def __init__(self,parent,name,operation,args):
+        super().__init__(parent)
+        self.name,self.operation,self.args=name,operation,args
+        self.stop=threading.Event()
+        self.output=self.error=None
+    def run(self):
+        try:
+            self.output=self.operation(*self.args,self.tick.emit,self.stop.is_set)
+        except InterruptedError:
+            pass
+        except Exception:
+            self.error=traceback.format_exc()
+        finally:
+            self.args=()
+
+
+def prepare_comparison(record,stop):
+    opt=record['opt']
+    cfg=dict(record['c'],stochastic_on=False)
+    images=(opt['baseline'],opt['after_image'])
+    dev=[replay_resist.develop(cfg,im,cfg['dose'],stop) for im in images]
+    if stop():raise InterruptedError()
+    return prepare_result(record['original'],record['goal'],opt,*images,*dev)
+
+
 class Worker(C.QThread):
     tick=C.Signal(float,str)
     def __init__(self,c,kind,parent):
@@ -137,7 +165,13 @@ class Worker(C.QThread):
     def run(self):
         try:
             if self.stop.is_set():return
-            if self.kind=='section':
+            if self.kind=='orders':
+                from orders_ui import Spectrum
+                cfg,mask=self.c
+                self.tick.emit(0.,'准备掩模频谱…')
+                self.output=Spectrum(cfg,layout.raster(cfg) if mask is None else mask,
+                                     self.tick.emit,self.stop.is_set)
+            elif self.kind=='section':
                 self.output=axial_stack(self.c,self.tick.emit,self.stop.is_set)
             else:
                 started=time.perf_counter()
@@ -145,7 +179,10 @@ class Worker(C.QThread):
                 if result_browser.large(self.output) and not self.stop.is_set():
                     self.tick.emit(1.,'准备大图浏览和首个工况的全分辨率显影…')
                     result_browser.prepare(self.output, self.stop.is_set)
-                    self.output['seconds']=time.perf_counter()-started
+                if self.output.get('opt') and not self.stop.is_set():
+                    self.tick.emit(1.,'准备光源和掩模优化前后对照…')
+                    self.output['_comparison']=prepare_comparison(self.output,self.stop.is_set)
+                self.output['seconds']=time.perf_counter()-started
         except InterruptedError:pass
         except Exception:self.error=traceback.format_exc()
 
@@ -336,7 +373,10 @@ class Settings(W.QScrollArea):
             mode=current['source']
             self.items[item].setEnabled(mode not in ('custom','point') and (item=='source_count' or (item=='inner' and mode=='ring') or (item=='outer' and mode in ('disk','ring')) or (item in ('pole','radius') and mode not in ('disk','ring'))))
     def load(self,c):
-        c=config.validate(c);self.filling=True;self.params=copy.deepcopy(c)
+        self.install(config.validate(c))
+    def install(self,c):
+        # Consume the detached result of config.validate or project_io.load_config.
+        self.filling=True;self.params=c
         for k,w in self.items.items():
             v=c[k]
             if isinstance(w,Combo):w.setCurrentIndex(w.findData(v))
@@ -352,7 +392,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.86');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.87');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -373,14 +413,32 @@ class Window(W.QMainWindow):
         def divider():
             rule=W.QFrame();rule.setObjectName('divider');rule.setFixedSize(1,18)
             bar.addSpacing(5);bar.addWidget(rule);bar.addSpacing(5)
+        self.file_actions=[]
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export)]:
-            bar.addWidget(button(t,f))
+            widget=button(t,f)
+            self.file_actions.append(widget)
+            bar.addWidget(widget)
         divider()
         outer.addWidget(top)
         self.pages=W.QStackedWidget();outer.addWidget(self.pages,1)
         frame=W.QWidget();row=line(frame,9);self.pages.addWidget(frame)
         self.scanTabs=W.QTabWidget();self.pages.addWidget(self.scanTabs)
         self.mode=-1;self.results={};self.positions={};self.plan=self.wafer=None
+        self.file_task=self.file_dialog=None
+        self._progress_batch=[]
+        self._revision=0
+        self._run_log=None
+        self._log_timer=C.QTimer(self,singleShot=True)
+        self._log_timer.timeout.connect(self._flush_progress)
+        self.file_strip=W.QFrame()
+        line_io=line(self.file_strip,5)
+        self.file_label=label('')
+        self.file_progress=W.QProgressBar()
+        self.file_cancel=button('取消文件操作',self._cancel_file)
+        line_io.addWidget(self.file_label);line_io.addWidget(self.file_progress,1)
+        line_io.addWidget(self.file_cancel)
+        outer.insertWidget(1,self.file_strip)
+        self.file_strip.hide()
         self.logs=W.QPlainTextEdit();self.logs.setReadOnly(True);self.logs.setMaximumBlockCount(10000)
         self.logs.setStyleSheet('background:#112d43;color:#d0eee9;padding:5px')
         self.dock=W.QDockWidget('计算日志',self);self.dock.setWidget(self.logs)
@@ -471,16 +529,33 @@ class Window(W.QMainWindow):
             w.setVisible(index!=2 and self.record is not None)
     def diagnose(self):
         W.QMessageBox.information(self,'采样与资源检查','\n\n'.join(sampling.diagnostics(self.settings.get())) or '当前配置未发现明显的采样风险。仍需进行收敛检查。')
+    @staticmethod
+    def _log_line(text):
+        return time.strftime('%H:%M:%S')+'   '+str(text)
     def log(self,t):
-        self.logs.appendPlainText(time.strftime('%H:%M:%S')+'   '+str(t))
+        self._flush_progress()
+        entry=self._log_line(t)
+        self.logs.appendPlainText(entry)
+        if self._run_log is not None:self._run_log.append(entry)
+    def _flush_progress(self):
+        self._log_timer.stop()
+        if not self._progress_batch:return
+        f,t,_=self._progress_batch[-1]
+        lines=[entry for _,_,entry in self._progress_batch]
+        self._progress_batch.clear()
+        if self._run_log is not None:self._run_log.extend(lines)
+        self.logs.appendPlainText('\n'.join(lines[-10000:]))
+        self.progress.setValue(round(f*1000))
+        self.status.setText(t)
     def save_log(self):
+        self._flush_progress()
         f,_=W.QFileDialog.getSaveFileName(self,'保存计算日志','计算日志.txt','文本 (*.txt)')
         if f:
             try:Path(f).write_text(self.logs.toPlainText(),'utf8')
             except Exception as e:self.error(e)
     def capture_scan(self):
         if self.plan:
-            p=self.plan.config()['scan12c']
+            p=self.plan.scan_params()
             p['focus_step']=self.wafer.step.value()
             self.settings.params['scan12c']=p
     def sync_scan(self,index):
@@ -491,7 +566,9 @@ class Window(W.QMainWindow):
         if index==1 and self.wafer:
             self.capture_scan()
             self.wafer.planned=self.plan.result
-            self.wafer.base=copy.deepcopy(self.settings.get());self.wafer.settings_changed()
+            # Controls replace their values. Both job launchers detach mutable data.
+            self.wafer.base=self.settings.get()
+            self.wafer.settings_changed()
     def scan_busy(self):
         return self.wafer is not None and (self.wafer.job is not None or self.plan.busy)
     def switch(self,i):
@@ -507,7 +584,7 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.86    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.87    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -521,8 +598,9 @@ class Window(W.QMainWindow):
                 for page,title in [(self.plan,'轨迹规划与调焦调平'),(self.wafer,'晶圆曝光与计量')]:
                     scroll=W.QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(page)
                     self.scanTabs.addTab(scroll,title)
-            self.plan.base=copy.deepcopy(c)
-            self.sync_scan(1);self.pages.setCurrentIndex(1)
+            self.plan.base=c
+            if self.scanTabs.currentIndex()==1:self.sync_scan(1)
+            self.pages.setCurrentIndex(1)
             return
         self.pages.setCurrentIndex(0)
         for w in (self.opt,self.use,self.light_only,self.settings.sections[6][0]):w.setVisible(i==1)
@@ -545,6 +623,7 @@ class Window(W.QMainWindow):
         self.empty.setVisible(not ready)
         for w in (self.tabs,self.stats_box,self.summary,self.browse):w.setVisible(ready)
     def mark(self):
+        self._revision+=1
         for k,(rec,_) in self.results.items():self.results[k]=(rec,True)
         c=self.settings.get()
         self.unlock.setVisible(bool(c.get('mask_reference')))
@@ -565,16 +644,78 @@ class Window(W.QMainWindow):
         text=str(e).strip();msg.setText(text.splitlines()[-1] if text else '任务未完成')
         if '\n' in text:msg.setDetailedText(text)
         msg.exec()
+    def _start_file(self,name,operation,*args):
+        if self.file_task or self.closing:return
+        task=self.file_task=FileTask(self,name,operation,args)
+        task.page,task.revision=self.mode,self._revision
+        task.context=(id(self.record),self.displayed)
+        if name=='保存配置':task.saved_scan=args[1].get('scan12c')
+        for w in self.file_actions:w.setEnabled(False)
+        if name=='载入配置':
+            # Modal only during replacement. Exports run beside the live viewer.
+            dlg=self.file_dialog=W.QProgressDialog('正在校验项目…','取消',0,0,self)
+            dlg.setWindowTitle(name)
+            dlg.setWindowModality(Qt.WindowModal)
+            dlg.setMinimumDuration(0)
+            dlg.setAutoClose(False)
+            dlg.setAutoReset(False)
+            dlg.canceled.connect(self._cancel_file)
+            dlg.show()
+        self.file_label.setText(name+'…')
+        self.file_progress.setRange(0,0)
+        self.file_cancel.setEnabled(True)
+        self.file_strip.show()
+        task.tick.connect(self._file_progress)
+        task.finished.connect(self._finish_file)
+        task.start()
+    def _file_progress(self,fraction,message):
+        if self.file_task is None or self.file_task.stop.is_set():return
+        self.file_label.setText(message)
+        if fraction>0:
+            self.file_progress.setRange(0,1000)
+            self.file_progress.setValue(round(fraction*1000))
+        if self.file_dialog:self.file_dialog.setLabelText(message)
+    def _cancel_file(self):
+        if self.file_task:
+            self.file_task.stop.set()
+            self.file_cancel.setEnabled(False)
+            self.file_label.setText('正在取消文件操作…')
+    def _finish_file(self):
+        task=self.file_task
+        if self.file_dialog:
+            self.file_dialog.hide();self.file_dialog.deleteLater();self.file_dialog=None
+        self.file_strip.hide()
+        try:
+            if task.error:
+                msg=task.name+'失败'
+                if not self.closing:self.error(task.error)
+            elif task.output is None or (task.name=='载入配置' and (self.closing or task.stop.is_set())):
+                msg=task.name+'已取消'
+            elif task.name=='载入配置':
+                self.settings.install(task.output)
+                self.reset_scan()
+                msg='配置已载入，请按需运行计算。'
+            else:
+                msg=('结果已保存到 ' if task.name=='导出结果' else '配置已保存到 ')+str(task.output)
+                if task.name=='保存配置':
+                    if self.mode==2:self.capture_scan()
+                    if task.revision!=self._revision or task.saved_scan!=self.settings.params.get('scan12c'):
+                        msg='已保存此前配置，当前修改尚未保存 · '+str(task.output)
+            self.log(msg)
+            current=(task.page==self.mode and task.context==(id(self.record),self.displayed))
+            if current and not self.worker and self.mode!=2 and not self.refreshing:
+                self.status.setText(msg)
+        finally:
+            self.file_task=None
+            task.deleteLater()
+            self._selection_controls()
+            if self.closing:C.QTimer.singleShot(0,self.close)
     def open(self):
-        if self.worker or self.scan_busy():return
+        if self.worker or self.scan_busy() or self.file_task:return
         f,_=W.QFileDialog.getOpenFileName(self,'载入配置','','配置 (*.json)')
         if f:
-            try:
-                if Path(f).stat().st_size>256*1024**2:raise ValueError('配置超过 256 MB，请分开导入数据')
-                from project_io import load_config
-                self.settings.load(load_config(Path(f),self.settings.get()))
-                self.reset_scan()
-            except Exception as e:self.error(e)
+            if self.mode==2:self.capture_scan()
+            self._start_file('载入配置',desktop_io.load_config,Path(f),self.settings.get())
     def reset_scan(self):
         while self.scanTabs.count():
             page=self.scanTabs.widget(0);self.scanTabs.removeTab(0);page.deleteLater()
@@ -584,14 +725,12 @@ class Window(W.QMainWindow):
         if self.scan_busy():return self.log('导入或计算尚未结束，完成后再保存配置。')
         if self.mode==2:self.capture_scan()
         f,_=W.QFileDialog.getSaveFileName(self,'保存当前配置','曝光配置.json','配置 (*.json)')
-        if f:
-            try:Path(f).write_text(dump(self.settings.get()),'utf-8')
-            except Exception as e:self.error(e)
+        if f:self._start_file('保存配置',desktop_io.save_config,Path(f),self.settings.get())
     def editor(self,module,config_in=None):
         if self.worker:return
         try:
             obj=importlib.import_module(module)
-            out=obj.edit(self,copy.deepcopy(config_in or self.settings.get()))
+            out=obj.edit(self,config.snapshot(config_in or self.settings.get()))
             if isinstance(out,dict):
                 # Scan panels own a snapshot. Discard it when the shared
                 # calibration was changed through the machine data editor.
@@ -630,12 +769,21 @@ class Window(W.QMainWindow):
         r=self.record
         metrology_ui.show_stats(self,r['c'],r['goal'],self.current_img,self.current_dose)
     def orders(self):
-        import orders_ui
-        try:
-            if self.record and not self.stale:c=self.record['c'];m=self.record['mask']
-            else:c=self.settings.get();m=layout.raster(c)
-            orders_ui.show_orders(self,c,m)
-        except Exception as e:self.error(e)
+        if self.worker or self.closing:return
+        if self.record and not self.stale:
+            c,m=self.record['c'],self.record['mask']
+        else:
+            c,m=self.settings.get(),None
+        self.preview_timer.stop()
+        self.browser.cancel()
+        self.enable(False)
+        self.progress.setValue(0)
+        self.status.setText("准备各照明方向的衍射级次…")
+        w=self.worker=Worker((c,m),'orders',self)
+        w.tick.connect(self.progress_update)
+        w.finished.connect(self.complete)
+        if self.browser.job is None:w.start()
+        else:self.waiting_worker=w
     def apply_point(self):
         if self.refreshing or self.refresh_failed or self.worker or not self.record:return
         c=self.settings.get();c.update(dose=self.current_dose,focus=self.current_focus)
@@ -663,7 +811,9 @@ class Window(W.QMainWindow):
     def _selection_controls(self):
         ready=not self.refreshing and not self.refresh_failed and self.worker is None and self.mode!=2 and self.run.isEnabled()
         self.adopt.setEnabled(ready and self.record is not None)
-        self.export_btn.setEnabled(ready and self.record is not None)
+        self.export_btn.setEnabled(ready and self.record is not None and self.file_task is None)
+        self.file_actions[0].setEnabled(self.file_task is None and self.worker is None and self.run.isEnabled())
+        self.file_actions[1].setEnabled(self.file_task is None)
         self.stats_btn.setEnabled(ready and self.record is not None)
         self.view.compute.setEnabled(ready)
         self.view.setEnabled(not (self.refreshing or self.refresh_failed))
@@ -692,7 +842,8 @@ class Window(W.QMainWindow):
             except ValueError as e:
                 self.settings.expand(1)
                 return self.error(e)
-        self.log_start=self.logs.document().blockCount()
+        self._flush_progress()
+        self._run_log=[]
         self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
         source_desc='独立候选池' if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus') else c['source']
         self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {source_desc}")
@@ -707,7 +858,9 @@ class Window(W.QMainWindow):
                     self.log(f"高分辨率优化 · 每轮光源搜索有 {len(pool)} 个候选方向，需逐方向传播。建议先用较小的局部版图试算。")
                 points=illum.start(c,pool)
                 diag=dict(c,source='custom',source_points=points.tolist())
-            except ValueError as e:return self.error(e)
+            except ValueError as e:
+                self._run_log=None
+                return self.error(e)
         for note in sampling.diagnostics(diag):self.log(note)
         self.browser.cancel()
         self.preview_timer.stop()
@@ -718,15 +871,22 @@ class Window(W.QMainWindow):
             w.start()
         else:
             self.waiting_worker=w
-    def progress_update(self,f,t):self.log(f"{100*f:5.1f}%  {t}");self.progress.setValue(round(f*1000));self.status.setText(t)
+    def progress_update(self,f,t):
+        self._progress_batch.append((f,t,self._log_line(f"{100*f:5.1f}%  {t}")))
+        if not self._log_timer.isActive():self._log_timer.start(60)
     def interrupt(self):
         if self.worker:self.worker.stop.set();self.status.setText('正在安全取消…')
     def complete(self):
+        self._flush_progress()
         w=self.worker;self.worker=None
         try:
             if w.error:
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
+            elif w.kind=='orders':
+                import orders_ui
+                orders_ui.show_orders(self,*w.c,data=w.output,combined=True)
+                self.status.setText(f"已打开全照明点瞳面图 · {len(w.output.op.beams)} 个照明方向")
             elif w.kind=='section':
                 self.record['stack']=w.output
                 self.view.set_stack(*w.output,self.current_focus)
@@ -736,9 +896,10 @@ class Window(W.QMainWindow):
                                     ('配置已更改，仍显示上次曝光结果。' if self.stale else '原曝光计量保持不变。'))
             else:
                 self.present(w.output)
-                w.output['log']='\n'.join(self.logs.toPlainText().splitlines()[max(0,self.log_start-1):])+'\n'+self.status.text()
+                w.output['log']='\n'.join([*(self._run_log or []),self.status.text()])
         except Exception:self.error(traceback.format_exc())
         finally:
+            self._run_log=None
             self.log(w.error or self.status.text());self.enable(True);w.deleteLater()
             if self.closing:
                 C.QTimer.singleShot(0,self.close)
@@ -762,10 +923,9 @@ class Window(W.QMainWindow):
             slider.blockSignals(True);slider.setRange(0,len(r[axis])-1);slider.blockSignals(False)
         self.pick(*(selection if selection is not None else r['best']))
         if opt is not None and getattr(self,'_compared',None) is not opt:
-            base=opt['baseline'];f=c['focus'];d=c['dose']
-            after=opt['after_image']
-            a,b=[resist.develop(dict(c,stochastic_on=False),im,d) for im in (base,after)]
-            self.comparison.set_result(record['original'],record['goal'],opt,base,after,a,b)
+            prepared=record.pop('_comparison',None)
+            if prepared is None:prepared=prepare_comparison(record,lambda:False)
+            self.comparison.set_prepared(prepared)
             self._compared=opt
         self.tabs.setCurrentIndex(2 if opt is not None else 0)
         self.comparison_mode(self.tabs.currentIndex())
@@ -900,13 +1060,22 @@ class Window(W.QMainWindow):
             w.start()
         elif self.closing:
             C.QTimer.singleShot(0,self.close)
+    def _finish_close(self):
+        if self.closing and self.isVisible():self.close()
     def closeEvent(self,event):
-        if self.scan_busy():
-            if self.wafer.job:self.wafer.stop()
-            event.ignore();return
+        if self.scan_busy() and not self.closing:
+            for panel in (self.plan,self.wafer):
+                if panel.job is not None:
+                    panel.job.finished.connect(self.close,Qt.QueuedConnection)
+                    panel.stop()
+            # A finished signal can already be queued before we connect.
+            C.QTimer.singleShot(50,self._finish_close)
+        for window in self.findChildren(W.QDialog):
+            if window.objectName()=='orders':window.close()
         self.browser.bind(None)
         self.preview_timer.stop()
-        if self.worker or self.browser.job is not None:
+        if self.worker or self.scan_busy() or self.browser.job is not None or self.file_task is not None:
+            self._cancel_file()
             self.interrupt()
             self.closing=True
             self.setEnabled(False)
@@ -915,36 +1084,15 @@ class Window(W.QMainWindow):
         event.accept()
 
     def export(self):
-        if self.refreshing or self.refresh_failed or self.worker or self.mode==2:return
+        if self.refreshing or self.refresh_failed or self.worker or self.file_task or self.mode==2:return
         if not self.record:return self.error('请先运行一次曝光。')
         dest=W.QFileDialog.getExistingDirectory(self,'选择目录，将创建独立结果文件夹')
         if not dest:return
-        try:
-            p=Path(dest)/(time.strftime('Litho_%Y%m%d_%H%M%S_')+str(time.time_ns()%1000000000));p.mkdir()
-            a=self.record;r=a['result']
-            import hashlib
-            (p/'run.log').write_text(a.get('log',''),'utf8')
-            fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.86',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
-            (p/'settings.json').write_text(dump(a['original']),'utf8')
-            exposure=layout.replay(a) if a['opt'] else dict(a['c'])
-            if exposure.get('mask_reference'):exposure['pattern']='custom'
-            (p/'exposure.json').write_text(dump(exposure),'utf8')
-            np.savez_compressed(p/'arrays.npz',mask=a['mask'],goal=a['goal'],sraf=a['sraf'],images=r['images'],focus_nm=r['focus'],dose=r['dose'],selected_nm=self.current_focus,selected_dose=self.current_dose,**self.dev)
-            with (p/'window.csv').open('w',newline='',encoding='utf-8-sig') as file:
-                writer=csv.writer(file);names=('cd','ler','lwr','epe','passed')
-                writer.writerow(['focus_nm','dose_mJ_cm2',*names,'best','sraf_peak_ratio'])
-                for i,f in enumerate(r['focus']):
-                    for j,d in enumerate(r['dose']):writer.writerow([f,d,*[r[k][i,j] for k in names],(i,j)==r['best'],r['sraf_peak'][i,j] if 'sraf_peak' in r else ''])
-            if a['opt']:
-                with (p/'illumination.csv').open('w',newline='',encoding='utf-8-sig') as file:
-                    table=csv.writer(file);table.writerow(['stage','sigma_x','sigma_y','weight'])
-                    for k in ('initial_source_points','source_points'):
-                        table.writerows([k,*row] for row in a['opt'][k])
-                (p/'optimization.json').write_text(dump(a['opt']['history']),'utf8')
-                (p/'optimized_layout.json').write_text(dump(exposure),'utf8')
-            self.grab().save(str(p/'overview.png'));self.status.setText('结果已保存到 '+str(p))
-        except Exception as e:self.error(e)
+        # Keep the selected arrays and a GUI-thread screenshot together. Later
+        # slider changes install fresh frames without mutating this snapshot.
+        self._start_file('导出结果',desktop_io.export_results,Path(dest),self.record,self.dev,
+                         self.current_focus,self.current_dose,self.grab().toImage())
+
 
 def app():
     q=W.QApplication.instance() or W.QApplication(sys.argv)
@@ -1007,6 +1155,22 @@ def smoke(q,w):
             doc.shutdown()
     a=calculate(c,'single',lambda *_:None,lambda:False)
     w.present(a)
+    # Exercise the frozen diffraction worker and verify the weighted pupil power.
+    import orders_ui
+    w.orders()
+    deadline=time.monotonic()+35
+    while time.monotonic()<deadline:
+        q.processEvents()
+        if orders_ui._windows:
+            od=next(iter(orders_ui._windows))
+            if od.all_orders.result is not None:break
+        time.sleep(.005)
+    else:raise AssertionError('全照明点瞳面图未就绪')
+    assert od.tabs.currentIndex()==1 and w.record is a
+    np.testing.assert_allclose(od.all_orders.result['after'].sum()/od.data.op.clear,
+                               od.data.average.sum(),rtol=2e-12)
+    od.close()
+    q.processEvents()
     w.view.direction.setCurrentIndex(2)
     assert w.view.stack is None
     w.view.compute.click()

@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
 
-TITLE = "计算光刻工具 V1.86  ·  GDS 整版 CAD"
+TITLE = "计算光刻工具 V1.87  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 
@@ -252,6 +252,7 @@ class Editor(W.QDialog):
         self.resize(1240,820)
         self.result_config = self.pipe = self.process = self.busy = None
         self.history, self.redo_stack, self.saved = [], [], ()
+        self.previous = None
         self.path = self.bounds = self.name = None
         self.visible_specs = {}
         self.dbu = 1.
@@ -447,6 +448,7 @@ class Editor(W.QDialog):
             self.sync()
 
     def shutdown(self):
+        self.previous = None
         self.quick.cancel()
         self.frames.clear()
         self.preview_name = None
@@ -829,6 +831,7 @@ class Editor(W.QDialog):
             self.status.setText(data)
             if prev=="history":
                 self.history, self.redo_stack = self.previous
+                self.previous = None
                 self.update_changes()
             if prev in ("inspect","frame"):
                 self.canvas.image = None
@@ -954,7 +957,7 @@ class Editor(W.QDialog):
             self.busy = "editing"
             self.modify(*data)
         elif op=="commit":
-            self.frames.clear()
+            self._invalidate_edited_view()
             self.failed_edit = None
             self.history.append(data)
             self.redo_stack.clear()
@@ -962,7 +965,8 @@ class Editor(W.QDialog):
             self.schedule()
             self.status.setText("已更新局部图形。紫框为改动位置，请另存整版以保留修改。")
         elif op=="history":
-            self.frames.clear()
+            self.previous = None
+            self._invalidate_edited_view()
             self.schedule()
             self.status.setText("已更新整版编辑记录。")
         elif op=="save":
@@ -1093,9 +1097,22 @@ class Editor(W.QDialog):
             self.locate(((x+u)/2,(y+v)/2))
             self.focus_edit()
 
+    def _invalidate_edited_view(self):
+        # A progressive frame must never seed its unpainted tiles with
+        # geometry from a different edit revision.
+        self.frames.clear()
+        self.canvas.image = None
+        self.canvas.beacons = []
+        self.canvas.caption = ""
+        self.canvas.setToolTip("")
+        self.ink_pixels = 0
+        self.canvas.update()
+
     def change_history(self, forward):
-        self.previous = self.history.copy(), self.redo_stack.copy()
         src,dest = (self.redo_stack,self.history) if forward else (self.history,self.redo_stack)
+        if self.busy or not self.pipe or not src:
+            return
+        self.previous = self.history.copy(), self.redo_stack.copy()
         dest.append(src.pop())
         self.update_changes()
         self.request("history",self.history)

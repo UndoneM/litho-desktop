@@ -112,15 +112,40 @@ class Surface:
         return np.polynomial.polynomial.polyval2d(u, v, self.coeff)
 
 
+# 单项缓存只持有不可变输入和已完成的模型，不持有任务回调。
+_last_surface = None
+
+
+def _scatter(p, cancel, progress):
+    global _last_surface
+    from wafer_inputs import xyz_array, xyz_count, _XYZ_CACHE_LIMIT
+    import scatter_surface
+    value = p["xyz"]
+    method, degree = p.get("xyz_method", "direct"), p["degree"]
+    key = None
+    if isinstance(value, dict):
+        count = xyz_count(value)
+        if count <= _XYZ_CACHE_LIMIT:
+            key = (value["data"], count, method, degree)
+    cached = _last_surface
+    if key is not None and cached is not None and cached[0] == key:
+        _check(cancel)
+        if progress:
+            progress(1., "散点面形就绪")
+        _check(cancel)
+        return cached[1].for_task(cancel)
+    data = xyz_array(value)
+    model = scatter_surface.build(data, method, degree, cancel=cancel, progress=progress)
+    if key is not None:
+        _last_surface = key, model.for_task(None)
+    return model
+
+
 def surface(p, cancel=None, progress=None):
     """片内等权最小二乘。矩阵片内秩不足时按网页改用完整方阵范围。"""
     kind = p["surface"]
     if kind == "xyz":
-        from wafer_inputs import xyz_array
-        import scatter_surface
-        data = xyz_array(p["xyz"])
-        return scatter_surface.build(data, p.get("xyz_method","direct"), p["degree"],
-                                     cancel=cancel, progress=progress)
+        return _scatter(p, cancel, progress)
     model = Surface(np.zeros((7, 7)))
     a = model.coeff
     if kind == "poly":
@@ -381,9 +406,11 @@ def _evaluate(curves, u):
     t = np.clip(u*len(curves), 0, len(curves))
     segment = np.minimum(t.astype(int), len(curves)-1)
     r = (t-segment)[..., None]
-    value = curves[segment, 6]
+    curves = curves.astype(np.result_type(curves, r), copy=False)
+    value = np.take(curves[:, 6], segment, axis=0)
     for i in range(5, -1, -1):
-        value = value*r+curves[segment, i]
+        value *= r
+        value += np.take(curves[:, i], segment, axis=0)
     return value
 
 
@@ -407,7 +434,7 @@ def _check(cancel):
         raise InterruptedError("扫描已取消")
 
 
-def _fit(f, p, x, h, u, target, weights, cancel):
+def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
     """每个晶圆点按曝光时刻、狭缝权重直接进入六次样条的加权最小二乘。"""
     length = abs(f.exit-f.entry)
     k = max(7, ceil(length/4-1e-12))
@@ -434,10 +461,19 @@ def _fit(f, p, x, h, u, target, weights, cancel):
         for first in range(0, len(x), chunk):
             _check(cancel)
             sl = slice(first, first+chunk)
-            v = _evaluate(basis, u[sl])*root
-            design = np.concatenate((v, v*x[sl, None, None], v*h[sl,:,None]), axis=2)
-            design = design.reshape(-1, 3*m)
-            system += design.T @ design
+            # 同次规划的完整场仅方向不同。只缓存单块设计阵，避免大子采样常驻。
+            key = (f.entry, f.exit)
+            cached = designs.get(key) if designs is not None and len(x) <= chunk else None
+            if cached is None:
+                v = _evaluate(basis, u[sl])*root
+                design = np.concatenate((v, v*x[sl, None, None], v*h[sl,:,None]), axis=2)
+                design = design.reshape(-1, 3*m)
+                gram = design.T @ design
+                if designs is not None and len(x) <= chunk and len(designs) < 2:
+                    designs[key] = design, gram
+            else:
+                design, gram = cached
+            system += gram
             rhs += np.einsum("ij,i->j",design,(target[sl]*root[:,:,0]).ravel())
         active = np.repeat(bounds > 0, m)
         coef.ravel()[active] = np.linalg.solve(system[np.ix_(active, active)], rhs[active])
@@ -593,6 +629,7 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
     time = np.full_like(nce,np.nan)
     ma,msd,focus_ma,focus_msd = (np.full_like(x,np.nan) for _ in range(4))
     trajectory,curves,commands = [],[],[]
+    designs = {}
     slit_y = p["sag"]*(lx[...,None]/13)**2+offsets
     for i,f in enumerate(fs):
         _check(cancel)
@@ -606,7 +643,8 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
             curve,path,cmd = (planned[k][i] for k in ("curves","trajectory","commands"))
         else:
             target = deviation[i,use,None] + (optical if etc is not None else np.zeros_like(u))
-            curve,path = _fit(f,p,lx[use],dy,u,target,weights,cancel)
+            curve,path = _fit(f,p,lx[use],dy,u,target,weights,cancel,
+                              designs if use.all() else None)
             cmd = None
         trajectory.append(path)
         curves.append(curve)

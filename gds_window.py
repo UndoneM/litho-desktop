@@ -1,6 +1,6 @@
 """按窗口读取 GDS 层级。坐标均为 nm，索引存活期间请勿修改原单元。"""
 from collections import defaultdict
-from itertools import chain
+from itertools import chain, repeat
 from math import cos, isfinite, isqrt, sin
 from operator import index
 
@@ -74,10 +74,12 @@ class _Progress:
 
 class _Table:
     """Keep native objects in input order and pack four doubles per box."""
-    __slots__ = "items", "boxes", "bounds", "order", "blocks"
+    __slots__ = "items", "boxes", "bounds", "order", "blocks", "plain", "grid"
     _block = 256
 
-    def __init__(self, items, boxes, work=None):
+    def __init__(self, items, boxes, work=None, *, plain=False):
+        self.plain = plain
+        self.grid = None
         self.items = items
         n = len(items)
         # Keep the single-allocation fast path unless reporting partial boxes.
@@ -312,12 +314,13 @@ class _Transform:
         return q.transform(self.scale, self.flip, self.angle, self.point(offset))
 
 
-def _poly_box(p):
+def _poly_box(p, plain=False):
     # gdstk bounding_box can silently ignore individual NaN vertices.
     if not isfinite(p.area()):
         raise ValueError("GDS 多边形坐标非有限")
-    rep = p.repetition
-    if not rep.size:
+    # A GDSII BOUNDARY/BOX cannot carry a repetition. AREFs are
+    # handled independently in the reference tables.
+    if plain or not (rep := p.repetition).size:
         (x, y), (u, v) = p.bounding_box()
         return x, y, u, v
     q = p.copy()
@@ -335,7 +338,7 @@ def _batches(items, work, weight=1):
         work.advance(weight * len(batch))
 
 
-def _geometry(cell, scale, absolute, work=None, extra_scale=False):
+def _geometry(cell, scale, absolute, work=None, extra_scale=False, gds=False):
     groups = defaultdict(list)
     first = {}
     if not absolute:
@@ -381,8 +384,12 @@ def _geometry(cell, scale, absolute, work=None, extra_scale=False):
                     first[spec] = position
                     groups[spec] = []
                 groups[spec].append(p)
-    return [(first.get(spec, -1), spec, _Table(items, map(_poly_box, items), work))
-            for spec, items in groups.items()]
+    plain = gds and not paths
+    tables = []
+    for spec, items in groups.items():
+        boxes = map(_poly_box, items, repeat(True)) if plain else map(_poly_box, items)
+        tables.append((first.get(spec, -1), spec, _Table(items, boxes, work, plain=plain)))
+    return tables
 
 
 class _Node:
@@ -451,7 +458,7 @@ class _Node:
                                                transform.child(ref, offset), cache, half_height)
 
 
-def _build(root, work=None):
+def _build(root, work=None, gds=False):
     sensitive, height, active = {}, {}, set()
 
     def check(cell):
@@ -500,7 +507,7 @@ def _build(root, work=None):
             raise ValueError("GDS 累计倍率无效")
         extra_scale = cell in shared
         if not extra_scale:
-            shared[cell] = _geometry(cell, 1., False, work)
+            shared[cell] = _geometry(cell, 1., False, work, gds=gds)
         geometry = shared[cell]
         if sensitive[cell]:
             strokes = _geometry(cell, scale, True, work, extra_scale)
@@ -537,11 +544,11 @@ def _specs(specs):
 class WindowIndex:
     """Read-only hierarchy index. Bounds conservatively enclose rotated cells."""
 
-    def __init__(self, cell, progress=None):
+    def __init__(self, cell, progress=None, *, _from_gds=False):
         """Report monotone fractions synchronously, with 1 only on success."""
         work = _Progress(progress) if progress is not None else None
         try:
-            self._root = _build(cell, work)
+            self._root = _build(cell, work, _from_gds)
         except (TypeError, ArithmeticError, RuntimeError) as exc:
             if work and work.in_callback:
                 raise

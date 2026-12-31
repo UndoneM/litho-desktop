@@ -1,9 +1,9 @@
 """优化结果对比。仅显示主程序送入的快照，不执行优化或曝光。"""
 import math
+from typing import NamedTuple
 
 import numpy as np
-from scipy.ndimage import binary_erosion
-from PySide6.QtCore import Qt, QPointF, QRectF
+from PySide6.QtCore import Qt, QPointF, QRectF, Slot
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -27,39 +27,65 @@ _METRICS = {
 }
 
 
-def _indexed(values, colors):
-    # 物理坐标 +Y 朝上。复制至 Qt 自有内存，允许主程序复用输入缓冲区。
-    pixels = np.ascontiguousarray(values[::-1], dtype=np.uint8)
-    h, w = pixels.shape
-    image = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format_Indexed8).copy()
+def _canvas(shape, colors):
+    # 直接写入 Qt 自有缓冲区，排除每行对齐填充，物理坐标 +Y 朝上。
+    h, w = shape
+    image = QImage(w, h, QImage.Format_Indexed8)
     image.setColorTable([QColor(color).rgb() for color in colors])
-    return image
+    pixels = np.frombuffer(image.bits(), np.uint8).reshape(h, image.bytesPerLine())
+    return image, pixels[::-1, :w]
+
+
+def _coded(goal, opening, colors):
+    image, codes = _canvas(goal.shape, colors)
+    np.multiply(opening, 2, out=codes, dtype=np.uint8)
+    codes += goal
+    return image, codes
 
 
 def _heat(values, peak):
     stops = np.array([QColor(c).getRgb()[:3] for c in _RAMP])
     rgb = np.array([np.interp(np.linspace(0, 4, 256), np.arange(5), v) for v in stops.T])
     colors = [QColor(*row) for row in rgb.T.astype(int).tolist()]
-    scaled = values / (peak or 1)
-    np.clip(scaled, 0, 1, out=scaled)
-    scaled *= 255
-    return _indexed(np.rint(scaled, out=scaled), colors)
+    image, pixels = _canvas(values.shape, colors)
+    # 保持双精度及运算次序，只复用一块约 1 MiB 的临时空间。
+    rows = max(1, (1 << 17) // values.shape[1])
+    buffer = np.empty((min(rows, len(values)), values.shape[1]), dtype=float)
+    for start in range(0, len(values), rows):
+        block = values[start:start+rows]
+        scaled = buffer[:len(block)]
+        np.divide(block, peak or 1, out=scaled)
+        np.clip(scaled, 0, 1, out=scaled)
+        scaled *= 255
+        pixels[start:start+rows] = np.rint(scaled, out=scaled)
+    return image
 
 
 def _mask(goal, opening, bars=None):
-    # 移除的区域保留橙色底图，亮边仅描出本侧的实际开口。
-    codes = goal.astype(np.uint8) + 2 * opening.astype(np.uint8)
-    codes[opening & ~binary_erosion(opening)] += 2
+    image, codes = _coded(goal, opening, [
+        _DARK, "#ffad52", "#0ac8b0", "#87b7db", "#62ffe1", "#d4f0ff", "#ff66cd"])
+    # 等价于十字结构元腐蚀，图外为关闭。仅给开口的边界加 2。
+    edge = np.zeros_like(opening, order="C")
+    inside = edge[1:-1, 1:-1]
+    np.logical_and(opening[:-2, 1:-1], opening[2:, 1:-1], out=inside)
+    inside &= opening[1:-1, :-2]
+    inside &= opening[1:-1, 2:]
+    np.logical_not(edge, out=edge)
+    edge &= opening
+    codes += np.multiply(edge, 2, dtype=np.uint8)
     if bars is not None:
         codes[bars] = 6
-    return _indexed(codes, [_DARK, "#ffad52", "#0ac8b0", "#87b7db", "#62ffe1", "#d4f0ff", "#ff66cd"])
+    return image
 
 
 def _source_change(before, after):
+    if before is after:
+        return "极点权重保持不变"
+
     def weights(points):
         result = {}
-        for x, y, w in points:
-            key = (round(x, 12), round(y, 12))
+        # 批量执行与 round(np.float64, 12) 相同的舍入。
+        for key, w in zip(map(tuple, points[:, :2].round(12).tolist()), points[:, 2]):
             result[key] = result.get(key, 0.) + w
         return result
 
@@ -315,6 +341,110 @@ def _card():
     return card
 
 
+class _PreparedResult(NamedTuple):
+    pairs: dict
+    context: str
+    title: str
+    records: list
+    history: list
+    stage_note: str
+    metrics: frozenset
+
+
+def prepare_result(c, original_mask, opt_result, before_image, after_image, before_dev, after_dev):
+    """曝光线程可调用。应用启动后生成独立快照，输入在调用期间须保持稳定。
+    仅在 QImage 上绘制，返回值通过 Signal(object) 交给主线程 set_prepared。
+    """
+    goal = np.asarray(original_mask) >= .5
+    mask = np.asarray(opt_result.get("mask", original_mask)) >= .5
+    intensity = [np.asarray(a, dtype=float) for a in (before_image, after_image)]
+    response, printed = zip(_developed(before_dev), _developed(after_dev))
+    if (goal.ndim != 2 or not goal.size or goal.shape[0] != goal.shape[1]
+            or any(a.shape != goal.shape for a in (mask, *intensity, *response, *printed))):
+        raise ValueError("版图、光强和显影结果须为同尺寸方阵")
+    n = len(goal)
+    size = float(c.get("size", 256))
+    area = (size/n)**2
+    target = c.get("target", "both") if c.get("pattern") == "HV" else "both"
+    roi = {"H": np.s_[:, :n//2], "V": np.s_[:, n//2:]}.get(target, np.s_[:, :])
+    region = {"H": "水平线区 H", "V": "竖线区 V"}.get(target, "全图")
+    extent = f"视场 ±{size/2:g} nm，向右 +X，向上 +Y"
+    initial = opt_result.get("initial_source_points")
+    before = (source.samples(dict(source="custom", source_points=initial))
+              if initial is not None and len(initial) else source.samples(c))
+    points = opt_result.get("source_points")
+    after = (source.samples(dict(source="custom", source_points=points))
+             if points is not None and len(points) else before)
+    same_source = after is before
+    before = pupil_view.directions(before)
+    after = before if same_source else pupil_view.directions(after)
+    basis = pupil_view.candidate_basis(opt_result.get("source_basis"))
+    count = max(len(before), len(after))
+    candidates = ""
+    guide = "按实际坐标显示。"
+    if basis is not None:
+        candidates = f"候选 {len(basis)} · "
+        guide = f"候选 {len(basis)} 个，蓝灰底点为候选位置。"
+        if pupil_view.facet_subset(basis):
+            guide += "复眼参考环带 σ = 0.2–0.9。"
+    weight = max(before[:, 2].max(), after[:, 2].max())
+    peaks = [a.max() for a in intensity]
+    peak = max(peaks)
+    errors = [_errors(goal, binary, roi, area) for binary in printed]
+    history = opt_result.get("history") or []
+    first = opt_result.get("before") or (history[0] if history else {})
+    last = opt_result.get("after") or (history[-1] if history else {})
+    records = [{key: row.get(key, error.get(key)) for key in _METRICS}
+               for row, error in zip((first, last), errors)]
+    bars = opt_result.get("sraf")
+    if bars is None:
+        main, assist = mask, 0.
+    else:
+        bars = np.asarray(bars, dtype=bool)
+        if bars.shape != mask.shape:
+            raise ValueError("辅助条与掩模须为同尺寸方阵")
+        main = mask & ~bars
+        assist = np.count_nonzero(bars)*area
+    added = np.count_nonzero(main & ~goal)*area
+    removed = np.count_nonzero(goal & ~main)*area
+    change = _source_change(before, after)
+    source_before = _pupil(before, weight, basis, count)
+    source_after = QImage(source_before) if same_source else _pupil(after, weight, basis, count)
+    pairs = {
+        "mask": ("版图轮廓", [_mask(goal, goal), _mask(goal, main, bars)],
+                 f'<font color="#008578">■ 主图新增 {added:g} nm²</font><br>'
+                 f'<font color="#b66010">■ 主图移除 {removed:g} nm²</font><br>'
+                 f'<font color="#ae287c">■ 辅助条 {assist:g} nm²</font>',
+                 f"{extent}。振幅 ≥ 0.5 为开口，亮边为主图轮廓。粉色辅助条单独计入面积。"),
+        "image": ("空间光强", [_heat(a, peak) for a in intensity],
+                  f'0　<font color="#185789">■</font><font color="#0fabc1">■</font>'
+                  f'<font color="#5ce2cf">■</font><font color="#eabe48">■</font>　{peak:.4g}',
+                  f"{extent}。共用光强色标，峰值 {peaks[0]:.5g} → {peaks[1]:.5g}。"),
+        "error": ("显影偏差", [_coded(goal, a, [_DARK, "#649fff", "#ff7767", "#478b97"])[0]
+                             for a in printed],
+                  '<font color="#cc493c">■ 多洗</font>　<font color="#316cc9">■ 少洗</font>',
+                  f"{extent}。青灰为正确开口，深蓝为正确保留。以原始版图为目标，"
+                  f"{region}本次显影错印 {errors[0]['error_nm2']:g} → {errors[1]['error_nm2']:g} nm²。"),
+        "response": ("显影响应", [_heat(a, 1.) for a in response],
+                     "0  保留  →  1  开口", f"{extent}。显影响应越亮，开口程度越高。"),
+        "source": ("光源分布", [source_before, source_after],
+                   f"{pupil_view.legend(weight)}<br>{candidates}点亮 {len(before)} → {len(after)}"
+                   f"<br>峰值 {before[:, 2].max():.3%} → {after[:, 2].max():.3%}",
+                   f"单位瞳 σ = 1，向右 +X，向上 +Y。虚线圈 σ = 0.5。{guide}\n"
+                   f"颜色表示归一化权重，前后共用线性色标。{change}。"),
+    }
+    context = (f"{region}    ±{size/2:g} nm    焦面 {c.get('focus', 0):g} nm    "
+               f"剂量 {c.get('dose', 40):g} mJ/cm²")
+    title = "优化指标" if first or last else "显影指标"
+    fields = {*_METRICS, *_DETAILS, "stage", "round", "accepted", "method"}
+    rows = [{k: row[k] for k in fields if k in row} for row in history]
+    metrics = frozenset(k for k in _METRICS if any(_number(row, k) is not None for row in rows))
+    stages = (("smo_on", "光源"), ("opc_on", "边缘"), ("sraf_on", "辅助图形"))
+    disabled = [name for key, name in stages if c.get(key) is not None and not c[key]]
+    stage_note = "未启用阶段　" + "、".join(disabled) if disabled else ""
+    return _PreparedResult(pairs, context, title, records, rows, stage_note, metrics)
+
+
 class Comparison(QWidget):
     """主窗口中的独立结果页。c 必须描述优化前的照明与目标。"""
 
@@ -330,6 +460,7 @@ class Comparison(QWidget):
                 font-size:12px; min-height:17px; }
         """)
         self.dialog = None
+        self._zoom_key = None
         self.pairs = {}
         root = QVBoxLayout(self)
         root.setContentsMargins(9, 7, 9, 8)
@@ -432,17 +563,29 @@ class Comparison(QWidget):
         if not self.pairs:
             return
         self.keys = ["mask", "image", "response" if self.mode.currentIndex() else "error", "source"]
+        if self._zoom_key is not None and self._zoom_key not in self.keys:
+            self._close_dialog()
         for i, key in enumerate(self.keys):
             title, images, legend, detail = self.pairs[key]
+            if self.tiles[i][0].image is images[0]:
+                continue
             self.legends[i].setText(legend)
             for tile, image in zip(self.tiles[i], images):
                 tile.image = image
                 tile.setToolTip(f"{title} · 单击联动放大\n{detail}")
                 tile.update()
 
-    def _show_history(self):
+    def _close_dialog(self):
         if self.dialog is not None:
             self.dialog.close()
+
+    def hideEvent(self, event):
+        # 非模态窗口不会随父级标签或功能页切换自动关闭。
+        self._close_dialog()
+        super().hideEvent(event)
+
+    def _show_history(self):
+        self._close_dialog()
         d = QDialog(self)
         self.dialog = d
         d.setAttribute(Qt.WA_DeleteOnClose)
@@ -472,9 +615,9 @@ class Comparison(QWidget):
         d.show()
 
     def _enlarge(self, column):
-        if self.dialog is not None:
-            self.dialog.close()
-        title, images, legend, detail = self.pairs[self.keys[column]]
+        self._close_dialog()
+        self._zoom_key = self.keys[column]
+        title, images, legend, detail = self.pairs[self._zoom_key]
         d = QDialog(self)
         self.dialog = d
         d.setAttribute(Qt.WA_DeleteOnClose)
@@ -503,6 +646,7 @@ class Comparison(QWidget):
 
     def _closed(self):
         self.dialog = None
+        self._zoom_key = None
 
     def _summary(self, records):
         for key, labels in self.cells.items():
@@ -516,92 +660,22 @@ class Comparison(QWidget):
 
     def set_result(self, c, original_mask, opt_result, before_image, after_image, before_dev, after_dev):
         """更新同一次优化的全部视图。成像、显影均由主程序提供。"""
-        goal = np.asarray(original_mask) >= .5
-        mask = np.asarray(opt_result.get("mask", original_mask)) >= .5
-        intensity = [np.asarray(a, dtype=float) for a in (before_image, after_image)]
-        response, printed = zip(_developed(before_dev), _developed(after_dev))
-        if (goal.ndim != 2 or not goal.size or goal.shape[0] != goal.shape[1]
-                or any(a.shape != goal.shape for a in (mask, *intensity, *response, *printed))):
-            raise ValueError("版图、光强和显影结果须为同尺寸方阵")
-        n = len(goal)
-        size = float(c.get("size", 256))
-        area = (size/n)**2
-        target = c.get("target", "both") if c.get("pattern") == "HV" else "both"
-        roi = {"H": np.s_[:, :n//2], "V": np.s_[:, n//2:]}.get(target, np.s_[:, :])
-        region = {"H": "水平线区 H", "V": "竖线区 V"}.get(target, "全图")
-        extent = f"视场 ±{size/2:g} nm，向右 +X，向上 +Y"
-        initial = opt_result.get("initial_source_points")
-        before = (source.samples(dict(source="custom", source_points=initial))
-                  if initial is not None and len(initial) else source.samples(c))
-        points = opt_result.get("source_points")
-        after = (source.samples(dict(source="custom", source_points=points))
-                 if points is not None and len(points) else before)
-        before, after = pupil_view.directions(before), pupil_view.directions(after)
-        basis = pupil_view.candidate_basis(opt_result.get("source_basis"))
-        count = max(len(before), len(after))
-        candidates = ""
-        guide = "按实际坐标显示。"
-        if basis is not None:
-            candidates = f"候选 {len(basis)} · "
-            guide = f"候选 {len(basis)} 个，蓝灰底点为候选位置。"
-            if pupil_view.facet_subset(basis):
-                guide += "复眼参考环带 σ = 0.2–0.9。"
-        weight = max(before[:, 2].max(), after[:, 2].max())
-        peak = max(a.max() for a in intensity)
-        errors = [_errors(goal, binary, roi, area) for binary in printed]
-        history = opt_result.get("history") or []
-        first = opt_result.get("before") or (history[0] if history else {})
-        last = opt_result.get("after") or (history[-1] if history else {})
-        records = [errors[0] | first, errors[1] | last]
-        bars = opt_result.get("sraf")
-        if bars is None:
-            bars = np.zeros_like(mask)
-        else:
-            bars = np.asarray(bars, dtype=bool)
-            if bars.shape != mask.shape:
-                raise ValueError("辅助条与掩模须为同尺寸方阵")
-        main = mask & ~bars
-        added = np.count_nonzero(main & ~goal)*area
-        removed = np.count_nonzero(goal & ~main)*area
-        assist = np.count_nonzero(bars)*area
-        pairs = {
-            "mask": ("版图轮廓", [_mask(goal, goal), _mask(goal, main, bars)],
-                     f'<font color="#008578">■ 主图新增 {added:g} nm²</font><br>'
-                     f'<font color="#b66010">■ 主图移除 {removed:g} nm²</font><br>'
-                     f'<font color="#ae287c">■ 辅助条 {assist:g} nm²</font>',
-                     f"{extent}。振幅 ≥ 0.5 为开口，亮边为主图轮廓。粉色辅助条单独计入面积。"),
-            "image": ("空间光强", [_heat(a, peak) for a in intensity],
-                      f'0　<font color="#185789">■</font><font color="#0fabc1">■</font>'
-                      f'<font color="#5ce2cf">■</font><font color="#eabe48">■</font>　{peak:.4g}',
-                      f"{extent}。共用光强色标，峰值 {intensity[0].max():.5g} → {intensity[1].max():.5g}。"),
-            "error": ("显影偏差", [_indexed(goal.astype(np.uint8)+2*a.astype(np.uint8),
-                                          [_DARK, "#649fff", "#ff7767", "#478b97"]) for a in printed],
-                      '<font color="#cc493c">■ 多洗</font>　<font color="#316cc9">■ 少洗</font>',
-                      f"{extent}。青灰为正确开口，深蓝为正确保留。以原始版图为目标，"
-                      f"{region}本次显影错印 {errors[0]['error_nm2']:g} → {errors[1]['error_nm2']:g} nm²。"),
-            "response": ("显影响应", [_heat(a, 1.) for a in response],
-                         "0  保留  →  1  开口", f"{extent}。显影响应越亮，开口程度越高。"),
-            "source": ("光源分布", [_pupil(a, weight, basis, count) for a in (before, after)],
-                       f"{pupil_view.legend(weight)}<br>{candidates}点亮 {len(before)} → {len(after)}"
-                       f"<br>峰值 {before[:, 2].max():.3%} → {after[:, 2].max():.3%}",
-                       f"单位瞳 σ = 1，向右 +X，向上 +Y。虚线圈 σ = 0.5。{guide}\n"
-                       f"颜色表示归一化权重，前后共用线性色标。{_source_change(before, after)}。"),
-        }
-        if self.dialog is not None:
-            self.dialog.close()
-        self.pairs = pairs
-        self.context.setText(f"{region}    ±{size/2:g} nm    焦面 {c.get('focus', 0):g} nm    "
-                             f"剂量 {c.get('dose', 40):g} mJ/cm²")
-        self.table_title.setText("优化指标" if first or last else "显影指标")
-        self._summary(records)
-        fields = {*_METRICS, *_DETAILS, "stage", "round", "accepted", "method"}
-        self.curve.history = [{k: row[k] for k in fields if k in row} for row in history]
-        stages = (("smo_on", "光源"), ("opc_on", "边缘"), ("sraf_on", "辅助图形"))
-        disabled = [name for key, name in stages if c.get(key) is not None and not c[key]]
-        self.stage_note = "未启用阶段　" + "、".join(disabled) if disabled else ""
-        if history and not any(_number(row, self.curve.key) is not None for row in history):
+        self.set_prepared(prepare_result(c, original_mask, opt_result, before_image, after_image,
+                                         before_dev, after_dev))
+
+    @Slot(object)
+    def set_prepared(self, prepared):
+        """仅在 GUI 线程安装已完成的快照，保留当前显示模式和可用指标。"""
+        self._close_dialog()
+        self.pairs = prepared.pairs
+        self.context.setText(prepared.context)
+        self.table_title.setText(prepared.title)
+        self._summary(prepared.records)
+        self.curve.history = prepared.history
+        self.stage_note = prepared.stage_note
+        if prepared.history and self.curve.key not in prepared.metrics:
             for i in range(self.metric_box.count()):
-                if any(_number(row, self.metric_box.itemData(i)) is not None for row in history):
+                if self.metric_box.itemData(i) in prepared.metrics:
                     self.metric_box.setCurrentIndex(i)
                     break
         self._select_metric()

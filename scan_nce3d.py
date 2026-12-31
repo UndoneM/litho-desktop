@@ -12,13 +12,13 @@ _INK = "#193b52"
 _FONT = ["Microsoft YaHei", "DejaVu Sans"]
 
 
-def _sample(z, good):
+def _sample(z, good, *, dragging=False):
     """全片按场稀疏显示，另保留每场极值，含仅有少数有效点的边缘场。"""
-    if good.sum() <= 12000:
+    if not dragging and good.sum() <= 12000:
         return good
     keep = np.zeros_like(good)
-    rows = np.linspace(0, z.shape[1]-1, 11, dtype=int)
-    cols = np.linspace(0, z.shape[2]-1, 9, dtype=int)
+    rows = np.linspace(0, z.shape[1]-1, 5 if dragging else 11, dtype=int)
+    cols = np.linspace(0, z.shape[2]-1, 5 if dragging else 9, dtype=int)
     keep[:, rows[:, None], cols] = True
     for j, mask in enumerate(good):
         indices = np.flatnonzero(mask)
@@ -38,6 +38,69 @@ def _mesh(ax, x, y, z, good):
         segments.append(np.stack((xyz[a][pair], xyz[b][pair]), axis=1))
     ax.add_collection3d(Line3DCollection(np.concatenate(segments),
                         colors="#37657870", linewidths=.55), autolim=False)
+
+
+def _drag(event):
+    # 在 Axes3D 请求重绘前切换图层。松手可能发生在色条或坐标轴外。
+    axes = event.canvas.figure.axes
+    if not axes:
+        return
+    ax = axes[0]
+    layers = getattr(ax, "_nce_layers", None)
+    if layers is None:
+        return
+    dots, preview = layers
+    moving = event.name == "motion_notify_event"
+    if moving and (event.inaxes is not ax or ax.button_pressed != 1):
+        return
+    if preview.get_visible() != moving:
+        preview.set_visible(moving)
+        dots.set_visible(not moving)
+        if not moving:
+            event.canvas.draw_idle()
+
+
+def _edge(x, y, z, mask):
+    # 当前场边缘用实际片内点标记，场框不向晶圆外延伸。
+    p = np.pad(mask, 1)
+    edge = mask & ~(p[1:-1, :-2] & p[1:-1, 2:] & p[:-2, 1:-1] & p[2:, 1:-1])
+    return x[edge], y[edge], z[edge]
+
+
+def _background(event):
+    canvas = event.canvas
+    fig = canvas.figure
+    if not fig.axes or canvas.is_saving():
+        return
+    ax = fig.axes[0]
+    edge = getattr(ax, "_nce_edge", None)
+    if edge is None:
+        return
+    ax._nce_background = None
+    if not ax.button_pressed and edge.get_visible():
+        ax._nce_background = canvas.copy_from_bbox(fig.bbox)
+    ax.draw_artist(edge)
+
+
+def select_field(fig, r, i, mode):
+    """相同全片视图只更新场边界，旋转、缩放后沿用当前投影。"""
+    if not fig.axes:
+        return None
+    ax = fig.axes[0]
+    if (getattr(ax, "_nce_background", None) is None or fig.stale or
+            ax._nce_mode != (mode, fig._all_nce) or ax.button_pressed):
+        return None
+    x, y, z = (r[k][i] for k in ("x", "y", mode))
+    good = r["valid"][i] & np.isfinite(z) & (x*x + y*y <= 150**2)
+    ex, ey, ez = _edge(x, y, z, good)
+    edge = ax._nce_edge
+    edge.set_offsets(np.column_stack((ex, ey)))
+    edge.set_3d_properties(ez, "z")
+    edge.do_3d_projection()
+    fig.canvas.restore_region(ax._nce_background)
+    ax.draw_artist(edge)
+    fig.canvas.blit(fig.bbox)
+    return ax._nce_note
 
 
 def _navigate(event):
@@ -88,6 +151,8 @@ def draw(fig, r, i, mode):
         lower = max(0., lo-pad) if key == "msd" else lo-pad
         upper = hi+pad
     norm = Normalize(lower, upper)
+    fig.canvas.mpl_connect("motion_notify_event", _drag)
+    fig.canvas.mpl_connect("button_release_event", _drag)
     ax = fig.add_axes([.02, .07, .76, .85], projection="3d", proj_type="ortho",
                       computed_zorder=False)
     ax.view_init(elev=34, azim=-58)
@@ -113,13 +178,21 @@ def draw(fig, r, i, mode):
     dots = ax.scatter(x[shown], y[shown], z[shown], c=z[shown], cmap=_COLORS,
                       norm=norm, depthshade=False, marker="s", linewidths=0,
                       s=9 if local else 2.6, zorder=3)
-    if not local and good[i].any():
-        # 当前场边缘用实际片内点标记，场框不向晶圆外延伸。
-        mask = good[i]
-        p = np.pad(mask, 1)
-        edge = mask & ~(p[1:-1, :-2] & p[1:-1, 2:] & p[:-2, 1:-1] & p[2:, 1:-1])
-        ax.scatter(x[i][edge], y[i][edge], z[i][edge], facecolors="none",
-                   edgecolors=_INK, depthshade=False, linewidths=.65, s=6, zorder=4)
+    if not local:
+        if shown.sum() > 4000:
+            keep = _sample(z, good, dragging=True)
+            preview = ax.scatter(x[keep], y[keep], z[keep], c=z[keep], cmap=_COLORS,
+                                 norm=norm, depthshade=False, marker="s", linewidths=0,
+                                 s=3, zorder=3, visible=False)
+            ax._nce_layers = dots, preview
+        cache = getattr(fig, "_cache_nce", False) and fig.canvas.supports_blit
+        edge = ax.scatter(*_edge(x[i], y[i], z[i], good[i]), facecolors="none",
+                          edgecolors=_INK, depthshade=False, linewidths=.65, s=6,
+                          zorder=4, animated=cache)
+        if cache:
+            ax._nce_edge = edge
+            ax._nce_mode = mode, fig._all_nce
+            fig.canvas.mpl_connect("draw_event", _background)
     ax.set(xlim=(-width, width), ylim=(-height, height), zlim=(lower, upper))
     ax._nce_aspect = (width, height, .5*height)
     ax.set_box_aspect(ax._nce_aspect)
@@ -132,5 +205,6 @@ def draw(fig, r, i, mode):
     fig.canvas.mpl_connect("button_press_event", _navigate)
     note = "MA 以晶圆向上为正" if key == "ma" else "MSD 为加权标准差"
     sampled = f"（显示 {shown.sum():,}）" if shown.sum() < count else ""
-    return (f"{label} {lo:.5g} ～ {hi:.5g} nm · 有效 {count:,} 点{sampled} · "
+    ax._nce_note = (f"{label} {lo:.5g} ～ {hi:.5g} nm · 有效 {count:,} 点{sampled} · "
             f"{note} · Z 按当前范围放大")
+    return ax._nce_note

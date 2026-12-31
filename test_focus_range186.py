@@ -89,6 +89,8 @@ class FocusScanTests(unittest.TestCase):
         with TemporaryDirectory() as folder:
             with patch.object(main.W.QFileDialog, "getExistingDirectory", return_value=folder):
                 w.export()
+            self.assertTrue(w.file_task.wait(15000))
+            self.app.processEvents()
             out, = Path(folder).glob("Litho_*")
             for name in ("settings.json", "exposure.json"):
                 saved = project_io.load_config(out / name, config.defaults())

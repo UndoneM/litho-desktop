@@ -8,6 +8,7 @@
 """
 import math
 import operator
+from itertools import groupby, islice
 
 import numpy as np
 from scipy import ndimage
@@ -109,6 +110,11 @@ def _trace(field, threshold, rows, a, b, center, dx):
     if a < 0 or b >= field.shape[1]:
         raise _Failure("测量窗超出视野")
     z = field[rows, a:b+1]
+    return _trace_rows(z, threshold, a, center, dx, len(z))
+
+
+def _trace_rows(z, threshold, a, center, dx, samples):
+    """每 samples 行属于同一目标，仅在目标内部检查相邻截面。"""
     high = z >= threshold
     if high[:, [0, -1]].any():
         raise _Failure("开口越界或与邻线粘连")
@@ -121,7 +127,8 @@ def _trace(field, threshold, rows, a, b, center, dx):
         raise _Failure("截面存在多个开口")
     if counts.min() < 2:
         raise _Failure("开口不足两个像素")
-    if np.any((l[1:] > r[:-1]) | (r[1:] < l[:-1])):
+    left, right = l.reshape(-1, samples), r.reshape(-1, samples)
+    if np.any((left[:, 1:] > right[:, :-1]) | (right[:, 1:] < left[:, :-1])):
         raise _Failure("相邻截面不连通")
     i = np.arange(len(z))
     def cross(j, step):
@@ -163,6 +170,28 @@ def _pool(items):
 
 def _targets(c, mask, dx):
     """生成方向、沿线中心、横向中心、长度、宽度、两侧保护距离（像素）。"""
+    cache = c.get("_target_cache") if c.get("pattern") == "custom" else None
+    if cache is None:
+        yield from _iter_targets(c, mask, dx)
+        return
+    if cache.get("mask") is mask:
+        yield from cache["targets"]
+        return
+    # 仅本次扫焦持有几何信息。碎片过多时保持流式遍历。
+    source = _iter_targets(c, mask, dx)
+    targets = []
+    for target in source:
+        if len(targets) == 65536:
+            targets.clear()
+            yield target
+            yield from source
+            return
+        targets.append(target)
+        yield target
+    cache.update(mask=mask, targets=targets)
+
+
+def _iter_targets(c, mask, dx):
     n = len(mask)
     mid = (n-1)/2
     if c.get("pattern", "HV") == "custom":
@@ -276,6 +305,91 @@ def _one(target, field, ref, threshold, dx, mask):
                 ler=float(ler), lwr=float(lwr))
 
 
+def _rectangles(batch, field, ref, threshold, dx, mask):
+    """同方向、同长宽的自绘矩形。窗口被裁剪或遇到邻线时交回逐目标路径。"""
+    direction, _, _, length, width, _, _ = batch[0]
+    if direction == "H":
+        field, mask = field.T, mask.T
+        if ref is not None:
+            ref = ref.T
+    u = np.array([t[1] for t in batch])
+    v = np.array([t[2] for t in batch])
+    half = length/2-max(width/2, 2)
+    start = np.ceil(u-half).astype(np.intp)
+    samples = int(np.floor(u[0]+half))-start[0]+1
+    a = np.ceil(v-width).astype(np.intp)
+    span = int(np.floor(v[0]+width))-a[0]+1
+    if samples < 8 or a.min() < 0 or a.max()+span > len(mask):
+        return None
+    rows = start[:, None, None]+np.arange(samples)[None, :, None]
+    cols = a[:, None, None]+np.arange(span)
+    margin = (span-width)//2
+    if ((mask[rows, cols[..., :margin]] >= .5).any() or
+            (mask[rows, cols[..., -margin:]] >= .5).any()):
+        return None
+
+    def trace(z):
+        profiles = z[rows, cols].reshape(-1, span)
+        edges = _trace_rows(profiles, threshold, a.repeat(samples), v.repeat(samples),
+                            dx, samples)
+        return edges.reshape(len(batch), samples, 2)
+
+    edges = trace(field)
+    difference = edges if ref is None else edges-trace(ref)
+    # 与 _residual 相同的逐目标 float64 归约次序，保留每条线独立的拟合。
+    t = np.arange(samples) - (samples-1)/2
+    slope = (t @ difference)/(t @ t)
+    residual = difference - difference.mean(axis=1, keepdims=True) - t[:, None]*slope[:, None, :]
+    ler = 3*np.sqrt(np.mean(residual**2, axis=(1, 2)))
+    lwr = 3*np.sqrt(np.mean((residual[:, :, 1]-residual[:, :, 0])**2, axis=1))
+    cd = np.mean(edges[:, :, 1]-edges[:, :, 0], axis=1)
+    displacement = edges * [-1, 1] - width*dx/2
+    outward = displacement.max(axis=(1, 2))
+    inward = -displacement.min(axis=(1, 2))
+    return [dict(valid=True, reason="", samples=int(samples), cd=float(c),
+                 epe=float(max(out, inn)), outward=float(out), inward=float(inn),
+                 ler=float(l), lwr=float(w))
+            for c, out, inn, l, w in zip(cd, outward, inward, ler, lwr)]
+
+
+def _scalar_targets(targets, field, ref, threshold, dx, custom):
+    groups = {"H": [], "V": []}
+    for target in targets:
+        items = groups[target[0]]
+        if items and not items[-1]["valid"]:
+            continue
+        try:
+            items.append(_one(target, field, ref, threshold, dx, custom))
+        except _Failure as error:
+            items.append(_invalid(str(error)))
+    return groups
+
+
+def _measure_targets(targets, field, ref, threshold, dx, custom):
+    groups = {"H": [], "V": []}
+    args = field, ref, threshold, dx, custom
+    # 只合并连续的同规格目标，保持 _pool 的加和顺序和首个失效原因。
+    for (direction, length, width), run in groupby(targets, lambda t: (t[0], t[3], t[4])):
+        items = groups[direction]
+        limit = 1
+        if length and width >= 2:
+            limit = min(1024, max(1, 262144//(length*(2*width+1))))
+        while not items or items[-1]["valid"]:
+            batch = list(islice(run, limit))
+            if not batch:
+                break
+            if len(batch) >= 8:
+                try:
+                    measured = _rectangles(batch, *args)
+                except _Failure:
+                    measured = None
+                if measured is not None:
+                    items.extend(measured)
+                    continue
+            items.extend(_scalar_targets(batch, *args)[direction])
+    return groups
+
+
 def _target_distances(mask):
     """到最近异色目标像素中心的欧氏距离（像素）。仅依赖设计，可跨剂量复用。"""
     goal = mask >= .5
@@ -284,7 +398,7 @@ def _target_distances(mask):
     return goal, distance
 
 
-def measure(c, mask, developed, *, _bounds=None):
+def measure(c, mask, developed, *, _bounds=None, _scalar=False):
     """主体截面等权。EPE 为最大绝对边缘误差，LER/LWR 为去直线趋势的 3σ。
 
     cd 为所有截面的平均宽度，cd_min 和 cd_max 为各目标平均宽度的极值。
@@ -301,16 +415,11 @@ def measure(c, mask, developed, *, _bounds=None):
     if mask.shape != field.shape or (ref is not None and ref.shape != field.shape):
         raise ValueError("掩模和显影数据尺寸不同")
     threshold = _positive(developed.get("threshold", c.get("threshold", 12)), "显影阈值")
-    groups = {"H": [], "V": []}
     custom = mask if c.get("pattern") == "custom" else None
-    for target in _targets(c, mask, dx):
-        items = groups[target[0]]
-        if items and not items[-1]["valid"]:
-            continue
-        try:
-            items.append(_one(target, field, ref, threshold, dx, custom))
-        except _Failure as error:
-            items.append(_invalid(str(error)))
+    if custom is None or _scalar:  # 保留无几何缓存的逐目标基准路径。
+        groups = _scalar_targets(_iter_targets(c, mask, dx), field, ref, threshold, dx, custom)
+    else:
+        groups = _measure_targets(_targets(c, mask, dx), field, ref, threshold, dx, custom)
     result = {}
     for k, items in dict(groups, all=groups["H"]+groups["V"]).items():
         summary = result[k] = _pool(items)

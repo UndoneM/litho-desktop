@@ -38,6 +38,9 @@ with tempfile.TemporaryDirectory() as d:
         dest.mkdir()
         with patch.object(main.W.QFileDialog,'getExistingDirectory',return_value=str(dest)):w.export()
         assert not errors,errors
+        while w.file_task:
+            q.processEvents();time.sleep(.005);assert time.time()-start<120
+        assert not errors, errors
         folder=next(dest.iterdir())
         for file in folder.glob('*.json'):
             data=json.loads(file.read_text('utf8'))

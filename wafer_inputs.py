@@ -9,6 +9,7 @@ import numpy as np
 
 _XYZ_FORMAT = "xyz-f64le-base64"
 _XYZ_TEXT_LIMIT = 2000
+_XYZ_CACHE_LIMIT = 2_000_000
 _UNITS = {"m": 1e9, "mm": 1e6, "um": 1e3, "nm": 1}
 _COLUMNS = {"xyz": ("x", "y", "z"), "poly": ("i", "j", "c"),
             "layout": ("x", "y"), "grid": ("x", "y", "dx", "dy"),
@@ -96,9 +97,11 @@ def _csv(path, report):
     number = 0
     delimiter = None
     with path.open("rb") as stream:
-        while raw := stream.readlines(1024 * 1024):
+        while chunk := stream.read(1024 * 1024):
+            # 保持整行解码，避免为每个测点创建 bytes 后再拼接。
+            if not chunk.endswith(b"\n"):
+                chunk += stream.readline()
             report(.75 * stream.tell() / size, "读取测量数据")
-            chunk = b"".join(raw)
             try:
                 lines = chunk.decode("utf-8-sig").splitlines()
             except UnicodeDecodeError:
@@ -130,12 +133,12 @@ def _csv(path, report):
                 blocks.append(block)
     a = _real(np.concatenate(blocks) if blocks else [])
     if not header:
-        return {"data": a}
+        return {"data": a}, a
     if len(header) == 1:
-        return {header[0]: a}
+        return {header[0]: a}, a
     if len(header) != a.shape[1] or len(set(header)) != len(header):
         raise ValueError("表头重复或与数据列数不符")
-    return dict(zip(header, a.T))
+    return dict(zip(header, a.T)), a
 
 
 def _mat(path):
@@ -155,14 +158,17 @@ def _mat(path):
 
 def _read(path, mode, xy_unit="mm", z_unit="nm", report=lambda *args: None):
     path = Path(path)
+    is_mat = path.suffix.lower() == ".mat"
     try:
-        raw = _mat(path) if path.suffix.lower() == ".mat" else _csv(path, report)
+        if is_mat:
+            raw = _mat(path)
+        else:
+            raw, table = _csv(path, report)
     except InterruptedError:
         raise
     except Exception as exc:
         raise ValueError(f"无法读取 {path.name}，请检查文件格式和编码：{exc}") from exc
     report(.8, "检查字段和单位")
-    is_mat = path.suffix.lower() == ".mat"
     if is_mat and len(raw) == 1:
         name, value = next(iter(raw.items()))
         key, unit = _label(name)
@@ -202,7 +208,11 @@ def _read(path, mode, xy_unit="mm", z_unit="nm", report=lambda *args: None):
             raise ValueError("各字段应为行向量或列向量")
         if len({v.size for v in arrays}) != 1:
             raise ValueError("各字段的测点数不同")
-        a = np.column_stack([v.ravel() for v in arrays])
+        # CSV 已按表头顺序验证并拼接，通常无需再次复制所有列。
+        if not is_mat and len(cols) > 1 and tuple(values) == cols:
+            a = table
+        else:
+            a = np.column_stack([v.ravel() for v in arrays])
     else:
         candidates = [mode, "data"]
         if mode == "matrix":
@@ -280,12 +290,28 @@ def _xyz_lines(value):
         yield line
 
 
+_last_xyz = None
+
+
+def _decoded_xyz(data, count):
+    # 单项缓存直接比较不可变字符串，避免首次查询为大字符串计算哈希。
+    global _last_xyz
+    cached = _last_xyz
+    if cached is not None and cached[0] == data:
+        return cached[1]
+    raw = base64.b64decode(data, validate=True)
+    _real(np.frombuffer(raw, dtype="<f8").reshape(count, 3))
+    if count <= _XYZ_CACHE_LIMIT:
+        _last_xyz = data, raw
+    return raw
+
+
 def xyz_array(value):
     """解包为 n×3 float64，单位依次为 mm、mm、nm。"""
     if isinstance(value, dict):
         count = xyz_count(value)
-        raw = base64.b64decode(value["data"], validate=True)
-        return _real(np.frombuffer(raw, dtype="<f8").reshape(count, 3))
+        raw = _decoded_xyz(value["data"], count)
+        return np.frombuffer(raw, dtype="<f8").reshape(count, 3)
     if not isinstance(value, str):
         raise ValueError("需要 XYZ 文本或紧凑数据")
     rows = [re.split(r"\s*[,，]\s*|\s+", line) for line in _xyz_lines(value)]

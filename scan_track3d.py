@@ -87,8 +87,9 @@ def draw(fig, r, i, mode):
                                      linestyles=style, alpha=alpha, label=label,
                                      zorder=order)
             ax.add_collection3d(lines, autolim=False)
+            return lines
 
-    layer(scans, "扫描", "#007e83", 1.1, "-", .48 if rs else .8, 2)
+    background = layer(scans, "扫描", "#007e83", 1.1, "-", .48 if rs else .8, 2)
     layer(projections, "转场 XY 投影", "#cb792f", 1., "--", .78, 1)
     layer(settles, "稳定示意", "#657794", 1.7, "--", .9, 3)
     ax.plot(*current.T, color="#3155ce", lw=2.6, label=f"第 {i+1} 场", zorder=4)
@@ -110,10 +111,12 @@ def draw(fig, r, i, mode):
     ax.tick_params(labelsize=8, colors=_INK, pad=1)
     stage = "掩模台 RS" if rs else "晶圆台 WS"
     scope = "当前场" if local else "全程"
-    fig.suptitle(f"{stage}  ·  {scope}    |    第 {i+1} 场  −Z 峰谷差 {np.ptp(current[:, 2]):.4g} nm",
-                 y=.98, fontfamily=_FONT, fontsize=11, color=_INK)
+    def title(index, path):
+        return f"{stage}  ·  {scope}    |    第 {index+1} 场  −Z 峰谷差 {np.ptp(path[:, 2]):.4g} nm"
+
+    heading = fig.suptitle(title(i, current), y=.98, fontfamily=_FONT, fontsize=11, color=_INK)
     columns = 3 if fig.get_figwidth() < 6.7 and len(ax.collections) > 1 else 6
-    fig.legend(loc="lower center", ncol=columns, frameon=False, labelcolor=_INK,
+    legend = fig.legend(loc="lower center", ncol=columns, frameon=False, labelcolor=_INK,
                prop={"family": _FONT, "size": 9}, columnspacing=1.1, handlelength=1.7)
     notes = [f"{stage} · 高度 = −z_{'rs' if rs else 'ws'}（nm）"]
     if not local and len(r["fields"]) > 1:
@@ -121,4 +124,24 @@ def draw(fig, r, i, mode):
     if settles:
         notes.append("稳定段 Z 按入场值示意")
     notes.append("双击复位")
-    return " · ".join(notes)
+    note = " · ".join(notes)
+    if background is not None:
+        # 全程坐标范围和转场与场号无关。复用原始节点，保持扫描顺序及当前视角。
+        paths = scans[:i] + [current] + scans[i:]
+        line, start, end = ax.lines
+        label = legend.get_texts()[-3]
+
+        def select(index):
+            path = paths[index]
+            background.set_segments(paths[:index] + paths[index+1:])
+            line.set_data_3d(*path.T)
+            start.set_data_3d(*path[:1].T)
+            end.set_data_3d(*path[-1:].T)
+            line.set_label(f"第 {index+1} 场")
+            label.set_text(line.get_label())
+            heading.set_text(title(index, path))
+            return note
+
+        ax._track_mode = mode
+        ax._track_select = select
+    return note

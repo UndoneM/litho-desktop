@@ -1,39 +1,63 @@
 """衍射级次与实际曝光掩模的二维频谱。"""
 import numpy as np
-from scipy import fft
 from PySide6 import QtWidgets as Q
 from PySide6.QtCore import Qt, QRectF, QPointF, Signal
 from PySide6.QtGui import QFontDatabase, QColor, QImage, QPainter, QPen
 
 import optics
+from all_orders_ui import AllOrders
 
 
 class Spectrum:
     """数组 [fy, fx]，正指数分析。出瞳功率与 Optics 的平均像强同标度。"""
 
-    def __init__(self, c, mask):
-        op = self.op = optics.Optics(c, mask)
-        a = np.asarray(mask, dtype=complex)
-        if c.get("mask3d_on", True):
-            a = optics._shadow(a, c, op.size / op.n)
-        # Optics 只保留可能通光的区间，全谱另算以便查看截止外的能量。
-        self.power = fft.fftshift(np.abs(fft.ifft2(a)) ** 2)
+    def __init__(self, c, mask, progress=None, cancel=None):
+        op = self.op = optics.Optics(c, mask, cancel=cancel, collect_power=True)
+        self.power = op.full_power
+        del op.full_power
         self.total = self.power.sum()
         self.profiles = tuple(self.power.sum(axis=k) for k in (0, 1))
         self.h = len(op.freq) // 2
         self.center = op.n // 2
         self.incident = np.abs(op.spec) ** 2
         self.average = np.zeros_like(self.incident)
-        for x, y, weight in op.beams:
-            self.average += weight * self.transmit(x, y)
+        self.offsets = op.freq / op.F
+        beams = op.beams
+        weights = beams[:, 2]
+        if weights.min() <= weights.max()*np.finfo(float).eps:
+            beams = beams[np.argsort(weights, kind="stable")]
+        for k, (x, y, weight) in enumerate(beams):
+            op._check()
+            self._accumulate(self.average, x, y, weight)
+            if progress is not None and (k % max(1, len(op.beams)//150) == 0 or k+1==len(op.beams)):
+                progress((k+1)/len(op.beams), f"计算通光频谱 · 照明点 {k+1}/{len(op.beams)}")
+        op.cancel = None
+
+    def _accumulate(self, result, sx, sy, weight):
+        op = self.op
+        # Bound the temporary mesh to the actual pupil and keep work cancellable.
+        x, y = sx+self.offsets, sy+self.offsets
+        start, end = np.searchsorted(x, (-1-3e-12, 1+3e-12))
+        lo, hi = np.searchsorted(y, (-1-3e-12, 1+3e-12))
+        if start >= end:
+            return
+        cols = slice(start, end)
+        xx = x[cols]
+        for row in range(lo, hi, 128):
+            op._check()
+            rows = slice(row, min(row+128, hi))
+            yy = y[rows, None]
+            inside = yy**2 + xx**2 <= 1+3e-12
+            if op.pupil is None:
+                amp = 1-(1-op.edge)*np.minimum(1, xx**2+yy**2)
+                result[rows, cols] += np.where(inside, weight*(self.incident[rows,cols]*amp**2/op.clear), 0.)
+            else:
+                r,k = np.nonzero(inside)
+                result[row+r,start+k] += weight*(self.incident[row+r,start+k]*op._amp(xx[k],y[row+r])**2/op.clear)
 
     def transmit(self, sx, sy):
-        op = self.op
-        u = op.freq / op.F
-        x, y = sx + u, sy + u
-        r, k = np.nonzero(y[:, None] ** 2 + x ** 2 <= 1 + 3e-12)
         result = np.zeros_like(self.incident)
-        result[r, k] = self.incident[r, k] * op._amp(x[k], y[r]) ** 2 / op.clear
+        self._accumulate(result,sx,sy,1.)
         return result
 
     def bands(self, power, axis, pitch):
@@ -127,7 +151,7 @@ class Plot(Q.QWidget):
                 values = np.maximum.reduceat(values, np.arange(0, len(values), 2), axis=0)
                 values = np.maximum.reduceat(values, np.arange(0, len(values.T), 2), axis=1)
                 self.block *= 2
-            self.image = _heat(values, self.peak)
+            self.image = _heat(values[::-1], self.peak)
         self.update()
 
     def geometry_units(self):
@@ -142,7 +166,7 @@ class Plot(Q.QWidget):
     def mouseMoveEvent(self, event):
         origin, scale, extent = self.geometry_units()
         pos = (event.position() - origin) / scale
-        x, y = pos.x(), pos.y()
+        x, y = pos.x(), -pos.y()
         if self.pupil:
             if event.buttons() & Qt.LeftButton:
                 self.probe.emit(x, y)
@@ -167,7 +191,7 @@ class Plot(Q.QWidget):
         half = extent * scale
         p.translate(origin)
         step = scale / d.op.F
-        shift = QPointF(*self.source) * scale
+        shift = QPointF(self.source[0], -self.source[1]) * scale
         center = QPointF() if self.pupil else -shift
         p.setRenderHint(QPainter.Antialiasing)
         if self.pupil:
@@ -177,7 +201,7 @@ class Plot(Q.QWidget):
         else:
             edge = -(d.center + .5 if self.full else d.h + .5) * step
             side = self.image.width() * self.block * step
-            p.drawImage(QRectF(edge, edge, side, side), self.image)
+            p.drawImage(QRectF(edge, -edge-side, side, side), self.image)
         p.setPen(QPen(QColor("#84a6b8"), 1, Qt.DashLine))
         p.drawLine(QPointF(-half, 0), QPointF(half, 0))
         p.drawLine(QPointF(0, -half), QPointF(0, half))
@@ -191,14 +215,14 @@ class Plot(Q.QWidget):
                 continue
             tick = s*scale if self.pupil else val*d.op.size*step
             p.drawText(QRectF(tick-31, half+3, 62, 20), Qt.AlignCenter, f"{val:.4g}")
-            p.drawText(QRectF(-half-66, tick-10, 62, 20), Qt.AlignRight | Qt.AlignVCenter, f"{val:.4g}")
+            p.drawText(QRectF(-half-66, -tick-10, 62, 20), Qt.AlignRight | Qt.AlignVCenter, f"{val:.4g}")
         p.drawText(QPointF(half+4, -4), "X")
-        p.drawText(QPointF(5, half+15), "Y")
+        p.drawText(QPointF(5, -half-4), "+Y")
         if not self.pupil:
             return
         # 标示理想位置，功率只取离散谱，不在此插值。
         p.setPen(QPen(QColor("#7497ad"), 1, Qt.DotLine))
-        direction = QPointF(0, 1) if self.axis else QPointF(1, 0)
+        direction = QPointF(0, -1) if self.axis else QPointF(1, 0)
         p.drawLine(shift - direction*(half + self.source[self.axis]*scale),
                        shift + direction*(half - self.source[self.axis]*scale))
         for m, label in zip(ORDERS, NAMES):
@@ -217,11 +241,11 @@ class Plot(Q.QWidget):
 
 
 class OrdersDialog(Q.QDialog):
-    def __init__(self, parent, c, mask):
+    def __init__(self, parent, c, mask, data=None):
         super().__init__(parent)
         if Q.QApplication.platformName() == "offscreen" and "Microsoft YaHei UI" not in QFontDatabase.families():
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
-        self.data = d = Spectrum(c, mask)
+        self.data = d = data if data is not None else Spectrum(c, mask)
         op = d.op
         self.setWindowTitle("计算光刻工具 · 衍射级次与瞳面通光分析")
         self.setObjectName("orders")
@@ -236,6 +260,19 @@ class OrdersDialog(Q.QDialog):
         top.addWidget(_label(f"NA  {op.na:g}     λ  {c.get('wavelength', 13.5):g} nm     "
                              f"截止  {op.F/op.size:.6g} (1/nm)     Δf  {1/op.size:.6g} (1/nm)     "
                              f"FFT  {op.n} × {op.n}", "metric"))
+        self.tabs = Q.QTabWidget()
+        self.tabs.setStyleSheet("""
+            QTabWidget::pane{border:0}
+            QTabBar::tab{background:#dceaf0;padding:8px 17px;color:#33536b}
+            QTabBar::tab:selected{background:#0b726f;color:white;font-weight:bold}
+        """)
+        root.addWidget(self.tabs, 1)
+        single = Q.QWidget()
+        self.tabs.addTab(single, "单照明点与频谱")
+        self.all_orders = AllOrders(d, self.tabs)
+        self.tabs.addTab(self.all_orders, "全照明点 · 入瞳与出瞳")
+        root = Q.QVBoxLayout(single)
+        root.setContentsMargins(3, 6, 3, 3)
         controls = Q.QHBoxLayout()
         root.addLayout(controls)
         self.beam = Q.QComboBox()
@@ -269,7 +306,7 @@ class OrdersDialog(Q.QDialog):
         right.addWidget(self.map, 1)
         self.scale_info = _label()
         right.addWidget(self.scale_info)
-        right.addWidget(_label("橙圈为当前点通带，圆心 −σ NA / λ。两图均为 +Y 向下。"))
+        right.addWidget(_label("橙圈为当前点通带，圆心 −σ NA / λ。两图均为 +Y 向上。"))
         bottom = _card(root)
         self.summary = _label("", "metric")
         bottom.addWidget(self.summary)
@@ -306,6 +343,21 @@ class OrdersDialog(Q.QDialog):
         self.pitch.valueChanged.connect(self.refresh)
         self.mode.currentIndexChanged.connect(self.refresh)
         self.beam.setCurrentIndex(1)
+        self.all_orders.set_reference(self.axis.currentIndex(), self.pitch.value())
+        self.tabs.currentChanged.connect(self._switch_view)
+
+    def _switch_view(self, index):
+        panel = self.all_orders
+        if index == 1:
+            panel.set_reference(self.axis.currentIndex(), self.pitch.value())
+            panel.activate()
+        else:
+            self.axis.setCurrentIndex(panel.axis.currentIndex())
+            self.pitch.setValue(panel.pitch.value())
+
+    def done(self,code):
+        self.all_orders.shutdown()
+        super().done(code)
 
     def choose(self, index):
         if index:
@@ -366,9 +418,11 @@ class OrdersDialog(Q.QDialog):
 _windows = set()
 
 
-def show_orders(parent, c, mask):
+def show_orders(parent, c, mask, *, data=None, combined=False):
     """非模态查看曝光快照。关闭时释放频谱缓存。"""
-    window = OrdersDialog(parent, c, mask)
+    window = OrdersDialog(parent, c, mask, data)
+    if combined:
+        window.tabs.setCurrentIndex(1)
     window.setAttribute(Qt.WA_DeleteOnClose)
     _windows.add(window)
     window.destroyed.connect(lambda: _windows.discard(window))

@@ -1,6 +1,5 @@
 """全片曝光结果。保存规划和离焦步长设置，曝光数据随窗口释放。"""
 import csv
-from copy import deepcopy
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -12,6 +11,8 @@ from PySide6.QtCore import Qt, QThread, Signal, QRectF, QPointF
 from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QImage
 
 import scan
+
+from config import snapshot
 
 
 def _exposure_inputs(c, p, step):
@@ -233,20 +234,39 @@ class Map(Q.QWidget):
         self.setMinimumSize(200 if detail else 320, 240)
         self.setCursor(Qt.PointingHandCursor)
 
-    def render_data(self, data, key, average):
-        self.data = data
+    def render_data(self, data, key, average, shared=None):
+        if self.data is not data:
+            self.data = data
+            self._layers = {}
+            self._geometry = None
+            self._current = None
+        layer = (key, average and not self.detail)
+        if layer == self._current:
+            return
+        if layer not in self._layers:
+            # 仅缓存当前曝光快照的显示图层。逐点地图与场内图共用只读场图。
+            if shared is not None and shared.data is data and shared._current == layer:
+                self._layers[layer] = shared._layers[layer]
+            else:
+                self._layers[layer] = self._build_layer(data, *layer)
+        self.images, self.low, self.high = self._layers[layer]
+        self._current = layer
+        self.update()
+
+    @staticmethod
+    def _build_layer(data, key, average):
         values = data.values(key)
-        if average and not self.detail:
+        if average:
             count = np.isfinite(values).sum(axis=(1, 2), keepdims=True)
             values = np.nansum(values, axis=(1, 2), keepdims=True) / np.where(count, count, np.nan)
         valid = np.isfinite(values)
-        self.images = []
-        self.low = self.high = np.nan
+        images = []
+        low = high = np.nan
         if valid.any():
-            self.low, self.high = values[valid].min(), values[valid].max()
+            low, high = values[valid].min(), values[valid].max()
         scale = np.full(values.shape, 127.)
-        if self.high > self.low:
-            scale[valid] = 255*(values[valid]-self.low)/(self.high-self.low)
+        if high > low:
+            scale[valid] = 255*(values[valid]-low)/(high-low)
         rgba = LUT[scale.astype(np.uint8)]
         rgba[~valid] = QColor(MISSING).getRgb()
         if values.shape[1:] == data.inside.shape[1:]:
@@ -254,8 +274,8 @@ class Map(Q.QWidget):
         for a in rgba:
             pixels = np.ascontiguousarray(a[::-1])
             h, w = pixels.shape[:2]
-            self.images.append(QImage(pixels.data, w, h, 4*w, QImage.Format_RGBA8888).copy())
-        self.update()
+            images.append(QImage(pixels.data, w, h, 4*w, QImage.Format_RGBA8888).copy())
+        return images, low, high
 
     def bounds(self):
         if self.detail:
@@ -266,20 +286,38 @@ class Map(Q.QWidget):
         return QRectF((self.width()-w)/2, (self.height()-h-(0 if self.detail else 54))/2, w, h)
 
     def field_rect(self, i):
-        box = self.bounds()
+        return self.bounds() if self.detail else self._field_rects()[i]
+
+    def _field_rects(self):
+        size = self.size()
+        if self._geometry != size:
+            box = self.bounds()
+            s = box.width()/300
+            x, y = box.center().x(), box.center().y()
+            self._rects = [QRectF(x+(f.x-13)*s, y-(f.y+16.5)*s, 26*s, 33*s)
+                           for f in self.data.fields]
+            self._geometry = size
+        return self._rects
+
+    def select_index(self, idx):
+        old = self.index
+        self.index = idx
         if self.detail:
-            return box
-        f = self.data.fields[i]
-        s = box.width()/300
-        return QRectF(box.center().x()+(f.x-13)*s, box.center().y()-(f.y+16.5)*s, 26*s, 33*s)
+            if old != idx:
+                self.update()
+        elif old[0] != idx[0]:
+            for i in (old[0], idx[0]):
+                if i < len(self.images):
+                    self.update(self.field_rect(i).adjusted(-2, -2, 2, 2).toAlignedRect())
 
     def mousePressEvent(self, event):
         if self.data is None or event.button() != Qt.LeftButton:
             return
         pt = event.position()
+        rects = self._field_rects() if not self.detail else None
         indices = [self.index[0]] if self.detail else reversed(range(len(self.images)))
         for i in indices:
-            rect = self.field_rect(i)
+            rect = self.bounds() if self.detail else rects[i]
             if rect.contains(pt):
                 f = self.data.fields[i]
                 x = f.x + 26*(pt.x()-rect.center().x())/rect.width()
@@ -311,8 +349,11 @@ class Map(Q.QWidget):
                 p.setClipPath(path)
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor("#ffffff"), .7))
-            for j in ([i] if self.detail else range(len(self.images))):
-                rect = self.field_rect(j)
+            dirty = QRectF(event.rect()).adjusted(-2, -2, 2, 2)
+            fields = [(i, box)] if self.detail else enumerate(self._field_rects())
+            for j, rect in fields:
+                if not dirty.intersects(rect):
+                    continue
                 p.drawImage(rect, self.images[j])
                 p.drawRect(rect)
             rect = self.field_rect(i)
@@ -366,7 +407,7 @@ class Editor(Q.QDialog):
         self.log = None
         self.planned = None
         self.embedded = False
-        self.base = deepcopy(c)
+        self.base = snapshot(c)
         self.result_config = self.job = self.data = None
         self.map_config = self.map_inputs = None
         self.stale = False
@@ -551,7 +592,8 @@ class Editor(Q.QDialog):
             self.request_plan.emit()
             return
         import scan_ui
-        config = scan_ui.edit(self, self.config())
+        # 规划编辑器在入口自行取得独立快照。
+        config = scan_ui.edit(self, self._with_step())
         if config is not None:
             self.base = config
             self.settings_changed()
@@ -619,10 +661,12 @@ class Editor(Q.QDialog):
                              f"    ·    焦面 {self.base.get('focus', 0):g} nm")
         self.controls()
 
+    def _with_step(self):
+        params = dict(self.base.get("scan12c", {}), focus_step=self.step.value())
+        return dict(self.base, scan12c=params)
+
     def config(self):
-        c = deepcopy(self.base)
-        c.setdefault("scan12c", {})["focus_step"] = self.step.value()
-        return c
+        return snapshot(self._with_step())
 
     def controls(self):
         idle = self.job is None
@@ -659,12 +703,17 @@ class Editor(Q.QDialog):
             config = self.map_config
             code = self.data.scheme_code
         else:
-            config = self.config()
+            current = self._with_step()
             try:
-                params = scan.options(config)
+                params = scan.options(current)
             except ValueError as exc:
                 self.status.setText(str(exc))
                 return
+            config = snapshot(current)
+            # options 会规范化部分标量，透传的嵌套值须指向任务快照。
+            for key, value in current["scan12c"].items():
+                if params.get(key) is value:
+                    params[key] = config["scan12c"][key]
             code = params["scheme"]
         self.progress.setValue(0)
         self.job = Exposure(self, config)
@@ -763,14 +812,8 @@ class Editor(Q.QDialog):
     def refresh_wafer(self):
         if self.data is None:
             return
-        if self.view.currentIndex():
-            self.wafer.render_data(self.data, self.metric_box.currentData(), True)
-        else:
-            # 两张逐点地图共用同一组只读场图，切换场均值时也无需重建场内图。
-            self.wafer.data = self.data
-            self.wafer.images = self.detail.images
-            self.wafer.low, self.wafer.high = self.detail.low, self.detail.high
-            self.wafer.update()
+        self.wafer.render_data(self.data, self.metric_box.currentData(),
+                               bool(self.view.currentIndex()), shared=self.detail)
 
     def refresh(self):
         if self.data is None:
@@ -790,8 +833,7 @@ class Editor(Q.QDialog):
         self.field.setCurrentIndex(i)
         self.field.blockSignals(False)
         for widget in (self.wafer, self.detail):
-            widget.index = idx
-            widget.update()
+            widget.select_index(idx)
         plan = self.data.plan
         self.position.setText(f"第 {i+1} 场   /   行 {idx[1]+1}   列 {idx[2]+1}\n"
                               f"X {plan['x'][idx]:.3f}    Y {plan['y'][idx]:.3f} mm")

@@ -1,5 +1,6 @@
 """几何扫描编辑器。结果只用于预览和导出，接受时仅写入参数。"""
 from copy import deepcopy
+from config import snapshot
 import csv
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -209,7 +210,7 @@ class Editor(Q.QDialog):
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
         self.resize(1260, 820)
         self.log = None
-        self.base = deepcopy(c)
+        self.base = snapshot(c)
         self.result_config = self.result = None
         saved = self.base.get("scan12c", {})
         self.params = scan.DEFAULTS | saved
@@ -308,12 +309,12 @@ class Editor(Q.QDialog):
             box.currentIndexChanged.connect(self.schedule_draw)
             bar.addWidget(box)
         self.all_nce = Q.QCheckBox("全片全部点")
-        self.all_nce.setToolTip("显示所有有效规划点。关闭时按场抽样并保留每场极值，拖动更流畅。")
+        self.all_nce.setToolTip("显示所有有效规划点。拖动时按场抽样并保留极值，松手恢复。")
         self.all_nce.toggled.connect(self.schedule_draw)
         bar.addWidget(self.all_nce)
         self.view_hint = _label("拖动旋转 · 滚轮缩放")
         bar.addWidget(self.view_hint)
-        self.reset_view = _button(bar, "重置视角", self.draw)
+        self.reset_view = _button(bar, "重置视角", self._reset_view)
         bar.addStretch()
         self.field = Q.QSpinBox()
         self.field.setRange(1, 1)
@@ -323,6 +324,8 @@ class Editor(Q.QDialog):
         self.canvas = FigureCanvasQTAgg(Figure(figsize=(7, 5)))
         self.canvas.figure.subplots_adjust(left=.09, right=.9, bottom=.14, top=.88, wspace=.46, hspace=.55)
         self.canvas.setMinimumSize(380, 280)
+        self._pick_ready = False
+        self.canvas.mpl_connect("draw_event", self._canvas_drawn)
         self.canvas.mpl_connect("button_press_event", self.pick)
         right.addWidget(self.canvas, 1)
         self.detail = _label("")
@@ -572,6 +575,9 @@ class Editor(Q.QDialog):
         self.matrix_info.setText(f"{self._matrix_source}\n{state} · 适用③④⑤，变形镜仅⑤")
         self._update_imported()
         self.redraw.stop()
+        self._point_artists = None
+        self._trajectory_axes = None
+        self._last_field = None
         self.overviews.clear()
         self.result = self.surface_preview = None
         self.summary.setText("参数已变更，请重新计算。")
@@ -582,8 +588,13 @@ class Editor(Q.QDialog):
         self.canvas.setVisible(False)
 
     def config(self):
-        c = deepcopy({key: val for key, val in self.base.items() if key != "scan12c"})
-        p = c["scan12c"] = deepcopy(self.params)
+        c = snapshot({key: val for key, val in self.base.items() if key != "scan12c"})
+        c["scan12c"] = self.scan_params()
+        return c
+
+    def scan_params(self):
+        """只复制扫描参数，返回可独立修改的 scan12c 字典。"""
+        p = deepcopy(self.params)
         for key, w in self.inputs.items():
             if key == "xyz" and self.large_xyz:
                 continue
@@ -593,7 +604,7 @@ class Editor(Q.QDialog):
                 p[key] = w.toPlainText()
             else:
                 p[key] = w.value()
-        return c
+        return p
 
     def clear_grid(self):
         self.params.pop("grid", None)
@@ -735,6 +746,9 @@ class Editor(Q.QDialog):
 
     def _show_plan(self, r, preview):
         self.result, self.surface_preview = r, preview
+        self._point_artists = None
+        self._trajectory_axes = None
+        self._last_field = None
         self.overviews.clear()
         transfer = sum(f.transfer for f in r["fields"])
         limited = sum(f.limited for f in r["fields"])
@@ -799,7 +813,18 @@ class Editor(Q.QDialog):
         self.field.setEnabled(tab != 3)
         self.schedule_draw()
 
+    def _reset_view(self):
+        # 切场定时器尚未触发时也必须重建默认视角。
+        self._last_field = None
+        self.draw()
+
+    def _canvas_drawn(self, event):
+        # 切换期间旧画布可能因窗口调整先重绘一次。
+        if not self.redraw.isActive():
+            self._pick_ready = True
+
     def schedule_draw(self):
+        self._pick_ready = False
         if self.result is not None:
             self.redraw.start(45)
 
@@ -820,11 +845,19 @@ class Editor(Q.QDialog):
 
     def pick(self, event):
         r = self.result
-        if r is None or self.redraw.isActive() or self._is_3d():
+        if r is None or self._is_3d():
             return
-        if event.inaxes is None or event.button != 1 or event.xdata is None:
+        # 屏幕点击须等待新坐标绘制完成。直接传入数据坐标时无需等 Qt 刷新。
+        if not self._pick_ready and (self.redraw.isActive() or hasattr(event, "x")):
+            return
+        if event.inaxes is None or event.button != 1 or event.xdata is None or event.ydata is None:
             return
         x, y = event.xdata, event.ydata
+        if hasattr(event, "x"):
+            # 快速切场会复用坐标轴，丢弃切换前按旧变换生成的事件。
+            px, py = event.inaxes.transData.transform((x, y))
+            if abs(px-event.x) > 1 or abs(py-event.y) > 1:
+                return
         tab = self.tabs.currentIndex()
         if event.inaxes == self.canvas.figure.axes[0] and tab in (0, 2, 4):
             for i, f in enumerate(r["fields"]):
@@ -838,7 +871,8 @@ class Editor(Q.QDialog):
                 d = (r["x"][i]-x)**2+(r["y"][i]-y)**2
                 d[~r["valid"][i]] = np.inf
                 self.point = np.unravel_index(d.argmin(), d.shape)
-                self.schedule_draw()
+                # 仅移动光标，不改变坐标，连续点击取最后一点。
+                self.redraw.start(45)
 
     def draw(self):
         self.redraw.stop()
@@ -849,9 +883,37 @@ class Editor(Q.QDialog):
         i = self.field.value()-1
         f = r["fields"][i]
         fig = self.canvas.figure
-        fig.clear()
         prefix = (f"第 {i+1} 场  {'↑' if f.sign > 0 else '↓'}    中心 ({f.x:g}, {f.y:g}) mm    "
                   f"扫描 {f.start:.2f} – {f.end:.2f} ms\n")
+        if self._is_3d() and self._last_field not in (None, i) and fig.axes:
+            ax = fig.axes[0]
+            detail = None
+            if tab == 0 and hasattr(ax, "_nce_edge"):
+                import scan_nce3d
+                fig._all_nce = self.all_nce.isChecked()
+                detail = scan_nce3d.select_field(fig, r, i, self.nce_box.currentData())
+            elif tab == 2 and getattr(ax, "_track_mode", None) == self.track_box.currentData():
+                detail = ax._track_select(i)
+                self.canvas.draw_idle()
+            if detail is not None:
+                self._last_field = i
+                self.detail.setText(prefix+detail)
+                return
+        if (tab == 0 and not self._is_3d() and self._point_artists is not None
+                and self._point_artists[0] == self.metric_box.currentData()):
+            detail = self._update_points(r, i)
+            self._last_field = i
+            self.detail.setText(prefix+detail)
+            self.canvas.draw_idle()
+            return
+        self._last_field = i
+        if tab == 2 and not self._is_3d() and self._trajectory_axes is not None:
+            self.detail.setText(prefix+self._update_trajectory(r, i))
+            self.canvas.draw_idle()
+            return
+        self._point_artists = None
+        self._trajectory_axes = None
+        fig.clear()
         if tab == 2 and self._is_3d():
             import scan_track3d
             detail = scan_track3d.draw(fig, r, i, self.track_box.currentData())
@@ -859,6 +921,7 @@ class Editor(Q.QDialog):
             import scan_nce3d
             self.all_nce.setEnabled(not self.nce_box.currentData().endswith("_field"))
             fig._all_nce = self.all_nce.isChecked()
+            fig._cache_nce = True
             detail = scan_nce3d.draw(fig, r, i, self.nce_box.currentData())
         elif tab in (0, 1):
             detail = self._points(fig, r, i, tab)
@@ -892,7 +955,7 @@ class Editor(Q.QDialog):
     def _wafer(ax, f):
         ax.set(xlim=(-170, 170), ylim=(-173, 173), aspect="equal", xlabel="X / mm", ylabel="Y / mm")
         ax.add_patch(Circle((0, 0), 150, fill=False, edgecolor=INK, lw=1))
-        ax.add_patch(Rectangle((f.x-13, f.y-16.5), 26, 33, fill=False, ec=GOLD, lw=2, zorder=5))
+        return ax.add_patch(Rectangle((f.x-13, f.y-16.5), 26, 33, fill=False, ec=GOLD, lw=2, zorder=5))
 
     def _points(self, fig, r, i, tab):
         f = r["fields"][i]
@@ -905,7 +968,7 @@ class Editor(Q.QDialog):
         colors = dict(cmap="RdBu_r" if signed else "viridis",
                       vmin=-upper if signed else 0, vmax=upper)
         if tab == 0:
-            self._wafer(left, f)
+            frame = self._wafer(left, f)
             left.set_title("全片 " + self.metric_box.currentText() + "  / nm")
             # 缓存全片概览，避免每次选点重绘十万个散点。场内图仍逐点显示。
             if key not in self.overviews:
@@ -927,7 +990,7 @@ class Editor(Q.QDialog):
         local.set_facecolor("#ecf2f6")
         local.add_patch(Circle((0, 0), 150, fc="white", ec="#9eafbe", lw=.8))
         xx, yy = r["x"][i], r["y"][i]
-        local.scatter(xx, yy, s=9, c="#c6d6e0", linewidths=0)
+        samples = local.scatter(xx, yy, s=9, c="#c6d6e0", linewidths=0)
         use = good[i]
         dots = local.scatter(xx[use], yy[use], c=vals[i][use], s=min(65, 1100/len(xx)),
                              marker="s", linewidths=0, **colors)
@@ -935,9 +998,12 @@ class Editor(Q.QDialog):
             fig.colorbar(dots, ax=local, shrink=.72, pad=.04)
         j, k = self.point
         idx = i, j, k
+        cursor = local.scatter(xx[j, k], yy[j, k], s=120, facecolors="none", edgecolors=GOLD,
+                               lw=2, visible=bool(r["valid"][idx]))
+        if tab == 0:
+            self._point_artists = key, frame, samples, dots, cursor
         if not r["valid"][idx]:
             return "当前场没有片内采样点，请切换场。"
-        local.scatter(xx[j, k], yy[j, k], s=120, facecolors="none", edgecolors=GOLD, lw=2)
         tip = "点击全片选场，点击场内选点。"
         if tab == 1 and self.section_box.currentIndex():
             tip = self._section(local, right, r, idx)
@@ -954,6 +1020,32 @@ class Editor(Q.QDialog):
             axis = right.twinx()
             axis.vlines(t, 0, r["weights"], color=INK, alpha=.24, lw=4)
             axis.set(ylim=(0, r["weights"].max()*1.4), ylabel="归一权重")
+        return self._point_detail(r, idx, tip)
+
+    def _update_points(self, r, i):
+        # 指标和规划不变，全片图与色条无需重建。
+        key, frame, samples, dots, cursor = self._point_artists
+        xx, yy = r["x"][i], r["y"][i]
+        if self._last_field != i:
+            f = r["fields"][i]
+            frame.set_xy((f.x-13, f.y-16.5))
+            dots.axes.set(xlim=(f.x-13, f.x+13), ylim=(f.y-16.5, f.y+16.5))
+            dots.axes.title.set_text(f"第 {i+1} 场  ·  {self.metric_box.currentText()} / nm")
+            use = r["valid"][i] & np.isfinite(r[key][i])
+            samples.set_offsets(np.column_stack((xx.ravel(), yy.ravel())))
+            dots.set_offsets(np.column_stack((xx[use], yy[use])))
+            dots.set_array(r[key][i][use])
+        j, k = self.point
+        idx = i, j, k
+        cursor.set_visible(bool(r["valid"][idx]))
+        if not r["valid"][idx]:
+            return "当前场没有片内采样点，请切换场。"
+        cursor.set_offsets((xx[j, k], yy[j, k]))
+        return self._point_detail(r, idx, "点击全片选场，点击场内选点。")
+
+    @staticmethod
+    def _point_detail(r, idx, tip):
+        _, j, k = idx
         return (f"行 {j+1}  列 {k+1}    高度 {_value(r['height'][idx])} nm    "
                 f"NCEz MA / MSD {_value(r['ma'][idx])} / {_value(r['msd'][idx])} nm    "
                 f"等效离焦 MA / MSD {_value(r['focus_ma'][idx])} / {_value(r['focus_msd'][idx])} nm    {tip}")
@@ -989,15 +1081,31 @@ class Editor(Q.QDialog):
         layout = fig.add_gridspec(3, 2, width_ratios=[1.2, 1])
         ax = fig.add_subplot(layout[:, 0])
         f = r["fields"][i]
-        self._wafer(ax, f)
+        frame = self._wafer(ax, f)
         ax.set_title("弧缝轨迹  ·  青色扫描 / 金色转场")
         for a, b, color in ((0, -3, GOLD), (-3, -1, "#8a9cad"), (-2, None, TEAL)):
             parts = [g.path[a:b, 1:] for g in r["fields"] if len(g.path[a:b]) > 1]
             ax.add_collection(LineCollection(parts, colors=color, lw=1.1))
         for number, g in enumerate(r["fields"], 1):
             ax.text(g.x+2, g.y, str(number), fontsize=7, color=INK)
-        ax.annotate("", (f.x, f.y+f.exit), (f.x, f.y+f.entry),
-                    arrowprops=dict(arrowstyle="->", color=INK, lw=2))
+        arrow = ax.annotate("", (f.x, f.y+f.exit), (f.x, f.y+f.entry),
+                            arrowprops=dict(arrowstyle="->", color=INK, lw=2))
+        lines = []
+        for j in range(3):
+            plot = fig.add_subplot(layout[j, 1])
+            lines.append(plot.plot([], [], color=TEAL)[0])
+            plot.grid(alpha=.2)
+        lines[-1].axes.set_xlabel("场内时间 / ms")
+        self._trajectory_axes = frame, arrow, lines
+        return self._update_trajectory(r, i)
+
+    def _update_trajectory(self, r, i):
+        # 路线和场号不随选场变化，保留原坐标轴并重新计算三条曲线的范围。
+        frame, arrow, lines = self._trajectory_axes
+        f = r["fields"][i]
+        frame.set_xy((f.x-13, f.y-16.5))
+        arrow.xy = f.x, f.y+f.exit
+        arrow.set_position((f.x, f.y+f.entry))
         t, _, z, sx, sy = r["trajectory"][i].T
         axis = ((z, "Z / nm"), (sx, "X 斜率 / μrad"), (sy, "Y 斜率 / μrad"))
         stage = self.stage_box.currentIndex()
@@ -1005,15 +1113,13 @@ class Editor(Q.QDialog):
             start = (stage-1)*3
             cmd = r["stage_commands"][i][:,start:start+3]
             axis = zip(cmd.T, ("Z / nm", "P (X) / μrad", "R (Y) / μrad"))
-        for j, (v, unit) in enumerate(axis):
-            plot = fig.add_subplot(layout[j, 1])
-            plot.plot(t-f.start, v, color=TEAL)
+        for line, (v, unit) in zip(lines, axis):
+            plot = line.axes
+            line.set_data(t-f.start, v)
+            plot.relim()
+            plot.autoscale_view()
             plot.set_ylabel(unit)
-            plot.grid(alpha=.2)
-            if j == 0:
-                plot.set_title(self.stage_box.currentText() + ("  ·  系数触限" if f.limited else ""))
-            if j == 2:
-                plot.set_xlabel("场内时间 / ms")
+        lines[0].axes.title.set_text(self.stage_box.currentText() + ("  ·  系数触限" if f.limited else ""))
         return (f"前序转场 {f.transfer:.2f} ms    扫描行程 {abs(f.exit-f.entry):.3f} mm    "
                 + ("匀速段指令增量，双台 Z 向上为正。掩模台分担 " + f"{r['settings']['share_z']:g}%。"
                    if stage else "灰色为稳定段。上方可切换 WS 与 RS 的调焦调平指令。"))

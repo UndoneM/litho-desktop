@@ -442,11 +442,23 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     check()
     cfg = dict(c, stochastic_on=False)
     n, focus, dose, nd, f0, d0 = _axes(cfg)
-    target = np.asarray(mask if target_mask is None else target_mask, dtype=float)
+    # 首次进度回调前固定目标。只读视图也可能有可写的底层数组。
+    shared = target_mask is None or target_mask is mask
+    mask = np.asarray(mask)
+    design = mask if shared else np.asarray(target_mask)
+    target = np.array(design, dtype=float, copy=True)
+    target.setflags(write=False)
     if target.shape != (n, n) or not np.isfinite(target).all():
         raise ValueError("目标掩模须为 n×n 有限数矩阵")
+    # 同一实数掩模只保留一份快照。共享存储的不同视图或复振幅须保留原光学值。
+    if shared and not np.iscomplexobj(mask):
+        mask = target
+    elif np.may_share_memory(mask, design):
+        mask = np.array(mask, dtype=np.complex128, copy=True)
+    del design
     if cfg.get("pattern") == "custom":
         cfg["_target_distances"] = target, resist._target_distances(target)
+        cfg["_target_cache"] = {}
     guard=None
     if assist_mask is not None and np.any(assist_mask):
         from scipy.ndimage import maximum_filter
@@ -457,6 +469,7 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     mode = "自动" if auto else "固定" if nd == 1 else "范围"
     report(0., f"准备工艺窗口计算   {nf} 个焦面 × {nd} 个剂量点（{mode}）")
     engine = Optics(cfg, mask, cancel=cancel)
+    del mask
     images = np.empty((nf, n, n))
     # 仅在小网格缓存第二遍计量要用的单位剂量潜像，避免大矩阵内存翻倍。
     fields = {}

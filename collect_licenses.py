@@ -8,10 +8,10 @@ from email.parser import BytesHeaderParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP = ROOT / "dist-v186" / "计算光刻工具"
+APP = ROOT / "dist-v187" / "计算光刻工具"
 INTERNAL = APP / "_internal"
 OUT = APP / "licenses"
-WORK = ROOT / "tmp/build-v186/work/LithoDesktop"
+WORK = ROOT / "tmp/build-v187/work/LithoDesktop"
 PREFIX = Path(sys.prefix)
 SITE = PREFIX / "Lib/site-packages"
 DEPS = ROOT / ".deps"

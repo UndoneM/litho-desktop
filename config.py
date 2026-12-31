@@ -47,10 +47,23 @@ groups=[
 def defaults():
     d={row[0]:row[2] for name,rows in groups for row in rows}
     return dict(d,smo_expand=True,coeff=[0.]*64,field_coeff=[],weights=[],layout=[],source_points=[])
+def snapshot(c):
+    """Detach editable inputs, copying dense numeric rows in native code."""
+    memo = {}
+    if type(c) is dict:
+        for name in ("pupil_map", "field_coeff", "source_points"):
+            rows = c.get(name)
+            if type(rows) is list:
+                for row in rows:
+                    if type(row) is list and set(map(type,row)) <= {float, int}:
+                        memo[id(row)] = row.copy()
+    return deepcopy(c, memo)
+
+
 def validate(c):
     import math
     if not isinstance(c,dict):raise ValueError('配置应为 JSON 对象')
-    out={**defaults(),**deepcopy(c)}
+    out={**defaults(),**snapshot(c)}
     if "smo_mode" not in c and "smo_expand" in c:
         out["smo_mode"]="legacy" if c["smo_expand"] else "locked"
         if "epe_limit" not in c:out["epe_limit"]=0.

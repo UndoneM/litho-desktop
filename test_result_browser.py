@@ -83,6 +83,7 @@ class ResultBrowser(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             with patch.object(main.W.QFileDialog,'getExistingDirectory',return_value=folder):
                 w.export()
+            self.spin(lambda:w.file_task is None)
             out=next(Path(folder).iterdir())
             info=json.loads((out/'summary.json').read_text('utf8'))
             self.assertEqual(info['selected_focus_nm'],r['focus'][key[0]])

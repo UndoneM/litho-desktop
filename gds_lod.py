@@ -142,6 +142,38 @@ def _clusters(boxes, limit):
     return result
 
 
+def _cartesian(boxes, check):
+    """Factor only complete products of X and Y intervals, with exact equality."""
+    # The first change of Y identifies a candidate row width. A missing
+    # feature or a changed edge anywhere in the table invalidates the grid.
+    first = boxes[:65536]
+    changes = np.flatnonzero(first[:, 1] != first[0, 1])
+    if not changes.size:
+        return False
+    n = int(changes[0])
+    if n < 16 or len(boxes) % n or len(boxes)//n < 16:
+        return False
+    rows = boxes.reshape(-1, n, 4)
+    batch = max(1, 65536//n)
+    for start in range(0, len(rows), batch):
+        if check:
+            check()
+        part = rows[start:start+batch]
+        if not (np.all(part[:, :, ::2] == rows[0, :, ::2]) and
+                np.all(part[:, :, 1::2] == part[:, :1, 1::2])):
+            return False
+    return rows[0, :, 0], rows[:, 0, 1], rows[0, :, 2], rows[:, 0, 3]
+
+
+def _flat_edges(lo, hi, size):
+    mask = (lo < size) & (hi > 0)
+    left = np.maximum(0, lo[mask]).astype(np.intp)
+    right = np.ceil(np.minimum(size, hi[mask])).astype(np.intp)
+    counts = np.bincount(left, minlength=size+1) - np.bincount(right, minlength=size+1)
+    ids = np.flatnonzero(counts)
+    return ids, counts[ids].astype(np.int64)
+
+
 class _Overview:
     check = None
     progress = None
@@ -451,6 +483,28 @@ class _Overview:
 
     def table(self, table, t, window, child, selected, budget, span):
         done = 0
+        # For ordinary flat GDS polygons the four corner increments in
+        # paint() factor exactly, including overlaps and subpixel gaps.
+        if (table.plain and len(table.items) >= 65536 and
+                not t.origin and t.factor == 1 and not t.flip and
+                _overlap(table.bounds, window)):
+            if table.grid is None:
+                table.grid = _cartesian(table.boxes, self.check)
+            if table.grid:
+                # Match _visible before projection. Subtracting the origin
+                # can round an out-of-window edge onto the last pixel.
+                x, y, u, v = table.grid
+                cols = (x <= window[2]) & (u >= window[0])
+                rows = (y <= window[3]) & (v >= window[1])
+                x, y, u, v = self.pixels((x[cols], y[rows], u[cols], v[rows]))
+                ix, wx = _flat_edges(x, u, self.w)
+                iy, wy = _flat_edges(y, v, self.h)
+                for start in range(0, len(iy), 128):
+                    if self.check:
+                        self.check()
+                    sl = slice(start, start+128)
+                    self.diff[iy[sl, None], ix] += wy[sl, None] * (wx * _FULL)
+                return
         for ids in _visible(table, window):
             if self.check is not None:
                 self.check()
@@ -466,6 +520,9 @@ class _Overview:
             rows = slice(ids.start, ids.stop) if isinstance(ids, range) else ids
             x, y, u, v = self.pixels(_project(t, table.boxes[rows].T))
             # Use the table directly unless selection changes the instance bounds.
+            if table.plain:
+                self.paint(x, y, u, v)
+                continue
             detail = (u-x > 2) | (v-y > 2)
             if child is not None and selected != child.bounds:
                 detail[:] = True

@@ -58,25 +58,43 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None, edges
     x0, y0, x1, y1 = box
     sx, sy = w/(x1-x0), h/(y1-y0)
     brush = {s: G.QColor(c) for s, c in colors.items()}
+    # Keep the palette order for overlapping layers even when edited polygons
+    # are yielded first. Only reorder bounded preview batches, never CAD data.
+    if len(colors) > 1:
+        rank = {spec: i for i, spec in enumerate(colors)}
+        polygons = sorted(polygons, key=lambda poly: rank[poly.layer, poly.datatype])
     viewport = gdstk.rectangle((0, 0), (w, h))
     marked = visible = 0
+    active_color = None
     with G.QPainter(display) as p:
+        if edges:
+            p.setRenderHint(G.QPainter.Antialiasing, True)
+            p.setBrush(C.Qt.NoBrush)
         for i,item in enumerate(polygons):
             if check is not None and not (i & 127):
                 check()
             color = brush[item.layer, item.datatype]
             pts = item.points
-            pts[:, 0] = (pts[:, 0]-x0)*sx
-            pts[:, 1] = (y1-pts[:, 1])*sy
+            # Avoid NumPy temporaries for short contours. Use the same
+            # double operations, vertex order, clipping and area tests.
+            short = item.size <= 8
+            if short:
+                pts = [((a-x0)*sx, (y1-b)*sy) for a, b in pts.tolist()]
+            else:
+                pts[:, 0] = (pts[:, 0]-x0)*sx
+                pts[:, 1] = (y1-pts[:, 1])*sy
             # A filled layer may cover every feature underneath. Wireframe uses
             # the original path, avoiding artificial strokes along clip edges.
-            if edges and np.max(np.abs(pts)) < 30000:
-                p.setRenderHint(G.QPainter.Antialiasing, True)
-                p.setPen(G.QPen(color, 0))
-                p.setBrush(C.Qt.NoBrush)
-                p.drawPolygon(G.QPolygonF([C.QPointF(x,y) for x,y in pts]))
-                visible += 1
-                continue
+            if edges:
+                if color is not active_color:
+                    p.setPen(G.QPen(color, 0))
+                    active_color = color
+                safe = (all(-30000 < x < 30000 and -30000 < y < 30000 for x,y in pts)
+                        if short else np.max(np.abs(pts)) < 30000)
+                if safe:
+                    p.drawPolygon(G.QPolygonF([C.QPointF(x,y) for x,y in pts]))
+                    visible += 1
+                    continue
             poly = gdstk.Polygon(pts)
             (x, y), (u, v) = poly.bounding_box()
             if x >= w or y >= h or u <= 0 or v <= 0:
@@ -98,9 +116,7 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None, edges
                 if edges:
                     # Very long edges are clipped explicitly before Qt; stroking
                     # the clipped polygon would invent an edge on the viewport.
-                    p.setRenderHint(G.QPainter.Antialiasing, True)
-                    p.setPen(G.QPen(color, 0))
-                    _stroke_clipped(p,pts,w,h)
+                    _stroke_clipped(p, pts, w, h)
                     break
                 if min(u-x, v-y) < 1:
                     # Snap only unresolved axes. Qt's cosmetic pen can
@@ -120,10 +136,13 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None, edges
                 # Twice area / perimeter estimates width along folded edges.
                 thin = area < span or (part.size > 4 and 2*area < part.perimeter())
                 marked += thin
-                p.setRenderHint(G.QPainter.Antialiasing, not thin)
-                p.setPen(G.QPen(color, 0) if thin else C.Qt.NoPen)
-                p.setBrush(color)
-                p.drawPolygon(G.QPolygonF([C.QPointF(x, y) for x, y in part.points]))
+                if thin or color is not active_color:
+                    p.setRenderHint(G.QPainter.Antialiasing, not thin)
+                    p.setPen(G.QPen(color, 0) if thin else C.Qt.NoPen)
+                    p.setBrush(color)
+                    active_color = None if thin else color
+                vertices = pts if part is poly and short else part.points
+                p.drawPolygon(G.QPolygonF([C.QPointF(x, y) for x, y in vertices]))
     pixels = bytes(display.constBits())
     return (pixels, visible, marked) if with_stats else pixels
 
@@ -146,9 +165,25 @@ def _stroke_clipped(painter, pts, w, h):
         x,y = u,v
 
 
+def _preview_polygons(index, colors, box, patches):
+    # Only the renderer may borrow these read-only root polygons. Extraction
+    # and editing continue to receive independent transformed copies.
+    root = index._root
+    if patches or root.children or not all(table.plain for _, table in root.tables):
+        yield from gds_patch.iter_polys(index, colors, box, patches)
+        return
+    query = gds_patch._box(box)
+    selected = {gds_patch._spec(s) for s in colors}
+    for spec, table in root.tables:
+        if spec in selected:
+            for poly in table.query(query):
+                if gds_patch._hits(gds_patch._bounds(poly), query):
+                    yield poly
+
+
 def _collect(index, colors, box, patches, check, limit, vertices):
     shapes, points = [], 0
-    for shape in gds_patch.iter_polys(index, colors, box, patches):
+    for shape in _preview_polygons(index, colors, box, patches):
         if check is not None and not (len(shapes) & 127):
             check()
         points += shape.size
@@ -209,6 +244,57 @@ def _tiles(index, colors, box, w, h, patches, check, progress, partial, mode):
     out = np.empty((h,w),np.uint32)
     overview = None
     done = marked = coarse = 0
+    # Source occupancy has no knowledge of edits. Redraw only touched
+    # pixels from all visible layers, including later overlapping patches.
+    edits = []
+    for patch in patches:
+        if tuple(patch["spec"]) not in colors or not gds_patch._hits(patch["box"], box):
+            continue
+        a,b,c,d = patch["box"]
+        left = max(0, math.floor((max(x,a)-x)/dx))
+        top = max(0, math.floor((v-min(v,d))/dy))
+        right = min(w, math.ceil((min(u,c)-x)/dx))
+        bottom = min(h, math.ceil((v-max(y,b))/dy))
+        edits.append((left,top,right,bottom))
+
+    masked = redrawn = False
+    edit_budget = 40000
+
+    def repair(l,t,r,b):
+        nonlocal masked, redrawn, edit_budget, marked, coarse
+        if not edits:
+            return
+        mask = np.zeros((b-t,r-l), bool)
+        for left,top,right,bottom in edits:
+            if left < r and right > l and top < b and bottom > t:
+                mask[max(top,t)-t:min(bottom,b)-t, max(left,l)-l:min(right,r)-l] = True
+        rows = np.flatnonzero(mask.any(axis=1))
+        if not len(rows):
+            return
+        cols = np.flatnonzero(mask.any(axis=0))
+        i,j = int(cols[0]),int(rows[0])
+        k,m = int(cols[-1])+1,int(rows[-1])+1
+        target = out[t+j:t+m,l+i:l+k]
+        affected = mask[j:m,i:k]
+        coarse -= int(np.count_nonzero(affected))
+        # Match tile bleed and pixel pitch. Never substitute source pixels
+        # when the edited crop itself exceeds the bounded detail query.
+        if edit_budget:
+            local = (x+(l+i-2)*dx, v-(t+m+2)*dy, x+(l+k+2)*dx, v-(t+j-2)*dy)
+            shapes, extra = _collect(index, colors, local, patches, check,
+                                     min(20000, edit_budget), 500000)
+            edit_budget -= len(shapes)
+            if extra is None:
+                raw,_,small = detailed(shapes, local, k-i+4, m-j+4, colors,
+                                       check=check, edges=mode==2, with_stats=True)
+                pixels = np.frombuffer(raw,np.uint32).reshape(m-j+4,k-i+4)
+                target[affected] = pixels[2:-2,2:-2][affected]
+                marked += small
+                redrawn = True
+                return
+        target[affected] = G.QColor(BACKGROUND).rgb()
+        masked = True
+
     # The work cap prevents a repeated, nearly coincident array from expanding.
     remaining = 420000 if mode else 155000
     def tile(l,t,r,b):
@@ -240,6 +326,7 @@ def _tiles(index, colors, box, w, h, patches, check, progress, partial, mode):
                 overview,_,_ = _overview(index,colors,box,w,h,check,None)
             out[t:b,l:r] = overview[t:b,l:r]
             coarse += tw*th
+            repair(l,t,r,b)
             remaining = max(0,remaining-len(shapes))
         else:
             remaining = max(0,remaining-len(shapes))
@@ -260,11 +347,17 @@ def _tiles(index, colors, box, w, h, patches, check, progress, partial, mode):
         tile(*rect)
     label = "分区轮廓" if mode!=2 else "分区边线"
     if coarse:
-        label += f"  ·  密集区约 {coarse/(w*h):.0%} 为源图分布示意，请继续放大"
+        label += f"  ·  视野约 {coarse/(w*h):.0%} 为密集区源图分布示意，请继续放大"
     elif marked:
         label += "  ·  亚像素图形以最小 1 像素标记示意"
     if mode==2 and not np.any(out != G.QColor(BACKGROUND).rgb()):
         label += "  ·  窗内没有可见边线，缩小或切换填充"
+    if edits and index._root.specs.isdisjoint(colors):
+        label += "  ·  所选源图层图形数为零，当前仅示意编辑部分"
+    if masked:
+        label = "紫框内过密编辑区已遮罩，空白不代表删除，请放大核对  ·  " + label
+    elif redrawn:
+        label = "紫框内已按编辑结果重绘  ·  " + label
     return out.tobytes(),label
 
 
@@ -300,8 +393,10 @@ def render(index, colors, box, width, height, patches, *, check=None,mode=0,prog
 
     advance = (lambda f:progress(.08+.9*f)) if progress else None
     # A dense neighbour should never replace resolvable contours in another tile.
-    if mode or (w*h>=32768 and (patches or _sample_visible(shapes or [extra],box,w,h)
-                                or _other_regions(index,colors,box,w,h,check))):
+    # Small frames also need the patch-aware tile fallback.
+    if mode or patches or (w*h>=32768 and (
+            _sample_visible(shapes or [extra],box,w,h)
+            or _other_regions(index,colors,box,w,h,check))):
         return _tiles(index,colors,box,w,h,patches,check,advance,partial,mode)
     pixels, caption, high = _overview(index,colors,box,w,h,check,advance)
     if not high:
@@ -384,7 +479,7 @@ class Document(Session):
             name, = args
             if name != self.name:
                 self.index = self.name = None
-                self.index = WindowIndex(self.cells[name],progress=progress)
+                self.index = WindowIndex(self.cells[name], progress=progress, _from_gds=True)
                 self.name = name
             return self.index.bounds
         if op == "view":

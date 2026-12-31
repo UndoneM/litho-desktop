@@ -89,6 +89,7 @@ def threshold_image(image,n,pixels,level,bright):
     return result
 
 
+SHAPE_NAMES = dict(rect="矩形",triangle="三角形",ellipse="椭圆")
 TOOLS = ["选择 / 移动","矩形","椭圆","圆","三角形","多边形","画笔","橡皮","测距","平移"]
 
 
@@ -141,6 +142,51 @@ def oriented(row, center, angle=0, mirror=None):
     return {"points":[point(x,y) for x,y in pts]}
 
 
+def paint_vectors(out,axis,rows):
+    # Batch matching pixel footprints. Keep the same edge rules and floating
+    # point operation order as layout.paint. Limit temporary array sizes.
+    if len(rows)<256:
+        for row in rows:
+            layout.paint(out,axis,row)
+        return
+    groups = {"rect":[],"ellipse":[],"triangle":[]}
+    for row in rows:
+        if isinstance(row,dict):
+            layout.paint(out,axis,row)
+        else:
+            groups[row[4]].append(row)
+    for kind,group in groups.items():
+        if not group:
+            continue
+        x,y,w,h = np.array([r[:4] for r in group],dtype=np.float64).T
+        side = "left" if kind=="rect" else "right"
+        left,bottom = axis.searchsorted([x-w/2,y-h/2])
+        right,top = axis.searchsorted([x+w/2,y+h/2],side=side)
+        sizes = {}
+        for i,(l,b,r,t) in enumerate(zip(left.tolist(),bottom.tolist(),right.tolist(),top.tolist())):
+            if l==r or b==t:
+                continue
+            if kind=="rect":
+                out[b:t,l:r] = True
+            else:
+                sizes.setdefault((r-l,t-b),[]).append(i)
+        for (nx,ny),indices in sizes.items():
+            if len(indices)<8 or nx*ny>65536:
+                for i in indices:
+                    layout.paint(out,axis,group[i])
+                continue
+            batch = 262144//(nx*ny)
+            for start in range(0,len(indices),batch):
+                ids = np.asarray(indices[start:start+batch])
+                cols = left[ids,None]+np.arange(nx)
+                lines = bottom[ids,None]+np.arange(ny)
+                dx = ((axis[cols]-x[ids,None])/w[ids,None]*2)[:,None,:]
+                dy = ((axis[lines]-y[ids,None])/h[ids,None]*2)[:,:,None]
+                inside = dx*dx+dy*dy<=1 if kind=="ellipse" else abs(dx)<=(1-dy)/2
+                for l,b,mask in zip(left[ids].tolist(),bottom[ids].tolist(),inside):
+                    out[b:b+ny,l:l+nx] |= mask
+
+
 class Canvas(QWidget):
     margin = 30
 
@@ -159,45 +205,77 @@ class Canvas(QWidget):
 
     def reset(self):
         self.start = self.pan = self.marquee = self.measure = None
+        self._background = None
+        self.drag_delta = None
         self.preview = []
         self.vertices.clear()
         self.update()
 
+    def shape(self,i):
+        cached = self._mask_paths[i]
+        if cached is None:
+            cached = self._mask_paths[i] = path(self.d.rows[i])
+        return cached
+
+    def candidate_box(self,i,row):
+        if isinstance(row,dict):
+            return self.shape(i).controlPointRect().getCoords()
+        # Cover both QRectF's origin + span and the triangle's center + half span.
+        x,y,w,h,_ = row
+        l,b = x-w/2,y-h/2
+        return l,b,max(l+w,x+w/2),max(b+h,y+h/2)
+
+    def candidates(self, left, bottom, right, top):
+        # Conservative filter only. Qt still decides exact hits and intersections.
+        if self._mask_boxes is None:
+            self._mask_boxes = np.array([self.candidate_box(i,r) for i,r in
+                                         enumerate(self.d.rows)]).reshape(-1,4).T.copy()
+        x0,y0,x1,y1 = self._mask_boxes
+        return np.flatnonzero((x1 >= left) & (x0 <= right) &
+                              (y1 >= bottom) & (y0 <= top)).tolist()
+
     def visible_mask_indices(self, k, o):
-        # Cache in nm. Zoom, pan and resize only change the viewport.
-        if self._mask_paths is None:
-            self._mask_paths = [path(row) for row in self.d.rows]
-        count = len(self._mask_paths)
-        if not count:
-            return range(0)
         # Include the antialiased outline and the wider selection pen.
         left, right = (-o.x()-2)/k, (self.width()-o.x()+2)/k
         bottom, top = (o.y()-self.height()-2)/k, (o.y()+2)/k
         half = self.d.size/2
         if left <= -half and bottom <= -half and right >= half and top >= half:
-            return range(count)
-        if self._mask_boxes is None:
-            self._mask_boxes = np.array([p.controlPointRect().getCoords()
-                                         for p in self._mask_paths]).T
-        x0,y0,x1,y1 = self._mask_boxes
-        return np.flatnonzero((x1 >= left) & (x0 <= right) &
-                              (y1 >= bottom) & (y0 <= top)).tolist()
+            return range(len(self.d.rows))
+        return self.candidates(left,bottom,right,top)
 
-    def refresh(self, ink_only=False):
-        if not ink_only:
-            self._mask_paths = self._mask_boxes = None
+    def pixels(self):
+        # Indexed8 scanlines can have padding when the grid is not a multiple of 4.
+        im = self.image
+        return np.frombuffer(im.bits(),np.uint8).reshape(im.height(),im.bytesPerLine())[:,:im.width()]
+
+    def refresh(self, ink_only=False, *, keep_paths=False, dirty=None):
         d = self.d
-        a = d.ink.copy()
+        self._background = None
+        if not ink_only and not keep_paths:
+            self._mask_paths = [None]*len(d.rows)
+            self._mask_boxes = None
+        if self.image.width() != d.n:
+            self.image = QImage(d.n,d.n,QImage.Format.Format_Indexed8)
+            self.image.setColorTable([QColor("#11283e").rgb(),QColor("#51dbc3").rgb()])
+        if not ink_only:
+            self._vectors = None
+            if not d.mask and d.rows:
+                self._vectors = np.zeros_like(d.ink)
+                paint_vectors(self._vectors,d.axis,d.rows)
+        region = dirty if dirty is not None else np.s_[:,:]
+        dest = self.pixels()[region]
+        ink = d.ink[region]
         if not d.mask:
-            for r in d.rows:
-                layout.paint(a,d.axis,r)
-        buf = np.ascontiguousarray(a,dtype=np.uint8)
-        self.image = QImage(buf.data,d.n,d.n,d.n,QImage.Format.Format_Indexed8).copy()
-        self.image.setColorTable([QColor("#11283e").rgb(),QColor("#51dbc3").rgb()])
+            old = np.count_nonzero(dest) if dirty is not None else 0
+        if self._vectors is None:
+            dest[:] = ink
+        else:
+            np.logical_or(ink,self._vectors[region],out=dest)
         if d.mask:
             d.info.setText(f"{len(d.rows)} 个掩模图元   ·   墨迹格距 {d.dx:g} nm   ·   输入坐标相对橙框中心")
         else:
-            d.info.setText(f"{len(d.rows)} 个图元   亮区 {a.mean():.2%}   步长 {d.dx:g} nm")
+            self._lit = (self._lit if dirty is not None else 0) + np.count_nonzero(dest) - old
+            d.info.setText(f"{len(d.rows)} 个图元   亮区 {self._lit/d.ink.size:.2%}   步长 {d.dx:g} nm")
         self.update()
 
     def scale(self):
@@ -255,28 +333,48 @@ class Canvas(QWidget):
                     p.drawLine(u,m-6,u,m)
                     p.drawText(u-40,0,80,m-5,Qt.AlignCenter,f"{i*step:g}")
 
+    def draw_base(self,p,k,o,box,visible):
+        p.fillRect(self.rect(),QColor("#cddde6"))
+        p.save()
+        p.translate(o)
+        p.scale(k,-k)
+        p.setClipRect(box)
+        p.drawImage(box,self.image)
+        if self.d.mask:
+            # Preserve vector edges even at scales finer than the ink grid.
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor("#73e1d3"),0))
+            p.setBrush(QColor("#51dbc3"))
+            paths = self._mask_paths
+            for i in visible:
+                p.drawPath(paths[i] if paths[i] is not None else self.shape(i))
+        p.restore()
+
     def paintEvent(self,event):
         d = self.d
         k,o = self.scale(),self.origin()
         half = d.size/2
         box = QRectF(-half,-half,d.size,d.size)
+        visible = self.visible_mask_indices(k,o) if d.mask else ()
         with QPainter(self) as p:
-            p.fillRect(self.rect(),QColor("#cddde6"))
+            # Cache only the static layer during a gesture. Never rescale a frame.
+            if d.mask and self.start is not None and len(visible)>1024 and d.tool.currentIndex() not in (6,7):
+                ratio = self.devicePixelRatioF()
+                key = (self.size(),ratio,k,o)
+                if self._background is None or self._background[0] != key:
+                    image = QImage(math.ceil(self.width()*ratio),math.ceil(self.height()*ratio),
+                                   QImage.Format.Format_RGB32)
+                    image.setDevicePixelRatio(ratio)
+                    with QPainter(image) as base:
+                        self.draw_base(base,k,o,box,visible)
+                    self._background = key,image
+                p.drawImage(0,0,self._background[1])
+            else:
+                self.draw_base(p,k,o,box,visible)
             p.save()
             p.translate(o)
             p.scale(k,-k)
             p.setClipRect(box)
-            p.drawImage(box,self.image)
-            if d.mask:
-                # Preserve vector edges even at scales finer than the ink grid.
-                p.setRenderHint(QPainter.Antialiasing)
-                p.setPen(QPen(QColor("#73e1d3"),0))
-                p.setBrush(QColor("#51dbc3"))
-                visible = self.visible_mask_indices(k,o)
-                for i in visible:
-                    p.drawPath(self._mask_paths[i])
-                p.setBrush(Qt.NoBrush)
-                p.setRenderHint(QPainter.Antialiasing,False)
             if d.mesh.isChecked():
                 step = d.step.value()
                 stride = step*max(1,math.ceil(9/(k*step)))
@@ -290,17 +388,27 @@ class Canvas(QWidget):
                             p.drawLine(QPointF(-half,-a),QPointF(half,-a))
             p.setPen(QPen(QColor("#ffc45b"),2/k))
             p.setRenderHint(QPainter.Antialiasing)
-            if d.mask and not self.preview:
+            if self.preview:
+                for row in self.preview:
+                    p.drawPath(path(row))
+                rect = bounds(self.preview)
+            else:
                 rect = d.selection_box
                 if d.selection:
-                    for i in visible:
-                        if i in d.selected_indices:
-                            p.drawPath(self._mask_paths[i])
-            else:
-                rows = self.preview or d.chosen()
-                for row in rows:
-                    p.drawPath(path(row))
-                rect = bounds(rows) if rows else None
+                    p.save()
+                    if self.drag_delta is not None:
+                        delta = self.drag_delta
+                        p.translate(delta)
+                        rect = rect.translated(delta)
+                        visible = self.visible_mask_indices(k,o+QPointF(delta.x()*k,-delta.y()*k))
+                    elif not d.mask:
+                        visible = self.visible_mask_indices(k,o)
+                    indices = (d.selection if len(visible)==len(d.rows) else
+                               (i for i in visible if i in d.selected_indices))
+                    paths = self._mask_paths
+                    for i in indices:
+                        p.drawPath(paths[i] if paths[i] is not None else self.shape(i))
+                    p.restore()
             if self.vertices:
                 p.drawPolyline(QPolygonF([QPointF(*pt) for pt in self.vertices]))
                 for pt in self.vertices:
@@ -367,7 +475,8 @@ class Canvas(QWidget):
             return
         if t==0:
             hit = self.pos_nm(e,False)
-            idx = next((i for i in reversed(range(len(d.rows))) if path(d.rows[i]).contains(hit)),-1)
+            possible = self.candidates(hit.x(),hit.y(),hit.x(),hit.y())
+            idx = next((i for i in reversed(possible) if self.shape(i).contains(hit)),-1)
             multi = bool(e.modifiers() & (Qt.ControlModifier|Qt.ShiftModifier))
             if idx<0:
                 self.base_selection = set(d.selection) if multi else set()
@@ -377,7 +486,7 @@ class Canvas(QWidget):
             if multi:
                 d.select(set(d.selection) ^ {idx})
                 return
-            if idx not in d.selection:
+            if idx not in d.selected_indices:
                 d.select([idx])
         if t in (6,7) and not d.can_edit_ink():
             return
@@ -415,8 +524,10 @@ class Canvas(QWidget):
         for pt in (a,q):
             j,i = [min(d.n-1,max(0,int(z/d.dx+d.n/2))) for z in (pt.x(),pt.y())]
             d.ink[i,j] = on
+            l,r = min(l,j),max(r,j+1)
+            b,t = min(b,i),max(t,i+1)
         self.start = q
-        self.refresh(ink_only=True)
+        self.refresh(ink_only=True,dirty=np.s_[b:t,l:r])
 
     def mouseMoveEvent(self,e):
         if self.pan is not None:
@@ -436,8 +547,7 @@ class Canvas(QWidget):
         elif self.marquee is not None:
             self.marquee = QRectF(self.start,self.pos_nm(e,False)).normalized()
         elif t==0:
-            delta = q-self.start
-            self.preview = [shifted(r,delta.x(),delta.y()) for r in d.chosen()]
+            self.drag_delta = q-self.start
         elif 1<=t<=4:
             if t==3:
                 dx,dy = (q-self.start).toTuple()
@@ -459,15 +569,16 @@ class Canvas(QWidget):
         d = self.d
         if self.measure:
             self.start = None
+            self._background = None
             return
         if self.marquee is not None:
-            hits = {i for i,r in enumerate(d.rows) if path(r).intersects(self.marquee)}
+            possible = self.candidates(*self.marquee.getCoords())
+            hits = {i for i in possible if self.shape(i).intersects(self.marquee)}
             d.select(self.base_selection | hits)
+        elif self.drag_delta is not None:
+            d.move_by(*self.drag_delta.toTuple())
         elif self.preview:
-            if d.tool.currentIndex()==0:
-                d.commit(self.preview)
-            else:
-                d.add(self.preview[0])
+            d.add(self.preview[0])
         self.reset()
 
 
@@ -550,6 +661,7 @@ class Editor(QDialog):
             self.resize_button = button(line,"物理边长与计算网格",self.resize_dialog)
             button(line,"放大选区",self.canvas.zoom_selection).setToolTip(
                 "仅缩放视图。橙色轮廓为矢量边界，亮区为实际网格采样。")
+        self._pick_kinds = None
         self.pick = QComboBox()
         self.pick.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.pick.currentIndexChanged.connect(self.selected)
@@ -688,7 +800,7 @@ class Editor(QDialog):
     def selected(self,i):
         self.select([i-1] if i>0 else [])
 
-    def select(self,indices):
+    def select(self,indices,*,validated_box=None):
         self.selected_indices = set(indices)
         self.selection = sorted(self.selected_indices)
         self.selection_box = None
@@ -697,7 +809,12 @@ class Editor(QDialog):
         self.pick.setCurrentIndex(self.index()+1 if len(self.selection)==1 else 0)
         self.pick.blockSignals(False)
         if self.selection:
-            box = self.selection_box = bounds(self.chosen())
+            box = validated_box
+            if box is None:
+                box = QRectF()
+                for i in self.selection:
+                    box = box.united(self.canvas.shape(i).boundingRect())
+            self.selection_box = box
             for f,v in zip(self.fields,[box.center().x(),box.center().y(),box.width(),box.height()]):
                 f.setValue(v)
         self.canvas.update()
@@ -705,15 +822,22 @@ class Editor(QDialog):
     def refresh(self,i):
         title = f"掩模局部 ±{self.size/2:g}" if self.mask else f"晶圆侧 {self.n}²  ±{self.size/2:.12g}"
         self.title.setText(title+" nm    +X →    +Y ↑")
+        self.sync_picker()
+        self.canvas.refresh()
+        self.select(([i] if i>=0 else []) if isinstance(i,int) else i)
+
+    def sync_picker(self):
+        # Position-only edits and their undo/redo leave the item labels unchanged.
+        kinds = [None if isinstance(r,dict) else r[4] for r in self.rows]
+        if kinds == self._pick_kinds:
+            return
+        self._pick_kinds = kinds
         self.pick.blockSignals(True)
         self.pick.clear()
         self.pick.addItem("选择矢量图元")
-        names = dict(rect="矩形",triangle="三角形",ellipse="椭圆")
-        self.pick.addItems([f"{j+1}  "+("多边形" if isinstance(r,dict) else names[r[4]])
-                            for j,r in enumerate(self.rows)])
+        self.pick.addItems([f"{j+1}  "+SHAPE_NAMES.get(kind,"多边形")
+                            for j,kind in enumerate(kinds)])
         self.pick.blockSignals(False)
-        self.select(([i] if i>=0 else []) if isinstance(i,int) else i)
-        self.canvas.refresh()
 
     def snapshot(self):
         # 图元和配置只整体替换，位图单独按位压缩。
@@ -910,8 +1034,14 @@ class Editor(QDialog):
             return
         if not append and rows == self.chosen():
             return
+        replacements = []
+        combined = QRectF()
         for row in rows:
-            box = path(row).boundingRect()
+            shape = path(row)
+            box = shape.boundingRect()
+            if not append:
+                replacements.append(shape)
+                combined = combined.united(box)
             if box.isEmpty():
                 self.info.setText("图形宽和高必须大于零")
                 return
@@ -924,9 +1054,14 @@ class Editor(QDialog):
             self.rows.extend(rows)
             self.refresh(range(first,len(self.rows)))
         else:
-            for i,row in zip(self.selection,rows,strict=True):
+            paths = self.canvas._mask_paths
+            for i,row,shape in zip(self.selection,rows,replacements,strict=True):
                 self.rows[i] = row
-            self.refresh(self.selection)
+                paths[i] = shape
+            self.sync_picker()
+            self.canvas._mask_boxes = None
+            self.canvas.refresh(keep_paths=True)
+            self.select(self.selection,validated_box=combined)
 
     def add(self,row,replace=False):
         if replace and len(self.selection)!=1:
@@ -1105,4 +1240,7 @@ class Editor(QDialog):
 
 def edit(parent,c):
     dialog = Editor(parent,c)
-    return dialog.config() if dialog.exec()==QDialog.Accepted else None
+    try:
+        return dialog.config() if dialog.exec()==QDialog.Accepted else None
+    finally:
+        dialog.deleteLater()

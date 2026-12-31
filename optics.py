@@ -85,7 +85,7 @@ class Optics:
     pupil_map 行列从 -1 到 +1，双线性插值，乘在切趾振幅上。
     可选 drift_x、drift_y、scan_tilt 为扫描半程位移和离焦量（nm）。
     """
-    def __init__(self, c, mask, cancel=None):
+    def __init__(self, c, mask, cancel=None, *, collect_power=False):
         self.cancel = cancel
         self._check()
         n = self.n = int(c.get("n", 256))
@@ -115,6 +115,13 @@ class Optics:
         spectrum = fft.ifft2(a)
         self._check()
         self.spec = spectrum[np.ix_(self.freq, self.freq)]
+        if collect_power:
+            # Only the order inspector needs samples beyond the pupil cutoff.
+            power = np.abs(spectrum)
+            np.square(power, out=power)
+            self.full_power = fft.fftshift(power)
+            del power
+            self._check()
         del spectrum
         self.pol = c.get("polarization", "scalar")
         self.edge = _number(c.get("apo_edge", .95), "apo_edge", 0, 1) if c.get("apo_on", True) else 1
