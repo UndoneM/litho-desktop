@@ -372,7 +372,8 @@ class AllOrders(Q.QWidget):
         self.band, self.axis = Q.QComboBox(), Q.QComboBox()
         for label, code in BANDS:
             self.band.addItem(label, code)
-        self.band.setToolTip("直流只取 FFT 原点。其余级带按法向频率 × 节距就近取整，半整数向外。")
+        self.band.setToolTip("直流只取频谱原点 (0,0)。零级带按法向频率分组，还包含邻频。\n"
+                             "选 X 时，Y 方向的一级也可能计入零级带。选二维衍射级次可将它们分开。")
         self.axis.addItems(order_axes.LABELS)
         self.axis.setToolTip(order_axes.HINT)
         self.axis.setAccessibleName("分带方向和线条走向")
@@ -738,6 +739,11 @@ class AllOrders(Q.QWidget):
                  "+45° 线条 ↗  正级次朝左上 ↖", "−45° 线条 ↘  正级次朝右上 ↗")[axis]
         self.details.setText(guide + "。沿法向投影频率分带。悬停查看光源、带次 m 和 FFT 索引。"
                              if self.axis.isEnabled() else "直流只取频谱中心 (0, 0)，与线条方向无关。")
+        if self.band.currentData() == "zero":
+            self.breakdown.setText("零级带包含直流，还包含法向频率绝对值小于 "
+                                   f"{.5/self.pitch.value():.6g} (1/nm) 的其他分量。")
+        elif self.band.currentData() == "dc":
+            self.breakdown.setText("直流只取掩模频谱的原点。每个照明方向各有一个直流落点。")
         self.details.setToolTip("")
         self._redraw()
 

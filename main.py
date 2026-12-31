@@ -434,7 +434,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.89');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.90');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -626,7 +626,7 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.89    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.90    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -1211,6 +1211,19 @@ def smoke(q,w):
     assert od.tabs.currentIndex()==1 and w.record is a
     np.testing.assert_allclose(od.all_orders.result['after'].sum()/od.data.op.clear,
                                od.data.average.sum(),rtol=2e-12)
+    for mode, panel in ((0, od.strict), (2, od.grid)):
+        od.reader_buttons[mode].click()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            q.processEvents()
+            if panel.result is not None and (mode == 0 or panel.projected is not None):
+                break
+            time.sleep(.005)
+        else:
+            raise AssertionError(panel.status.text())
+        assert od.reader.currentIndex() == mode and w.record is a
+    np.testing.assert_allclose(od.grid.result['after'].sum()+od.grid.result['rest_after'],
+                               od.all_orders.result['after'].sum(), rtol=2e-12)
     od.close()
     q.processEvents()
     w.view.direction.setCurrentIndex(2)
@@ -1268,4 +1281,3 @@ if __name__=='__main__':
         log.write_text(traceback.format_exc(),'utf8')
         if not smoke_mode and W.QApplication.instance():W.QMessageBox.critical(None,'启动失败',str(log))
         raise
-

@@ -6,6 +6,7 @@ from PySide6.QtGui import QFontDatabase, QColor, QImage, QPainter, QPen
 
 import optics
 import order_axes
+from order_modes_ui import GridPanel, StrictPanel
 import source
 from all_orders_ui import AllOrders, ORDER_COLORS, ORDER_NAMES
 
@@ -340,7 +341,33 @@ class OrdersDialog(Q.QDialog):
             QTabBar::tab{background:#dceaf0;padding:8px 17px;color:#33536b}
             QTabBar::tab:selected{background:#0b726f;color:white;font-weight:bold}
         """)
-        root.addWidget(self.tabs, 1)
+        # The two original band views share one mode. Keep their tab order and
+        # state intact, including a manually positioned probe, during comparisons.
+        modes = Q.QHBoxLayout()
+        root.addLayout(modes)
+        self.reader_buttons = []
+        self.reader_group = Q.QButtonGroup(self)
+        for idx, text in enumerate(("严格衍射级次   ·   一维理想线栅", "频带积分   ·   实际版图",
+                                    "二维衍射级次   ·   实际版图")):
+            btn = Q.QPushButton(text)
+            btn.setCheckable(True)
+            btn.setMinimumHeight(35)
+            btn.setStyleSheet("QPushButton{font-weight:600;border-radius:6px;}"
+                              "QPushButton:checked{background:#006d65;color:white;border-color:#006d65;}")
+            btn.setCursor(Qt.PointingHandCursor)
+            self.reader_group.addButton(btn,idx)
+            self.reader_buttons.append(btn)
+            modes.addWidget(btn,1)
+        self.reader = Q.QStackedWidget()
+        self.strict = StrictPanel(d, c, self)
+        self.grid = GridPanel(d, c, self)
+        for page in (self.strict,self.tabs,self.grid):
+            self.reader.addWidget(page)
+        self.reader.setCurrentIndex(1)
+        self.reader_buttons[1].setChecked(True)
+        self.reader_group.idClicked.connect(self.set_reader)
+        self._strict_init = self._grid_init = False
+        root.addWidget(self.reader, 1)
         single = Q.QWidget()
         self.tabs.addTab(single, "单照明点与频谱")
         self.all_orders = AllOrders(d, self.tabs)
@@ -412,7 +439,7 @@ class OrdersDialog(Q.QDialog):
         self.detail = _label()
         self.detail.setWordWrap(True)
         bottom.addWidget(self.detail)
-        note = _label("沿线条法向 n 按 m = round((f·n) p) 分带，半整数向外取整。有限图形的 0 带含邻频，单线与自定义版图的节距仅供参考。\n"
+        note = _label("直流只取 (0,0)。零级带取 |p f·n| < ½，包含直流与邻频。n 是线条法向。改变参考节距只重新分带。\n"
                       "入瞳前为有效掩模 |FFT|²，出瞳功率含切趾与瞳振幅，按全源清场归一。自由探针不改变曝光配置或全源结果。")
         note.setWordWrap(True)
         bottom.addWidget(note)
@@ -430,6 +457,25 @@ class OrdersDialog(Q.QDialog):
         self.all_orders.set_reference(self.axis.currentIndex(), self.pitch.value())
         self.tabs.currentChanged.connect(self._switch_view)
 
+    def set_reader(self, index):
+        if index == self.reader.currentIndex():
+            return
+        if index not in (0,1,2):
+            raise ValueError("未知衍射分析模式")
+        current = self.all_orders if self.tabs.currentIndex() == 1 else self
+        if not self._strict_init and index == 0:
+            self._strict_init = True
+            self.strict.axis.setCurrentIndex(current.axis.currentIndex())
+            self.strict.pitch.setValue(current.pitch.value())
+        if not self._grid_init and index == 2:
+            self._grid_init = True
+            self.grid.px.setValue(current.pitch.value())
+            self.grid.py.setValue(current.pitch.value())
+        self.reader_buttons[index].setChecked(True)
+        self.reader.setCurrentIndex(index)
+        self.strict.activate(index == 0)
+        self.grid.activate(index == 2)
+
     def _switch_view(self, index):
         panel = self.all_orders
         if index == 1:
@@ -442,6 +488,8 @@ class OrdersDialog(Q.QDialog):
             self.refresh()
 
     def done(self,code):
+        self.grid.shutdown()
+        self.strict.shutdown()
         self.all_orders.shutdown()
         super().done(code)
 

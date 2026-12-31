@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
 
-TITLE = "计算光刻工具 V1.89  ·  GDS 整版 CAD"
+TITLE = "计算光刻工具 V1.90  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 

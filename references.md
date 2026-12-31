@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.89 参考资料
+# 计算光刻工具 V1.90 参考资料
 
 以下文献按三个主界面排列，供查阅物理背景和评价方法。计算步骤与符号见 [模型手册](HANDBOOK.md)，算法、阈值和默认参数以本地实现为准。
 
@@ -64,3 +64,8 @@
 | 地图曝光与局部精算 | `wafer_imaging.run`、`wafer_imaging.local` |
 
 [数值核验](NUMERICS.md) 记录了全亮场临界剂量、线宽插值和采样焦深的复算方法。全亮场舍入处理与逐线判定以当前 `resist.py`、`process.py` 及 `test_resist.py`、`test_process.py` 为准。晶圆曝光可用 `test_wafer_imaging.py` 核对狭缝积分及缓存步长的影响。
+
+## V1.90 衍射级次与空间频率
+
+- [MIT 2.71 · Lecture 14](https://ocw.mit.edu/courses/2-71-optics-spring-2014/da64653098bef719b4537bb2d149c95d_MIT2_71S14_lec14_notes.pdf#page=6)　周期函数的傅里叶级数与衍射级次。
+- [University of New Mexico · Fourier Optics](https://msbahae.unm.edu/Courses/Optics%20Lab/Fourier%20Optics%20Manual%202015.pdf)　二维空间频谱、矩形孔与远场衍射。按参考级距划带和划格为本软件的数据分析约定。

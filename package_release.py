@@ -1,4 +1,4 @@
-"""V1.89 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V1.90 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -10,10 +10,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.88(?![A-Za-z0-9]|\.\d)")
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.89(?![A-Za-z0-9]|\.\d)")
 ROOT = licenses.ROOT
 APP = licenses.APP
-OUTPUT = ROOT.parent / "计算光刻工具-1.89"
+OUTPUT = ROOT.parent / "计算光刻工具-1.90"
 HELP = ("README.md", "HANDBOOK.md", "references.md", "AUDIT.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
@@ -58,6 +58,14 @@ def examples():
     }
     from diagonal_examples import examples as diagonal_presets
     presets.update(diagonal_presets())
+    # Six cells on each side. Example 17 keeps the same window but stops
+    # the array early, making the physical difference between cell and DC visible.
+    for name, count in (("16 二维方孔阵列与零级带",6), ("17 有限方孔阵列与邻频",4)):
+        centers = [(i-(count-1)/2)*60. for i in range(count)]
+        presets[name] = dict(pattern="custom", layout=[[x,y,20.,20.] for x in centers for y in centers],
+                             cd=20.,gap=40.,size=360.,n=512,source="point",polarization="scalar",
+                             mask3d_on=False,scan_on=False,apo_on=False,jitter_on=False,
+                             flare_on=False,oob_on=False)
     for name, params in presets.items():
         data = config.validate({**config.defaults(), **params})
         content = dump(data)
@@ -123,7 +131,7 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(ROOT / "tmp")
-    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v189"))
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v190"))
     docs = [*sorted(ROOT.glob("*.md")), ROOT / "LICENSE"]
     for name in ("README.md", "HANDBOOK.md", "references.md", "THIRD_PARTY.md",
                  "requirements.txt", "app.ico", "LithoDesktop.spec", "main.py"):
@@ -136,7 +144,7 @@ def main():
         if OLD_VERSION.search(content if path.name == "main.py" else content.partition("\n")[0]):
             old.append(path.name)
     if old:
-        print("请核对旧版标识 V1.88：" + "、".join(old))
+        print("请核对旧版标识 V1.89：" + "、".join(old))
     samples = dict(examples())
     if not (args.prepare or args.verify or args.zip):
         print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")
