@@ -44,24 +44,65 @@ def _hits(boxes, window):
     return np.flatnonzero((x <= c) & (y <= d) & (u >= a) & (v >= b))
 
 
+_BATCH = 8192
+
+
+class _Progress:
+    """Budget one unit for grouping and nine per indexed item.
+
+    Reference validation discovers new cells. Allocate their work from
+    the remaining fraction, as for extra scales and path output. Never
+    move backwards when the estimate grows.
+    """
+    def __init__(self, callback):
+        self.callback = callback
+        self.in_callback = False
+        self.polygons = {}
+        self.remaining = 0
+        self.fraction = self.sent = 0.
+        callback(0.)
+
+    def advance(self, units):
+        self.fraction += (.999 - self.fraction) * units / self.remaining
+        self.remaining -= units
+        if self.fraction - self.sent >= .001:
+            self.sent = self.fraction
+            self.in_callback = True
+            self.callback(self.sent)
+            self.in_callback = False
+
+
 class _Table:
     """Keep native objects in input order and pack four doubles per box."""
     __slots__ = "items", "boxes", "bounds", "order", "blocks"
     _block = 256
 
-    def __init__(self, items, boxes):
+    def __init__(self, items, boxes, work=None):
         self.items = items
         n = len(items)
-        # Stream directly into the final allocation, including generator inputs.
-        self.boxes = boxes = np.fromiter(chain.from_iterable(boxes), np.float64,
-                                         count=4*n).reshape(n, 4)
+        # Keep the single-allocation fast path unless reporting partial boxes.
+        values = chain.from_iterable(boxes)
+        if work and n > _BATCH:
+            self.boxes = boxes = np.empty((n, 4))
+            for start in range(0, n, _BATCH):
+                part = boxes[start:start + _BATCH]
+                part.reshape(-1)[:] = np.fromiter(values, np.float64, count=part.size)
+                work.advance(5 * len(part))
+        else:
+            self.boxes = boxes = np.fromiter(values, np.float64, count=4*n).reshape(n, 4)
+            if work:
+                work.advance(5 * n)
         if not np.isfinite(boxes).all():
             raise ValueError("GDS 图形包围盒非有限")
         x, y, u, v = boxes.T
         self.bounds = float(x.min()), float(y.min()), float(u.max()), float(v.max())
         self.order = None
         if n < 4096:
+            if work:
+                work.advance(4 * n)
             return
+        if work:
+            work.advance(n)
 
         # Preserve stable STR traversal and keep boxes aligned with items.
         axis = int(y.max() - self.bounds[1] > x.max() - self.bounds[0])
@@ -70,12 +111,16 @@ class _Table:
             order = np.arange(n, dtype=np.int32)
         else:
             order = np.argsort(primary, kind="stable").astype(np.int32)
+        if work:
+            work.advance(n)
         strip = isqrt(n // self._block) * self._block
         for start in range(0, n, strip):
             ids = order[start:start + strip]
             secondary = boxes[ids, 1-axis]
             if not np.all(secondary[1:] >= secondary[:-1]):
                 ids[:] = ids[np.argsort(secondary, kind="stable")]
+            if work:
+                work.advance(len(ids))
         self.order = order
 
         # Gather each box once in bounded batches. Contiguous block columns
@@ -90,6 +135,8 @@ class _Table:
             for k in range(4):
                 op = np.minimum if k < 2 else np.maximum
                 out[:, k] = op.reduceat(chunk[:, k], starts)
+            if work:
+                work.advance(len(chunk))
 
     def query(self, window):
         if not _overlap(self.bounds, window):
@@ -278,36 +325,63 @@ def _poly_box(p):
     return _expanded(_box(q), rep)
 
 
-def _geometry(cell, scale, absolute):
+def _batches(items, work, weight=1):
+    if not work:
+        yield items
+        return
+    for start in range(0, len(items), _BATCH):
+        batch = items[start:start + _BATCH]
+        yield batch
+        work.advance(weight * len(batch))
+
+
+def _geometry(cell, scale, absolute, work=None, extra_scale=False):
     groups = defaultdict(list)
     first = {}
     if not absolute:
-        polygons = cell.polygons
-        # gdstk returns a fresh list. Reuse it for a single flat layer.
+        polygons = work.polygons.pop(cell) if work else cell.polygons
+        # Reuse the native list on a single layer. Once a mismatch is
+        # found, copy the known prefix without inspecting its specs again.
         if polygons:
             layer, datatype = polygons[0].layer, polygons[0].datatype
-            if all(p.layer == layer and p.datatype == datatype for p in polygons):
-                groups[layer, datatype] = polygons
-            else:
-                for p in polygons:
+            prefix = 0
+            for batch in _batches(polygons, work):
+                if not groups:
+                    if all(p.layer == layer and p.datatype == datatype for p in batch):
+                        prefix += len(batch)
+                        continue
+                    if prefix:
+                        groups[layer, datatype] = polygons[:prefix]
+                for p in batch:
                     groups[p.layer, p.datatype].append(p)
-            del polygons
-    for position, path in enumerate(cell.paths):
-        if (not path.scale_width) != absolute:
-            continue
-        # Negative GDS WIDTH is absolute. Stroke at the final scale, then
-        # normalize to cell coordinates for the ordinary spatial query.
-        if absolute and scale != 1:
-            path = path.copy().scale(scale)
-        for p in path.to_polygons():
+            if not groups:
+                groups[layer, datatype] = polygons
+            del batch, polygons
+    paths = cell.paths
+    if extra_scale and work:
+        work.remaining += len(paths)
+    position = -1
+    for batch in _batches(paths, work):
+        for path in batch:
+            position += 1
+            if (not path.scale_width) != absolute:
+                continue
+            # Negative GDS WIDTH is absolute. Stroke at the final scale, then
+            # normalize to cell coordinates for the ordinary spatial query.
             if absolute and scale != 1:
-                p.scale(1/scale)
-            spec = p.layer, p.datatype
-            if spec not in groups:
-                first[spec] = position
-                groups[spec] = []
-            groups[spec].append(p)
-    return [(first.get(spec, -1), spec, _Table(items, map(_poly_box, items)))
+                path = path.copy().scale(scale)
+            produced = path.to_polygons()
+            if work:
+                work.remaining += 9 * len(produced)
+            for p in produced:
+                if absolute and scale != 1:
+                    p.scale(1/scale)
+                spec = p.layer, p.datatype
+                if spec not in groups:
+                    first[spec] = position
+                    groups[spec] = []
+                groups[spec].append(p)
+    return [(first.get(spec, -1), spec, _Table(items, map(_poly_box, items), work))
             for spec, items in groups.items()]
 
 
@@ -377,7 +451,7 @@ class _Node:
                                                transform.child(ref, offset), cache, half_height)
 
 
-def _build(root):
+def _build(root, work=None):
     sensitive, height, active = {}, {}, set()
 
     def check(cell):
@@ -391,13 +465,22 @@ def _build(root):
             return sensitive[cell]
         active.add(cell)
         depth = 1
-        absolute = any(not path.scale_width for path in cell.paths)
-        for ref in cell.references:
-            _finite(*ref.origin, ref.rotation, ref.magnification)
-            if ref.magnification <= 0:
-                raise ValueError("GDS 引用倍率无效")
-            absolute |= check(ref.cell)
-            depth = max(depth, 1 + height[ref.cell])
+        paths = cell.paths
+        absolute = any(not path.scale_width for path in paths)
+        refs = cell.references
+        if work:
+            work.polygons[cell] = cell.polygons
+            # Include validation here. Shared cells are counted only once.
+            work.remaining += 10 * len(work.polygons[cell]) + 13 * len(refs) + len(paths)
+        for batch in _batches(refs, work, weight=3):
+            for ref in batch:
+                _finite(*ref.origin, ref.rotation, ref.magnification)
+                if ref.magnification <= 0:
+                    raise ValueError("GDS 引用倍率无效")
+                absolute |= check(ref.cell)
+                depth = max(depth, 1 + height[ref.cell])
+        if work and absolute:
+            work.remaining += len(paths)
         height[cell] = depth
         active.remove(cell)
         sensitive[cell] = absolute
@@ -415,21 +498,29 @@ def _build(root):
         _finite(scale)
         if scale <= 0:
             raise ValueError("GDS 累计倍率无效")
-        if cell not in shared:
-            shared[cell] = _geometry(cell, 1., False)
+        extra_scale = cell in shared
+        if not extra_scale:
+            shared[cell] = _geometry(cell, 1., False, work)
         geometry = shared[cell]
         if sensitive[cell]:
-            geometry = sorted(geometry + _geometry(cell, scale, True), key=lambda t: t[0])
+            strokes = _geometry(cell, scale, True, work, extra_scale)
+            geometry = sorted(geometry + strokes, key=lambda t: t[0])
         tables = [(spec, table) for _, spec, table in geometry]
         groups = {}
-        for ref in cell.references:
-            child = build(ref.cell, scale * ref.magnification)
-            if child.bounds is not None:
-                groups.setdefault(child, []).append(ref)
+        refs = cell.references
+        if extra_scale and work:
+            work.remaining += 10 * len(refs)
+        for batch in _batches(refs, work):
+            for ref in batch:
+                child = build(ref.cell, scale * ref.magnification)
+                if child.bounds is not None:
+                    groups.setdefault(child, []).append(ref)
+                elif work:
+                    work.remaining -= 9
         children = []
         for child, refs in groups.items():
             boxes = (_expanded(_ref_box(r, child.bounds), r.repetition) for r in refs)
-            children.append((child, _Table(refs, boxes)))
+            children.append((child, _Table(refs, boxes, work)))
         nodes[key] = _Node(tables, children)
         return nodes[key]
 
@@ -446,13 +537,19 @@ def _specs(specs):
 class WindowIndex:
     """Read-only hierarchy index. Bounds conservatively enclose rotated cells."""
 
-    def __init__(self, cell):
+    def __init__(self, cell, progress=None):
+        """Report monotone fractions synchronously, with 1 only on success."""
+        work = _Progress(progress) if progress is not None else None
         try:
-            self._root = _build(cell)
+            self._root = _build(cell, work)
         except (TypeError, ArithmeticError, RuntimeError) as exc:
+            if work and work.in_callback:
+                raise
             raise ValueError("GDS 层级或几何数据无效") from exc
         box = self._root.bounds
         self.bounds = None if box is None else (box[:2], box[2:])
+        if work:
+            progress(1.)
 
     def first_center(self, specs):
         """Return the actual bounding-box center of one selected primitive."""

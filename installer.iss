@@ -1,5 +1,5 @@
 ﻿#define Product "计算光刻工具"
-#define Version "1.82"
+#define Version "1.83"
 #define ExeName Product + ".exe"
 
 [Setup]
@@ -31,7 +31,7 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "dist-v182\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist-v183\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\{#Product}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"

@@ -1,8 +1,14 @@
-# 计算光刻工具 V1.82 · Windows
+# 计算光刻工具 V1.83 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单点曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
+
+## V1.83 整版 CAD 全屏与高倍率预览
+
+在「整版 GDS」中点「全屏」或按 **F11**，再按 **F11** 或 **Esc** 退出全屏。进度条分别显示快速概览、空间索引和当前视野的绘制进度。读取完整 GDS 库时只显示忙碌状态。平移或缩放后，等「预览就绪」再判断细节。
+
+「预览方式」默认选「自动 · 兼顾速度与细节」。高倍率平移测试中，视野内的图形从 4500 个增至 4501 个时，L 形缺口仍清晰可见。检查密集图形可选「精细轮廓」，排查图层遮挡可选「仅看边线」。详见[操作说明](HANDBOOK.md#整版-gds-与框选曝光)和[像素对照测试](AUDIT.md)。
 
 ## V1.82 大版图预览
 

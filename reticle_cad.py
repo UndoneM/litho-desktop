@@ -2,6 +2,7 @@
 from pathlib import Path
 from time import perf_counter
 from gds_preview_ui import QuickView, Frames
+from reticle_fullscreen import FullScreen
 from copy import deepcopy
 import math
 import multiprocessing
@@ -13,7 +14,7 @@ from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
 
-TITLE = "计算光刻工具 V1.82  ·  GDS 整版 CAD"
+TITLE = "计算光刻工具 V1.83  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 
@@ -143,6 +144,31 @@ class Canvas(W.QWidget):
         self.doc.focus_edit()
         self.start = self.drag = None
 
+    def event(self, event):
+        if (event.type() == C.QEvent.DevicePixelRatioChange
+                and hasattr(self, "doc") and self.doc.bounds):
+            self.changed()
+        return super().event(event)
+
+    def draw_image(self, p):
+        if self.image:
+            dest = self.rect_of(self.image_box)
+            # Crop in source coordinates to avoid the raster engine's coordinate
+            # limit after a deep wheel zoom. Keep very thin reticles visible.
+            if dest.width()>0 and dest.height()>0:
+                dest.setWidth(max(1., dest.width()))
+                dest.setHeight(max(1., dest.height()))
+                clip = dest.intersected(C.QRectF(self.rect()))
+                if not clip.isEmpty():
+                    sx,sy = self.image.width()/dest.width(), self.image.height()/dest.height()
+                    src = C.QRectF((clip.left()-dest.left())*sx,(clip.top()-dest.top())*sy,
+                                   clip.width()*sx,clip.height()*sy)
+                    p.save()
+                    if dest.width() * self.devicePixelRatioF() > 2 * self.image.width():
+                        p.setOpacity(.52)
+                    p.drawImage(clip,self.image,src)
+                    p.restore()
+
     def paintEvent(self, e):
         with G.QPainter(self) as p:
             p.fillRect(self.rect(),G.QColor(BACKGROUND))
@@ -150,19 +176,7 @@ class Canvas(W.QWidget):
                 p.setPen(G.QColor("#b3cddc"))
                 p.drawText(self.rect().adjusted(24,24,-24,-24), Qt.AlignCenter | Qt.TextWordWrap, self.doc.message)
                 return
-            if self.image:
-                dest = self.rect_of(self.image_box)
-                # Crop in source coordinates to avoid the raster engine's coordinate
-                # limit after a deep wheel zoom. Keep very thin reticles visible.
-                if dest.width()>0 and dest.height()>0:
-                    dest.setWidth(max(1., dest.width()))
-                    dest.setHeight(max(1., dest.height()))
-                    clip = dest.intersected(C.QRectF(self.rect()))
-                    if not clip.isEmpty():
-                        sx,sy = self.image.width()/dest.width(), self.image.height()/dest.height()
-                        src = C.QRectF((clip.left()-dest.left())*sx,(clip.top()-dest.top())*sy,
-                                       clip.width()*sx,clip.height()*sy)
-                        p.drawImage(clip,self.image,src)
+            self.draw_image(p)
             def mark(box, color, dashed=False):
                 rect = self.rect_of(box)
                 if rect.width()<3 and rect.height()<3:
@@ -245,6 +259,8 @@ class Editor(W.QDialog):
         self.generation = None
         self.quick = QuickView(self)
         self.quick.ready.connect(self._quick_ready)
+        self.quick.progress.connect(self._quick_progress)
+        self.meter = self._tile_rev = None
         self.frames = Frames()
         self.preview_name = None
         self.started = self.first_preview = self.first_frame = None
@@ -294,6 +310,7 @@ class Editor(W.QDialog):
         bar.addWidget(self.meta,1)
         bar.addWidget(self.diagnose)
         bar.addWidget(self.save)
+        self.fullscreen = FullScreen(self,bar)
         self.warning = W.QLabel()
         self.warning.setTextFormat(Qt.PlainText)
         self.warning.setWordWrap(True)
@@ -333,6 +350,11 @@ class Editor(W.QDialog):
         self.layers.currentRowChanged.connect(self.layer_changed)
         f.addWidget(self.layers)
         row(button("全部显示", lambda:self.select(True)),button("仅当前层", lambda:self.select(False)),self.layer_fit)
+        self.display_mode = W.QComboBox()
+        self.display_mode.addItems(["自动 · 兼顾速度与细节", "精细轮廓", "仅看边线"])
+        self.display_mode.setToolTip("精细轮廓允许更多图形，耗时会增加。边线模式便于查看被大面积填充遮住的层。极密集区域仍可能显示分布示意。只影响预览。")
+        self.display_mode.currentIndexChanged.connect(self.schedule)
+        row("预览方式",self.display_mode)
         title("02    按掩模坐标定位")
         self.x, self.y = (number(0, -1e6,1e6,9) for _ in range(2))
         form = W.QFormLayout()
@@ -381,6 +403,19 @@ class Editor(W.QDialog):
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.PlainText)
         self.status.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+        # Reserve the row even while idle. Hiding it would resize the canvas
+        # and enqueue yet another render after each completed frame.
+        self.stage = W.QLabel("等待打开文件")
+        self.stage.setFixedWidth(188)
+        self.progress = W.QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(8)
+        self.progress.setStyleSheet("QProgressBar{background:#d4e3ec;border:none;border-radius:4px} QProgressBar::chunk{background:#008985;border-radius:4px}")
+        self.progress.setValue(0)
+        activity = W.QHBoxLayout()
+        activity.addWidget(self.stage)
+        activity.addWidget(self.progress,1)
+        root.addLayout(activity)
         bottom = W.QHBoxLayout()
         bottom.addWidget(self.status,1)
         bottom.addWidget(self.coords)
@@ -416,7 +451,8 @@ class Editor(W.QDialog):
         self.preview_name = None
         self._first_cell = False
         self._frame_key = None
-        self.generation = None
+        self.generation = self.meter = self._tile_rev = None
+        self._show_stage("未载入源文件",0)
         self.timer.stop()
         self.delay.stop()
         if self.pipe:
@@ -643,6 +679,44 @@ class Editor(W.QDialog):
         if path and self.discard():
             self.load_file(path)
 
+    def _show_stage(self, text, percent=None):
+        limit = 0 if percent is None else 100
+        if self.progress.maximum() != limit:
+            self.progress.setRange(0, limit)
+        if percent is not None:
+            if self.progress.value() != percent:
+                self.progress.setValue(percent)
+            if percent:
+                text += f"  {percent}%"
+        if self.stage.text() != text:
+            self.stage.setText(text)
+
+    def _quick_progress(self, value):
+        if self.busy == "open" and self._first_cell:
+            self._show_stage("生成快速概览",value)
+
+    def _tile(self, data):
+        revision, tiles = data
+        if self.busy != "frame" or revision != self.revision or revision != self.requested[0]:
+            return
+        _,box,w,h = self.requested
+        c = self.canvas
+        for left,top,(th,tw),raw in tiles:
+            if not (0 <= left < left+tw <= w and 0 <= top < top+th <= h
+                    and len(raw) == tw*th*4):
+                continue
+            if self._tile_rev != revision:
+                base = G.QImage(w,h,G.QImage.Format_RGB32)
+                base.fill(G.QColor(BACKGROUND))
+                with G.QPainter(base) as painter:
+                    painter.scale(w/c.width(),h/c.height())
+                    c.draw_image(painter)
+                c.image, c.image_box, c.beacons = base, box, []
+                self._tile_rev = revision
+            with G.QPainter(c.image) as painter:
+                painter.drawImage(left,top,G.QImage(raw,tw,th,tw*4,G.QImage.Format_RGB32))
+        c.update()
+
     def _quick_ready(self, name, bounds, image):
         if self.busy not in ("open","inspect") or not self._first_cell:
             return
@@ -666,6 +740,7 @@ class Editor(W.QDialog):
         self.started = perf_counter()
         self._first_cell = True
         self.busy = "open"
+        self._show_stage("读取完整 GDS 库…")
         self.quick.start(self.path)
         self.status.setText("正在读取完整 GDS 库…")
         self.meta.setText("正在打开文件…")
@@ -674,7 +749,8 @@ class Editor(W.QDialog):
         self.pipe, child = ctx.Pipe()
         try:
             self.generation = ctx.RawValue("I",0)
-            self.process = ctx.Process(target=serve, args=(child, str(self.path), self.generation), daemon=True)
+            self.meter = ctx.RawValue("I",0)
+            self.process = ctx.Process(target=serve, args=(child, str(self.path), self.generation, self.meter), daemon=True)
             self.process.start()
             self.timer.start()
         except Exception as exc:
@@ -686,6 +762,11 @@ class Editor(W.QDialog):
         if not self.pipe or self.busy:
             return
         self.busy = op
+        if self.meter is not None:
+            self.meter.value = 0
+        if op in ("inspect","frame"):
+            self._tile_rev = None
+            self._show_stage("建立空间索引" if op=="inspect" else "绘制当前视野",0)
         self.sync()
         try:
             self.pipe.send((op,args))
@@ -696,6 +777,14 @@ class Editor(W.QDialog):
         self.clear_document(message)
 
     def poll(self):
+        if self.busy=="open" and self.quick.worker is None:
+            # The GDS reader itself does not expose byte progress.
+            self._show_stage("读取完整 GDS 库…")
+        elif self.meter is not None and self.busy in ("inspect","frame"):
+            if self.busy=="inspect":
+                self._show_stage("建立空间索引",self.meter.value)
+            elif self.requested[0]==self.revision:
+                self._show_stage("绘制当前视野",self.meter.value)
         if self.started is not None and self.busy in ("open","inspect"):
             now = perf_counter()
             if now - self._last_tick > .2:
@@ -714,7 +803,17 @@ class Editor(W.QDialog):
         except (OSError,EOFError):
             self.fail("读取进程已退出，请检查可用内存与文件。")
             return
+        if op=="tile":
+            self._tile(data)
+            return
         prev, self.busy = self.busy, None
+        if prev in ("frame","inspect"):
+            if op=="error":
+                self._show_stage("加载出错",0)
+            elif op=="superseded" or (prev=="frame" and self.requested[0]!=self.revision):
+                self._show_stage("更新视野…",0)
+            else:
+                self._show_stage("预览就绪" if op=="frame" else "索引完成",100)
         if op=="error" and prev=="frame" and self.requested[0] != self.revision:
             op = "superseded"
         if op=="fatal":
@@ -910,8 +1009,10 @@ class Editor(W.QDialog):
         self.delay.start()
 
     def _key(self):
-        return (self.canvas.limits(),min(self.canvas.width(),4096),min(self.canvas.height(),4096),
-                tuple(self.visible_specs.items()))
+        c = self.canvas
+        scale = min(c.devicePixelRatioF(),4096/max(c.width(),c.height()))
+        return (c.limits(),max(1,round(c.width()*scale)),max(1,round(c.height()*scale)),
+                self.display_mode.currentIndex(),tuple(self.visible_specs.items()))
 
     def _reuse(self, key):
         cached = self.frames.get(key)
@@ -920,6 +1021,7 @@ class Editor(W.QDialog):
         self.delay.stop()
         self.pending = False
         image, self.canvas.caption, self.ink_pixels, self.canvas.beacons = cached
+        self._show_stage("预览就绪",100)
         self.canvas.image = G.QImage(image)
         self.canvas.image_box = key[0]
         self.canvas.setToolTip(self.canvas.caption)
@@ -934,9 +1036,9 @@ class Editor(W.QDialog):
             return
         self.pending = False
         self._frame_key = key
-        box,w,h,_ = key
+        box,w,h,mode,_ = key
         self.requested = self.revision, box,w,h
-        self.request("frame", self.visible_specs, box,w,h,self.revision)
+        self.request("frame", self.visible_specs, box,w,h,mode,self.revision)
 
     def edit_region(self):
         if not self.bounds or not self.current_spec():

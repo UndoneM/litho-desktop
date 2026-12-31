@@ -8,7 +8,7 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from gds_window import _Transform, _box, _explicit, _grid, _hits, _overlap, _specs
+from gds_window import _Transform, _box, _expanded, _explicit, _grid, _hits, _overlap, _specs
 
 
 # Fixed-point edge weights avoid floating-point residue in empty regions.
@@ -112,15 +112,57 @@ def _axis_edges(lo, hi, indices, pitch, factor, scale, size, weighted):
     return ids, diff[ids]
 
 
+def _clusters(boxes, limit):
+    """Split the widest spread of feature centers first, in screen space."""
+    groups = []
+
+    def add(rows):
+        centers = (rows[:, :2] + rows[:, 2:]) * .5
+        lo, hi = centers.min(axis=0), centers.max(axis=0)
+        axis = int(np.argmax(hi-lo))
+        groups.append((hi[axis]-lo[axis], rows, centers[:, axis],
+                       (lo[axis]+hi[axis])*.5))
+
+    add(boxes)
+    while len(groups) < limit:
+        k = max(range(len(groups)), key=lambda i: groups[i][0])
+        spread, rows, values, mid = groups[k]
+        if spread <= .5:
+            break
+        left = values < mid
+        if left.all() or not left.any():
+            break
+        groups.pop(k)
+        add(rows[left])
+        add(rows[~left])
+    result = []
+    for _, rows, _, _ in groups:
+        x, y, u, v = rows.T
+        result.append((x.min(), y.min(), u.max(), v.max()))
+    return result
+
+
 class _Overview:
     check = None
+    progress = None
+    last = -1.
+
+    def report(self, fraction):
+        if self.progress is not None and fraction-self.last >= .01:
+            self.last = fraction
+            self.progress(fraction)
 
     def __init__(self, specs, box, w, h):
         self.specs, self.box, self.w, self.h = specs, box, w, h
         x, y, u, v = box
         self.sx, self.sy = w/(u-x), h/(v-y)
         self.center = complex(x/2+u/2, y/2+v/2)
-        self.half = max(u-x, v-y)/2
+        self.half = (u-x)/2, (v-y)/2
+        # Shared across all overflow attempts, including failed collections.
+        self.extra_boxes = 65536
+        self.extra_refs = 1024
+        self.extra_parts = 512
+        self.extra_work = 1048576
         self.selected = {}
         # Per render, at most 128 pairs of 4097 int64 vectors (~8 MiB).
         self.axis_edges = lru_cache(maxsize=128)(_axis_edges)
@@ -221,7 +263,66 @@ class _Overview:
         if collect(node, t) and parts:
             return parts
 
-    def repeat(self, rep, t, rect, visit, budget):
+    def sparse(self, node, transform, rep, parent, budget, cost):
+        """Only invoked when per-copy traversal would paint the whole cell."""
+        # Reserve a proportional share for later siblings. Otherwise the
+        # same array can be detailed at one edge and solid at the other.
+        limit = min(128, max(4, budget // 8), self.extra_parts, self.extra_work // cost)
+        if rep.columns is None:
+            limit = min(limit, 262144 // rep.size)
+        if limit < 2 or not self.extra_boxes:
+            return False
+
+        # Subtract the full displacement envelope before inverting the
+        # transform. A distant base copy can still move into the viewport.
+        linear = _Transform(parent.scale, parent.flip, parent.angle)
+        a, b, c, d = _project(linear, _expanded((0., 0., 0., 0.), rep))
+        center = self.center - complex((a+c)/2, (b+d)/2)
+        half = self.half[0]+(c-a)/2, self.half[1]+(d-b)/2
+        chunks = []
+
+        def collect(node, t):
+            window = t.window(center, *half)
+            for spec, table in node.tables:
+                if spec not in self.specs or not _overlap(table.bounds, window):
+                    continue
+                if len(table.items) > self.extra_boxes:
+                    if table.order is None or len(table.blocks) > self.extra_boxes:
+                        return False
+                    boxes = table.blocks
+                else:
+                    boxes = table.boxes
+                self.extra_boxes -= len(boxes)
+                ids = _hits(boxes, window)
+                if len(ids):
+                    chunks.append(np.column_stack(self.pixels(_project(t, boxes[ids].T))))
+            for child, refs in node.children:
+                if self.specs.isdisjoint(child.specs) or not _overlap(refs.bounds, window):
+                    continue
+                if len(refs.items) > self.extra_refs:
+                    return False
+                self.extra_refs -= len(refs.items)
+                for i in _hits(refs.boxes, window):
+                    ref = refs.items[i]
+                    if ref.repetition.size or not collect(child, t.child(ref)):
+                        return False
+            return True
+
+        if not collect(node, transform):
+            return False
+        if not chunks:
+            return True
+        boxes = np.concatenate(chunks)
+        parts = boxes if len(boxes) <= limit else _clusters(boxes, min(32, limit))
+        self.extra_parts -= len(parts)
+        self.extra_work -= cost*len(parts)
+        for i, part in enumerate(parts):
+            if self.check is not None and i % 16 == 0:
+                self.check()
+            self.repeat(rep, parent, part, None, 0)
+        return True
+
+    def repeat(self, rep, t, rect, visit, budget, fallback=None):
         x, y, u, v = rect
 
         def step(z):
@@ -233,12 +334,14 @@ class _Overview:
             hit = (x+dx < self.w) & (y+dy < self.h) & (u+dx > 0) & (v+dy > 0)
             visible = int(hit.sum())
             if visit and 0 < visible <= budget:
-                for offset in offsets[hit]:
-                    visit(offset, budget//visible)
+                for i, offset in enumerate(offsets[hit]):
+                    visit(offset, budget//visible, i, visible)
             else:
                 self.paint(x+dx, y+dy, u+dx, v+dy, weighted=u-x >= 1 and v-y >= 1)
 
         if rep.columns is None:
+            if fallback and self.sparse(*fallback, rep, t, budget, rep.size):
+                return
             dx, dy = _explicit(rep)
             if len(dx) >= 65536:
                 visit = None
@@ -259,14 +362,27 @@ class _Overview:
         dense_i = len(cols) == 1 or max(abs(ax), abs(ay)) <= 1
         dense_j = len(rows) == 1 or max(abs(bx), abs(by)) <= 1
         limit = max(65536, 4*self.w*self.h)
-        if count > 4096 and ((dense_i and len(cols) > 1) or
-                             (dense_j and len(rows) > 1)):
+        sweep = count > 4096 and ((dense_i and len(cols) > 1) or
+                                  (dense_j and len(rows) > 1))
+        stripes = max(4096, 2*(self.w+self.h))
+        if fallback and count > budget:
+            # A dense sweep costs one scan per sparse stripe. Otherwise
+            # bound the extra corner updates across all template parts.
+            if sweep:
+                lines = 1 if dense_i and dense_j else (len(rows) if dense_i else len(cols))
+                # Even a short stripe has a fixed Python/NumPy setup cost.
+                cost = max(512, self.h) * (1 if lines > stripes else lines)
+            else:
+                cost = count
+            if self.sparse(*fallback, rep, t, budget, cost):
+                return
+        if sweep:
             # Keep widely spaced stripes separate even for billions of
             # copies along the other axis.
             if not dense_i:
                 cols, rows, z, w = rows, cols, w, z
                 dense_j = False
-            if dense_j or len(rows) > max(4096, 2*(self.w+self.h)):
+            if dense_j or len(rows) > stripes:
                 lines = [rows.start]
                 span = len(rows)-1
             else:
@@ -303,24 +419,49 @@ class _Overview:
             j, i = np.divmod(np.arange(start, min(start+65536, count)), len(cols))
             batch((i+cols.start)*z + (j+rows.start)*w)
 
-    def node(self, node, t, budget):
+    def node(self, node, t, budget, span=None):
         window = self.box
         if t.origin or t.factor != 1 or t.flip:
-            window = t.window(self.center, self.half)
+            window = t.window(self.center, *self.half)
+        if span:
+            start, end = span
+            total = sum(len(table.items) for spec, table in node.tables if spec in self.specs)
+            total += sum(len(refs.items) for child, refs in node.children
+                         if not self.specs.isdisjoint(child.specs) and _overlap(refs.bounds, window))
+        done = 0
+
+        def draw(table, child=None, selected=None):
+            nonlocal done
+            interval = None
+            if span:
+                lo = start + (end-start)*done/total
+                done += len(table.items)
+                interval = lo, start + (end-start)*done/total
+            self.table(table, t, window, child, selected, budget, interval)
+            if interval:
+                self.report(interval[1])
+
         for spec, table in node.tables:
             if spec in self.specs:
-                self.table(table, t, window, None, None, budget)
+                draw(table)
         for child, refs in node.children:
             if not self.specs.isdisjoint(child.specs) and _overlap(refs.bounds, window):
                 selected = child.selected(self.specs, self.selected)
-                self.table(refs, t, window, child, selected, budget)
+                draw(refs, child, selected)
 
-    def table(self, table, t, window, child, selected, budget):
+    def table(self, table, t, window, child, selected, budget, span):
+        done = 0
         for ids in _visible(table, window):
             if self.check is not None:
                 self.check()
             if not len(ids):
                 continue
+            if span:
+                lo, hi = span
+                start = lo + (hi-lo)*done/len(table.items)
+                done += len(ids)
+                end = lo + (hi-lo)*done/len(table.items)
+                self.report(start)
             # A fully visible batch can project a view without a gather.
             rows = slice(ids.start, ids.stop) if isinstance(ids, range) else ids
             x, y, u, v = self.pixels(_project(t, table.boxes[rows].T))
@@ -342,7 +483,14 @@ class _Overview:
                 plain = large[~repeated]
                 self.paint(x[plain], y[plain], u[plain], v[plain])
                 large = large[repeated]
-            for k in large:
+            if span and len(large):
+                stride = (end-start)/len(large)
+            for pos, k in enumerate(large):
+                if span:
+                    base_progress = start + stride*pos
+                    self.report(base_progress)
+                if self.check is not None and pos and pos % 256 == 0:
+                    self.check()
                 item = table.items[ids[k]]
                 rep = item.repetition
                 if child is None:
@@ -351,14 +499,23 @@ class _Overview:
                     base = _project(t, _box(p))
                     visit = None
                 else:
-                    base = _project(t.child(item), selected)
+                    transform = t.child(item)
+                    base = _project(transform, selected)
 
-                    def visit(offset, remaining, item=item):
-                        self.node(child, t.child(item, offset), remaining)
+                    def visit(offset, remaining, i=0, count=1):
+                        interval = None
+                        if span:
+                            lo = base_progress + stride*i/count
+                            self.report(lo)
+                            if stride/count >= .01:
+                                interval = lo, lo + stride/count
+                        self.node(child, t.child(item, offset), remaining, interval)
                 rect = self.pixels(base)
-                if max(rect[2]-rect[0], rect[3]-rect[1]) <= 2 or not share:
+                resolvable = max(rect[2]-rect[0], rect[3]-rect[1]) > 2
+                if not resolvable or not share:
                     visit = None
                 if rep.size:
+                    fallback = None
                     # Merging a sparse cell's enclosing box fills every gap
                     # between its features. Sweep the component boxes instead.
                     # Keep the normal per-copy traversal for small arrays.
@@ -368,21 +525,24 @@ class _Overview:
                         work = share
                         if rep.columns is None:
                             work = min(work, max(2, 262144 // rep.size))
-                        parts = self.template(child, t.child(item), work)
+                        parts = self.template(child, transform, work)
                         if parts:
                             for part in parts:
                                 self.repeat(rep, t, part, None, 0)
                             continue
-                    self.repeat(rep, t, rect, visit, share)
+                    if child is not None and resolvable and rep.size > share:
+                        fallback = child, transform
+                    self.repeat(rep, t, rect, visit, share, fallback)
                 elif visit:
                     visit(0j, share)
                 else:
                     self.paint(*rect)
 
 
-def overview(index, specs, box, width, height, *, check=None):
+def overview(index, specs, box, width, height, *, check=None, progress=None):
     """Approximate selected occupancy in a flat nm box, with +Y at row zero.
 
+    Optional progress(fraction) reports traversal, prefix sums and shading.
     Intensities count overlapping projected boxes on a compressed scale.
     Merged repetition regions count as one. Use WindowIndex.polygons for detail.
     """
@@ -396,8 +556,17 @@ def overview(index, specs, box, width, height, *, check=None):
         raise ValueError("视窗宽高必须为正，边界坐标必须有限且有序")
     specs = _specs(specs)
     box = (x, y, u, v)
+    if progress is not None:
+        progress(0.)
+    result = _cached_render(index, specs, box, w, h, check, progress)
+    if progress is not None:
+        progress(1.)
+    return result
+
+
+def _cached_render(index, specs, box, w, h, check, progress):
     if w*h > _CACHE_BYTES or len(specs) > 256:
-        return _render(index, specs, box, w, h, check=check)
+        return _render(index, specs, box, w, h, check=check, progress=progress)
 
     # Exact windows only: even subpixel shifts can change sparse occupancy.
     key = specs, box, w, h
@@ -409,7 +578,7 @@ def overview(index, specs, box, width, height, *, check=None):
     if image is not None:
         return image.copy()
 
-    result = _render(index, specs, box, w, h, check=check)
+    result = _render(index, specs, box, w, h, check=check, progress=progress)
     saved = result.copy()
     with _lock:
         cache = _views.setdefault(index, OrderedDict())
@@ -421,15 +590,24 @@ def overview(index, specs, box, width, height, *, check=None):
     return result
 
 
-def _render(index, specs, box, w, h, check=None):
+def _render(index, specs, box, w, h, check=None, progress=None):
     view = _Overview(specs, box, w, h)
     view.check = check
-    view.node(index._root, _Transform(), 4096)
+    view.progress = progress
+    view.report(.03)
+    view.node(index._root, _Transform(), 4096, (.03, .75) if progress is not None else None)
+    view.report(.75)
     if check is not None:
         check()
     counts = view.diff
     counts.cumsum(axis=1, out=counts)
+    view.report(.81)
+    if check is not None:
+        check()
     counts.cumsum(axis=0, out=counts)
+    view.report(.89)
+    if check is not None:
+        check()
     counts = counts[-2::-1, :-1]
     peak = int(counts.max())
     if not peak:
@@ -443,9 +621,12 @@ def _render(index, specs, box, w, h, check=None):
         result = np.zeros((h, w), dtype=np.uint8)
         scale = 231 / np.log1p((peak-low)/(_FULL+low))
         for start in range(0, h, 128):
+            if check is not None:
+                check()
             block = counts[start:start+128]
             hit = block > 0
             values = np.log1p((block[hit]-low)/(_FULL+low))
             result[start:start+128][hit] = np.rint(24 + scale*values)
+            view.report(.9 + .09*min(h, start+128)/h)
         return result
     return _RAMP[counts]

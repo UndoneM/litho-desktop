@@ -287,7 +287,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.82');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.83');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -421,7 +421,7 @@ class Window(W.QMainWindow):
             self.results[self.mode]=(self.record,self.stale)
             self.positions[self.mode]=([w.value() for w in self.sliders],self.tabs.currentIndex())
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.82    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.83    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -676,7 +676,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.82',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.83',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'

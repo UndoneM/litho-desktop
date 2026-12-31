@@ -1,5 +1,6 @@
 """Full-mask GDS document service. All lengths are mask nm unless specified."""
 from pathlib import Path
+from time import perf_counter
 import math
 
 import gdstk
@@ -50,7 +51,7 @@ class EditedIndex:
                 yield from gds_patch._boolean(p,[roi],"and")
 
 
-def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None):
+def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None, edges=False):
     """Rasterize in device coordinates. Visibility marks never enter the index."""
     display = G.QImage(w, h, G.QImage.Format_RGB32)
     display.fill(G.QColor(BACKGROUND))
@@ -67,6 +68,15 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None):
             pts = item.points
             pts[:, 0] = (pts[:, 0]-x0)*sx
             pts[:, 1] = (y1-pts[:, 1])*sy
+            # A filled layer may cover every feature underneath. Wireframe uses
+            # the original path, avoiding artificial strokes along clip edges.
+            if edges and np.max(np.abs(pts)) < 30000:
+                p.setRenderHint(G.QPainter.Antialiasing, True)
+                p.setPen(G.QPen(color, 0))
+                p.setBrush(C.Qt.NoBrush)
+                p.drawPolygon(G.QPolygonF([C.QPointF(x,y) for x,y in pts]))
+                visible += 1
+                continue
             poly = gdstk.Polygon(pts)
             (x, y), (u, v) = poly.bounding_box()
             if x >= w or y >= h or u <= 0 or v <= 0:
@@ -85,6 +95,13 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None):
                 if area <= 0:
                     continue
                 visible += 1
+                if edges:
+                    # Very long edges are clipped explicitly before Qt; stroking
+                    # the clipped polygon would invent an edge on the viewport.
+                    p.setRenderHint(G.QPainter.Antialiasing, True)
+                    p.setPen(G.QPen(color, 0))
+                    _stroke_clipped(p,pts,w,h)
+                    break
                 if min(u-x, v-y) < 1:
                     # Snap only unresolved axes. Qt's cosmetic pen can
                     # round a horizontal edge into the next row or offscreen.
@@ -111,21 +128,157 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None):
     return (pixels, visible, marked) if with_stats else pixels
 
 
-def render(index, colors, box, width, height, patches, *, check=None):
-    """Return mapped RGB32 pixels. Overview brightness is never used for exposure."""
-    w, h = int(width), int(height)
-    if not (0 < w <= 4096 and 0 < h <= 4096):
-        raise ValueError("预览尺寸无效")
+def _stroke_clipped(painter, pts, w, h):
+    # Liang–Barsky clipping for coordinates outside Qt's raster range.
+    x,y = pts[-1]
+    for u,v in pts:
+        dx,dy = u-x,v-y
+        a,b = 0.,1.
+        for step,offset in ((-dx,x),(dx,w-x),(-dy,y),(dy,h-y)):
+            if step < 0:
+                a = max(a,offset/step)
+            elif step > 0:
+                b = min(b,offset/step)
+            elif offset < 0:
+                a = 2.
+        if a <= b:
+            painter.drawLine(C.QLineF(x+a*dx,y+a*dy,x+b*dx,y+b*dy))
+        x,y = u,v
+
+
+def _collect(index, colors, box, patches, check, limit, vertices):
     shapes, points = [], 0
     for shape in gds_patch.iter_polys(index, colors, box, patches):
-        if check is not None and not (len(shapes) & 255):
+        if check is not None and not (len(shapes) & 127):
             check()
         points += shape.size
-        if len(shapes) >= 4500 or points > 55000:
-            break
+        if len(shapes) >= limit or points > vertices:
+            return shapes, shape
         shapes.append(shape)
-    else:
-        pixels, visible, marked = detailed(shapes, box, w, h, colors, with_stats=True, check=check)
+    return shapes, None
+
+
+def _sample_visible(shapes, box, w, h):
+    """Check projected spans, not the number of elements in the source file."""
+    x,y,u,v = box
+    sx,sy = w/(u-x), h/(v-y)
+    for i in range(0,len(shapes),max(1,len(shapes)//96)):
+        (a,b),(c,d) = shapes[i].bounding_box()
+        if max((c-a)*sx,(d-b)*sy)>2:
+            return True
+    return False
+
+
+def _other_regions(index, colors, box, w, h, check):
+    """A dense first layer can hide isolated features in a later layer."""
+    x,y,u,v = box
+    dx,dy = (u-x)/3,(v-y)/3
+    for j in range(3):
+        for i in range(3):
+            probe = (x+i*dx,y+j*dy,x+(i+1)*dx,y+(j+1)*dy)
+            few,extra = _collect(index,colors,probe,[],check,6,55000)
+            if _sample_visible(few or ([extra] if extra is not None else []),box,w,h):
+                return True
+    return False
+
+
+def _overview(index, colors, box, w, h, check, progress):
+    occ = gds_lod.overview(index, set(colors), box, w,h,check=check,progress=progress)
+    if check is not None:
+        check()
+    low, high = int(occ.min()), int(occ.max())
+    caption = "源版图分布示意  ·  放大查看实际轮廓"
+    if low == high:
+        caption = "源版图分布示意  ·  当前尺度密集同色，放大或选择精细轮廓"
+    ramp = np.arange(256) / 255
+    ramp = np.where(ramp > 0, .25 + .75*np.sqrt(ramp), 0)
+    base = np.array([51,33,13,255])
+    hot = np.array([202,220,80,255])
+    lut = np.rint(base + ramp[:,None]*(hot-base)).astype(np.uint8)
+    return lut[occ].view(np.uint32).reshape(h,w),caption,high
+
+
+def _tiles(index, colors, box, w, h, patches, check, progress, partial, mode):
+    """Render resolvable tiles first. Only dense *local* regions may fall back.
+
+    Tile boundaries land on device pixels. The bleed keeps the clip boundary
+    outside the displayed crop so adjacent tiles agree even with antialiasing.
+    """
+    x,y,u,v = box
+    dx,dy = (u-x)/w,(v-y)/h
+    out = np.empty((h,w),np.uint32)
+    overview = None
+    done = marked = coarse = 0
+    # The work cap prevents a repeated, nearly coincident array from expanding.
+    remaining = 420000 if mode else 155000
+    def tile(l,t,r,b):
+        nonlocal remaining,done,overview,marked,coarse
+        if check:
+            check()
+        tw,th = r-l,b-t
+        margin = 2
+        local = (x+(l-margin)*dx,v-(b+margin)*dy,x+(r+margin)*dx,v-(t-margin)*dy)
+        pw,ph = tw+2*margin,th+2*margin
+        # Reserve a small query even after the shared budget runs out.
+        # A dense central cluster must not erase isolated shapes near the edge.
+        budget = max(384,min(remaining, 17000 if mode else 6200))
+        shapes, extra = _collect(index, colors, local, patches, check, budget,
+                                 600000 if mode else 210000)
+        if extra is not None:
+            if (remaining and max(tw,th)>150 and
+                    (mode or _sample_visible(shapes or [extra],local,pw,ph))):
+                if tw>=th:
+                    mid=(l+r)//2
+                    tile(l,t,mid,b)
+                    tile(mid,t,r,b)
+                else:
+                    mid=(t+b)//2
+                    tile(l,t,r,mid)
+                    tile(l,mid,r,b)
+                return
+            if overview is None:
+                overview,_,_ = _overview(index,colors,box,w,h,check,None)
+            out[t:b,l:r] = overview[t:b,l:r]
+            coarse += tw*th
+            remaining = max(0,remaining-len(shapes))
+        else:
+            remaining = max(0,remaining-len(shapes))
+            raw,_,small = detailed(shapes,local,pw,ph,colors,with_stats=True,check=check,
+                                   edges=mode==2)
+            marked += small
+            pixels = np.frombuffer(raw,np.uint32).reshape(ph,pw)
+            out[t:b,l:r] = pixels[margin:margin+th,margin:margin+tw]
+        done += tw*th
+        if progress:
+            progress(done/(w*h))
+        if partial and done < w*h:
+            partial(l,t,out[t:b,l:r])
+    cols, rows = math.ceil(w/460),math.ceil(h/380)
+    tiles = [(i*w//cols,j*h//rows,(i+1)*w//cols,(j+1)*h//rows)
+             for i in range(cols) for j in range(rows)]
+    for rect in sorted(tiles,key=lambda a:(a[0]+a[2]-w)**2+(a[1]+a[3]-h)**2):
+        tile(*rect)
+    label = "分区轮廓" if mode!=2 else "分区边线"
+    if coarse:
+        label += f"  ·  密集区约 {coarse/(w*h):.0%} 为源图分布示意，请继续放大"
+    elif marked:
+        label += "  ·  亚像素图形以最小 1 像素标记示意"
+    if mode==2 and not np.any(out != G.QColor(BACKGROUND).rgb()):
+        label += "  ·  窗内没有可见边线，缩小或切换填充"
+    return out.tobytes(),label
+
+
+def render(index, colors, box, width, height, patches, *, check=None,mode=0,progress=None,partial=None):
+    """Return RGB32 pixels. Overview brightness is never used for exposure."""
+    w,h = int(width),int(height)
+    if not (0<w<=4096 and 0<h<=4096 and mode in (0,1,2)):
+        raise ValueError("预览尺寸或显示模式无效")
+    shapes,extra = _collect(index,colors,box,patches,check,4500,55000)
+    if progress:
+        progress(.08)
+    if extra is None:
+        pixels, visible, marked = detailed(shapes, box,w,h, colors, with_stats=True,
+                                           check=check,edges=mode==2)
         if not colors:
             return pixels, "未选择显示图层"
         if not visible:
@@ -133,36 +286,28 @@ def render(index, colors, box, width, height, patches, *, check=None):
                     tuple(p["spec"]) in colors and p["polys"] for p in patches):
                 return pixels, "所选图层为空，无图形"
             return pixels, "当前视野内无图形"
-        caption = f"轮廓预览  ·  {len(shapes):,} 个候选图形"
+        caption = ("仅看边线" if mode==2 else "轮廓预览")+f"  ·  {len(shapes):,} 个候选图形"
         if marked:
             caption += "  ·  亚像素图形以最小 1 像素标记示意"
-        rgb = np.frombuffer(pixels, np.uint32)
-        if rgb.min() == rgb.max():
+        rgb = np.frombuffer(pixels,np.uint32)
+        if rgb.min()==rgb.max():
             if rgb[0] == G.QColor(BACKGROUND).rgb():
-                caption += "  ·  未绘出可见像素，请放大查看"
+                caption += ("  ·  窗内没有可见边线，缩小或切换填充" if mode==2 else
+                            "  ·  未绘出可见像素，请放大查看")
             else:
                 caption += "  ·  视野内同色，请缩放或分层查看"
         return pixels, caption
 
-    # The hierarchy excludes edits. A zero overview despite candidates
-    # must not be presented as an empty layer or a complete rendering.
-    occ = gds_lod.overview(index, set(colors), box, w, h, check=check)
-    if check is not None:
-        check()
-    low, high = int(occ.min()), int(occ.max())
+    advance = (lambda f:progress(.08+.9*f)) if progress else None
+    # A dense neighbour should never replace resolvable contours in another tile.
+    if mode or (w*h>=32768 and (patches or _sample_visible(shapes or [extra],box,w,h)
+                                or _other_regions(index,colors,box,w,h,check))):
+        return _tiles(index,colors,box,w,h,patches,check,advance,partial,mode)
+    pixels, caption, high = _overview(index,colors,box,w,h,check,advance)
     if not high:
-        # The first polygon alone may have exceeded the vertex budget.
-        pixels = detailed(shapes or [shape], box, w, h, colors)
+        pixels = detailed(shapes or [extra], box,w,h,colors,check=check)
         return pixels, "源版图概览结果为零  ·  仅示意部分候选图形，请放大查看轮廓"
-    caption = "源版图分布示意  ·  放大查看实际轮廓"
-    if low == high:
-        caption = "源版图分布示意  ·  当前尺度密集同色，放大查看实际轮廓"
-    ramp = np.arange(256) / 255
-    ramp = np.where(ramp > 0, .25 + .75*np.sqrt(ramp), 0)
-    base = np.array([51,33,13,255])
-    hot = np.array([202,220,80,255])
-    lut = np.rint(base + ramp[:,None]*(hot-base)).astype(np.uint8)
-    return lut[occ].tobytes(), caption
+    return pixels.tobytes(), caption
 
 
 def ranked_tops(tops):
@@ -223,11 +368,11 @@ class Document(Session):
         if boxes:
             return tuple(fn(b[k] for b in boxes) for k,fn in enumerate((min,min,max,max)))
 
-    def dispatch(self, op, args, *, check=None):
+    def dispatch(self, op, args, *, check=None, progress=None, partial=None):
         if self.notice and op in ("edit","commit","history","save","extract"):
             raise ValueError("兼容预览仅供查看，不能编辑、曝光或另存。")
         if op == "inspect":
-            self.dispatch("cell",args)
+            self.dispatch("cell",args,progress=progress)
             specs = set(self.index._root.specs)
             specs.update(tuple(p["spec"]) for p in self.patches if p["polys"])
             return self.display_bounds(specs),sorted(specs)
@@ -239,13 +384,15 @@ class Document(Session):
             name, = args
             if name != self.name:
                 self.index = self.name = None
-                self.index = WindowIndex(self.cells[name])
+                self.index = WindowIndex(self.cells[name],progress=progress)
                 self.name = name
             return self.index.bounds
         if op == "view":
             return render(self.index, *args, self.patches)
         if op == "frame":
-            raw, caption = render(self.index, *args, self.patches, check=check)
+            mode = args[4] if len(args)>4 else 0
+            raw, caption = render(self.index,*args[:4],self.patches,check=check,mode=mode,
+                                  progress=progress,partial=partial)
             background = G.QColor(BACKGROUND).rgb()
             rgb = np.frombuffer(raw,np.uint32)
             return raw,caption,int(np.count_nonzero(rgb != background))
@@ -289,7 +436,7 @@ class _Superseded(Exception):
     """A newer viewport is available. Editing and extraction never use this path."""
 
 
-def serve(pipe, path, generation=None):
+def serve(pipe, path, generation=None, meter=None):
     try:
         try:
             doc = Document(path)
@@ -300,16 +447,32 @@ def serve(pipe, path, generation=None):
         while True:
             op, args = pipe.recv()
             try:
-                if op=="frame" and generation is not None and len(args)==5:
+                def progress(f):
+                    if meter is not None:
+                        meter.value = min(99,max(0,int(f*100)))
+                if op=="frame" and generation is not None and len(args) in (5,6):
                     expected = args[-1]
+                    last = perf_counter()
+                    pending = []
+                    def partial(l,t,data):
+                        nonlocal last
+                        if meter is None:
+                            return
+                        pending.append((l,t,data.shape,data.tobytes()))
+                        now = perf_counter()
+                        if now-last >= .065 or len(pending)>=8:
+                            check()
+                            pipe.send(("tile",(expected,pending)))
+                            pending.clear()
+                            last = now
                     def check():
                         if generation.value != expected:
                             raise _Superseded()
                     check()
-                    result = doc.dispatch(op, args[:-1], check=check)
+                    result = doc.dispatch(op,args[:-1],check=check,progress=progress,partial=partial)
                     check()
                 else:
-                    result = doc.dispatch(op, args)
+                    result = doc.dispatch(op,args,progress=progress)
             except _Superseded:
                 pipe.send(("superseded", None))
             except Exception as ex:

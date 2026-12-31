@@ -54,6 +54,79 @@ class NativePreviewTests(unittest.TestCase):
         row = SIDE - 1 - y * SIDE // 100
         self.assertEqual(bool(pixels[row * SIDE + col]), occupied, (x, y))
 
+    def test_progress_tracks_bytes_and_rasterization(self):
+        self.lib.new_cell("TOP").add(self.gds.rectangle((0, 0), (10, 10)))
+        self.lib.write_gds(self.path)
+        data = self.path.read_bytes()
+        start = data.index(struct.pack(">HBB", 4, 8, 0))
+        end = data.index(struct.pack(">HBB", 4, 17, 0), start) + 4
+        data = data[:start] + data[start:end] * 70000 + data[end:]
+        self.path.write_bytes(data)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(result.stdout), HEADER.size + 3 + SIDE**2)
+        values = []
+        for line in result.stderr.splitlines():
+            self.assertRegex(line, rb"^PROGRESS [0-9]{1,3}$")
+            values.append(int(line.split()[1]))
+        self.assertEqual(values, sorted(set(values)))
+        self.assertEqual(values[:2], [0, 75 * (2 << 20) // len(data)])
+        self.assertIn(75, values)
+        self.assertTrue(any(82 <= value < 99 for value in values))
+        self.assertEqual(values[-2:], [99, 100])
+
+    def test_quick_view_restart_same_path(self):
+        from PySide6.QtWidgets import QApplication
+        from gds_preview_ui import QuickView
+
+        app = QApplication.instance() or QApplication([])
+        self.lib.new_cell("TOP").add(self.gds.rectangle((0, 0), (10, 10)))
+        self.lib.write_gds(self.path)
+        quick = QuickView(None)
+        self.addCleanup(quick.cancel)
+        quick.min_bytes = 1
+        values, frames = [], []
+
+        def restart(value):
+            values.append(value)
+            if len(values) == 2:
+                quick.start(self.path)
+
+        quick.progress.connect(restart)
+        quick.ready.connect(lambda name, *_: frames.append(name))
+        quick.start(self.path)
+        while quick.worker is not None:
+            proc = quick.worker
+            proc.waitForFinished(5000)
+            app.processEvents()
+            self.assertIsNot(quick.worker, proc)
+        self.assertEqual(values[:3], [0, 75, 0])
+        self.assertEqual(values[2:], sorted(set(values[2:])))
+        self.assertIn(75, values[2:])
+        self.assertEqual(values[-1], 100)
+        self.assertEqual(frames, ["TOP"])
+
+        # Reload from the completion callback. The superseded frame must stay hidden.
+        quick.progress.disconnect(restart)
+        values.clear()
+        frames.clear()
+
+        def replace_on_completion(value):
+            values.append(value)
+            if value == 100:
+                self.path.write_bytes(b"truncated")
+                quick.start(self.path)
+
+        quick.progress.connect(replace_on_completion)
+        quick.start(self.path)
+        for _ in range(2):
+            self.assertIsNotNone(quick.worker)
+            quick.worker.waitForFinished(5000)
+        self.assertIsNone(quick.worker)
+        self.assertEqual(values.count(100), 1)
+        self.assertEqual(values[values.index(100)+1:], [0, 75])
+        self.assertEqual(frames, [])
+
     def test_path_width_and_caps(self):
         g = self.gds
         cell = self.lib.new_cell("PATHS")
@@ -114,6 +187,7 @@ class NativePreviewTests(unittest.TestCase):
     def assert_rejected(self):
         result = self.invoke()
         self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(b"PROGRESS 100", result.stderr)
         self.assertFalse(result.stdout.startswith(b"GQV1"))
 
     def test_only_empty_cell(self):

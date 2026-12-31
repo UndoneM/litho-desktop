@@ -42,6 +42,7 @@ def decode(data):
 class QuickView(C.QObject):
     """Runs concurrently with the real reader. A failed preview cannot block loading."""
     ready = C.Signal(str, object, object)
+    progress = C.Signal(int)
     min_bytes = 2 << 20
 
     def __init__(self, parent):
@@ -59,11 +60,28 @@ class QuickView(C.QObject):
         except OSError:
             return
         proc = self.worker = C.QProcess(self)
+        self._percent = 0
         proc.setWorkingDirectory(str(exe.parent))
+        proc.setReadChannel(C.QProcess.StandardError)
+        proc.readyReadStandardError.connect(self._read_progress)
         proc.finished.connect(self._finish)
         proc.errorOccurred.connect(self._failed)
         self.timeout.start()
         proc.start(str(exe), [str(path)], C.QIODevice.ReadOnly)
+        if self.worker is proc:
+            self.progress.emit(0)
+
+    def _read_progress(self):
+        proc = self.sender()
+        # A progress handler may start another preview of the very same path.
+        while proc is self.worker and proc.canReadLine():
+            line = bytes(proc.readLine()).rstrip(b"\r\n")
+            if not line.startswith(b"PROGRESS "):
+                continue
+            value = line[9:]
+            if 1 <= len(value) <= 2 and value.isdigit() and int(value) > self._percent:
+                self._percent = int(value)
+                self.progress.emit(self._percent)
 
     def cancel(self):
         self.timeout.stop()
@@ -82,13 +100,18 @@ class QuickView(C.QObject):
         proc = self.sender()
         if self.worker is not proc:
             return
-        self.worker = None
         self.timeout.stop()
-        proc.deleteLater()
+        frame = None
         if code == 0 and status == C.QProcess.NormalExit:
             frame = decode(bytes(proc.readAllStandardOutput()))
             if frame:
-                self.ready.emit(*frame)
+                self.progress.emit(100)
+                if self.worker is not proc:
+                    return
+        self.worker = None
+        proc.deleteLater()
+        if frame:
+            self.ready.emit(*frame)
 
 
 class Frames:

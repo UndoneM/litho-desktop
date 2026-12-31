@@ -2,6 +2,7 @@
 // The full reader independently validates the library and replaces this approximation.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -17,6 +18,19 @@
 namespace {
 using Byte = unsigned char;
 constexpr int N = 1024;
+// One preview per process. Keep GQV1 on stdout and flush stage changes immediately.
+void progress(int percent, bool milestone=false) {
+    using Clock = std::chrono::steady_clock;
+    static int last=-1;
+    static Clock::time_point sent;
+    if(percent<=last) return;
+    auto now=Clock::now();
+    if(!milestone && now-sent<std::chrono::milliseconds(40)) return;
+    std::fprintf(stderr,"PROGRESS %d\n",percent);
+    std::fflush(stderr);
+    last=percent;
+    sent=now;
+}
 constexpr double INF = std::numeric_limits<double>::infinity();
 void check(bool ok) { if (!ok) throw 1; }
 uint16_t word(const Byte* p) { return uint16_t(p[0] * 256 + p[1]); }
@@ -220,6 +234,8 @@ struct Library {
         auto size=_ftelli64(input);
         check(size>=8 && !_fseeki64(input,0,SEEK_SET));
         stride=1+size/(512ll*1024*1024);
+        progress(0,true);
+        int64_t bytesRead=0;
         std::pmr::vector<Byte> buffer(2<<20);
         size_t start=0,end=0;
         bool first=true;
@@ -227,7 +243,11 @@ struct Library {
             if(end-start<65536 && !feof(input)) {
                 std::memmove(buffer.data(),buffer.data()+start,end-start);
                 end-=start;start=0;
-                end+=fread(buffer.data()+end,1,buffer.size()-end,input);
+                auto n=fread(buffer.data()+end,1,buffer.size()-end,input);
+                check(!ferror(input));
+                end+=n;
+                bytesRead+=n;
+                progress(int(75.0*std::min(bytesRead,size)/size), first || bytesRead==size);
             }
             check(end-start>=4);
             auto p=buffer.data()+start;
@@ -237,6 +257,7 @@ struct Library {
             if(record(p[2],p[3],p+4,len-4)) break;
             start+=len;
         }
+        progress(78,true); // Resolve hierarchy after ENDLIB, ignoring any padding.
         Cell* top=nullptr;
         for(auto& pair:cells) {
             auto& c=pair.second; c.finish(1);
@@ -296,7 +317,9 @@ struct Image {
         for(double z:bounds)check(std::isfinite(z) && std::abs(z)<1e16);
         check(bounds[2]>bounds[0] && bounds[3]>bounds[1]);
         double ax=N/(b.u-b.x), ay=N/(b.v-b.y);
+        progress(82,true);
         draw(*top,{ax,0,0,ay,-b.x*ax,-b.y*ay});
+        progress(94,true);
         std::pmr::vector<Byte> data(N*N);
         for(int j=0;j<N;++j) {
             int64_t sum=0;
@@ -306,13 +329,16 @@ struct Image {
                 auto count=diff[k];
                 if(count>0) data[(N-1-j)*N+i]=Byte(std::min(255.,60+30*std::log2(double(count))));
             }
+            if((j+1)%64==0) progress(94+4*(j+1)/N);
         }
+        progress(99,true);
         check(_setmode(_fileno(stdout),_O_BINARY)!=-1);
         uint32_t len=uint32_t(top->name.size());
         auto send=[](const void* p,size_t n){ check(fwrite(p,1,n,stdout)==n); };
         send("GQV1",4); send(bounds,sizeof bounds); send(&len,sizeof len);
         send(top->name.data(),len); send(data.data(),data.size());
         check(fflush(stdout)==0);
+        progress(100,true);
     }
 };
 }
