@@ -148,6 +148,39 @@ class _Overview:
             np.minimum(right, mid+radius, out=right)
         self.paint(left, rows, right, rows+1)
 
+    def template(self, node, t, budget):
+        """Project a small selected cell once, independent of array size.
+
+        Charge each stored item, including intermediate references. Abandon
+        the entire template on overflow so no geometry is silently dropped.
+        """
+        parts = []
+        remaining = min(budget, 32)
+
+        def collect(node, t):
+            nonlocal remaining
+            for spec, table in node.tables:
+                if spec not in self.specs:
+                    continue
+                remaining -= len(table.items)
+                if remaining < 0:
+                    return False
+                parts.extend(self.pixels(_project(t, box)) for box in table.boxes)
+            for child, refs in node.children:
+                if self.specs.isdisjoint(child.specs):
+                    continue
+                remaining -= len(refs.items)
+                if remaining < 0:
+                    return False
+                for ref in refs.items:
+                    # A second lattice needs its own clipping and step vectors.
+                    if ref.repetition.size or not collect(child, t.child(ref)):
+                        return False
+            return True
+
+        if collect(node, t) and parts:
+            return parts
+
     def repeat(self, rep, t, rect, visit, budget):
         x, y, u, v = rect
 
@@ -268,6 +301,20 @@ class _Overview:
                 if max(rect[2]-rect[0], rect[3]-rect[1]) <= 2 or not share:
                     visit = None
                 if rep.size:
+                    # Merging a sparse cell's enclosing box fills every gap
+                    # between its features. Sweep the component boxes instead.
+                    # Keep the normal per-copy traversal for small arrays.
+                    if visit and rep.size > share:
+                        # Explicit offsets require a linear scan per part.
+                        # Bound extra scans even for very long offset lists.
+                        work = share
+                        if rep.columns is None:
+                            work = min(work, max(2, 262144 // rep.size))
+                        parts = self.template(child, t.child(item), work)
+                        if parts:
+                            for part in parts:
+                                self.repeat(rep, t, part, None, 0)
+                            continue
                     self.repeat(rep, t, rect, visit, share)
                 elif visit:
                     visit(0j, share)
@@ -294,5 +341,22 @@ def overview(index, specs, box, width, height):
     counts = view.diff
     counts.cumsum(axis=1, out=counts)
     counts.cumsum(axis=0, out=counts)
-    np.clip(counts, 0, len(_RAMP)-1, out=counts)
-    return _RAMP[counts[-2::-1, :-1]]
+    counts = counts[-2::-1, :-1]
+    peak = int(counts.max())
+    if not peak:
+        return np.zeros((h, w), dtype=np.uint8)
+    # Saturating at 15 overlapping boxes erased all variation on full
+    # masks. Stretch dense views before quantizing, keeping zero as empty.
+    if peak >= len(_RAMP)-1 or counts.min() > 0:
+        low = int(np.min(counts, where=counts > 0, initial=peak))
+        if low == peak:
+            return np.where(counts > 0, np.uint8(96), np.uint8(0))
+        result = np.zeros((h, w), dtype=np.uint8)
+        scale = 231 / np.log1p((peak-low)/(_FULL+low))
+        for start in range(0, h, 128):
+            block = counts[start:start+128]
+            hit = block > 0
+            values = np.log1p((block[hit]-low)/(_FULL+low))
+            result[start:start+128][hit] = np.rint(24 + scale*values)
+        return result
+    return _RAMP[counts]

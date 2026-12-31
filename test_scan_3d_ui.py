@@ -31,12 +31,14 @@ class Scan3DUiTests(unittest.TestCase):
         track = Mock()
         nce = Mock()
         with patch.dict("sys.modules", scan_track3d=track, scan_nce3d=nce):
-            for title, box, module, modes in (
-                ("三维轨迹", d.track_box, track, ("ws", "rs", "ws_field", "rs_field")),
-                ("三维 NCE", d.nce_box, nce, ("ma", "msd", "ma_field", "msd_field")),
+            for tab, selector, box, module, modes in (
+                (2, d.track_view, d.track_box, track, ("ws", "rs", "ws_field", "rs_field")),
+                (0, d.nce_view, d.nce_box, nce, ("ma", "msd", "ma_field", "msd_field")),
             ):
-                tab = next(i for i in range(d.tabs.count()) if d.tabs.tabText(i) == title)
                 d.tabs.setCurrentIndex(tab)
+                self.assertEqual(selector.currentIndex(), 0)
+                self.assertTrue(selector.isVisible())
+                selector.setCurrentIndex(1)
                 self.assertTrue(box.isVisible() and d.reset_view.isVisible())
                 self.assertFalse(d.metric_box.isVisible() or d.stage_box.isVisible())
                 for index, mode in enumerate(modes):
@@ -51,7 +53,17 @@ class Scan3DUiTests(unittest.TestCase):
                 d.draw()
                 module.draw.assert_called_with(fig, plan, 1, modes[-1])
                 d.field.setValue(1)
-            d.tabs.setCurrentIndex(d.track_tab)
+            self.assertTrue(d.all_nce.isVisible())
+            self.assertFalse(d.all_nce.isEnabled())
+            d.nce_box.setCurrentIndex(0)
+            d.draw()
+            self.assertTrue(d.all_nce.isEnabled())
+            d.all_nce.click()
+            self.assertTrue(d.redraw.isActive())
+            d.draw()
+            self.assertTrue(fig._all_nce)
+            d.tabs.setCurrentIndex(2)
+            self.assertFalse(d.all_nce.isVisible())
             d.draw()
             track.draw.assert_called_with(fig, plan, 0, "rs_field")
             d.inputs["speed"].setValue(400)
@@ -70,8 +82,12 @@ class Scan3DUiTests(unittest.TestCase):
             ax = next(a for a in fig.axes if a.name == "3d")
             return ax, ax.get_proj().copy()
 
-        for tab, box in ((d.track_tab, d.track_box), (d.nce_tab, d.nce_box)):
+        self.assertEqual([d.tabs.tabText(i) for i in range(d.tabs.count())],
+                         ["全片点阵", "单点曝光", "扫描轨迹", "晶圆面形", "面内栅格", "镜组指令"])
+        for tab, selector, box in ((2, d.track_view, d.track_box), (0, d.nce_view, d.nce_box)):
             d.tabs.setCurrentIndex(tab)
+            selector.setCurrentIndex(1)
+            d.field.setValue(2)
             for index in range(box.count()):
                 box.setCurrentIndex(index)
                 d.draw()
@@ -81,16 +97,17 @@ class Scan3DUiTests(unittest.TestCase):
                 for event, dx in (("button_press_event", 0), ("motion_notify_event", 35),
                                   ("button_release_event", 35)):
                     canvas.callbacks.process(event, MouseEvent(event, canvas, x+dx, y, button=1))
+                self.assertEqual(d.field.value(), 2)
                 self.assertNotEqual((ax.elev, ax.azim), angles)
                 before = ax.get_proj()
                 canvas.callbacks.process("scroll_event", MouseEvent("scroll_event", canvas, x, y, step=1))
                 self.assertFalse((before == ax.get_proj()).all())
                 d.reset_view.click()
                 self.assertTrue((view()[1] == initial).all())
-            d.tabs.setCurrentIndex(2)
+            selector.setCurrentIndex(0)
             d.draw()
             canvas.draw()
-            self.assertTrue(d.stage_box.isVisible())
+            self.assertTrue((d.stage_box if tab == 2 else d.metric_box).isVisible())
             self.assertFalse(box.isVisible() or d.reset_view.isVisible())
             self.assertTrue(all(a.name == "rectilinear" for a in fig.axes))
             d.tabs.setCurrentIndex(0)

@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.8 · 接口约定
+# 计算光刻工具 V1.81 · 接口约定
 
 ## 共享配置与坐标
 
@@ -29,6 +29,10 @@
 桌面新配置以 `smo_mode=grid`、`smo_seed=uniform`、`smo_steps=60` 起步。可选 `annulus`、`locked`、`legacy` 和映射初值 `preset`。`initial_source_points` 为实际初始点，`source_basis` 保存自由搜索候选坐标。`history` 记录各轮采纳方法与相对目标的面积变化，`sraf` 为单独的辅助层。三种规则均保留被测的离散显影安全约束。
 
 `process.run` 可传 `target_mask` 与 `assist_mask`。存在辅助条时返回 `sraf_peak` 二维峰值比矩阵。新配置 `epe_limit=4` nm，零表示停用额外门槛。固定计量目标由 `layout.replay` 写入 `mask_reference`。导入范围及兼容性见 [工作流](AUDIT_WORKFLOW.md)。
+
+## 整版 GDS 预览
+
+`Document.catalogue()` 返回单元名列表、顶层数、全库层号与数据类型对、DBU（nm）、顶层估算计数字典和读取提示。单顶层跳过估算。提示非空时仅允许浏览，后台拒绝 `edit/commit/history/save/extract`。显示诊断与亚像素标记只用于预览。
 
 ## 扫描曝光
 

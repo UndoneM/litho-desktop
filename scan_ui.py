@@ -270,11 +270,21 @@ class Editor(Q.QDialog):
         self.tabs.setExpanding(False)
         for name in ("全片点阵", "单点曝光", "扫描轨迹", "晶圆面形", "面内栅格", "镜组指令"):
             self.tabs.addTab(name)
-        self.track_tab = self.tabs.addTab("三维轨迹")
-        self.nce_tab = self.tabs.addTab("三维 NCE")
         right.addWidget(self.tabs)
         bar = Q.QHBoxLayout()
         right.addLayout(bar)
+        self.nce_view = Q.QComboBox()
+        self.track_view = Q.QComboBox()
+        self.section_box = Q.QComboBox()
+        for box, labels in (
+            (self.nce_view, ("二维点阵", "三维 NCE")),
+            (self.track_view, ("二维轨迹", "三维轨迹")),
+            (self.section_box, ("时间曲线", "XOZ 截面", "YOZ 截面")),
+        ):
+            box.addItems(labels)
+            box.currentIndexChanged.connect(self._view_changed)
+            bar.addWidget(box)
+        self.section_box.setToolTip("截面穿过左图所选点，XOZ 固定 Y 沿 X，YOZ 固定 X 沿 Y。Z 为当前指标值。")
         self.metric_box = Q.QComboBox()
         self.metric_box.addItem("NCEz MA", "ma")
         self.metric_box.addItem("NCEz MSD", "msd")
@@ -326,7 +336,7 @@ class Editor(Q.QDialog):
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
         self.tabs.currentChanged.connect(self._view_changed)
-        self._view_changed(self.tabs.currentIndex())
+        self._view_changed()
         self.metric_box.currentIndexChanged.connect(self.schedule_draw)
         self.field.valueChanged.connect(self.select)
         self.changed()
@@ -719,13 +729,30 @@ class Editor(Q.QDialog):
             self.result_config = self.config()
             self.accept()
 
-    def _view_changed(self, tab):
-        self.metric_box.setVisible(tab in (0, 1))
-        self.stage_box.setVisible(tab == 2)
-        self.track_box.setVisible(tab == self.track_tab)
-        self.nce_box.setVisible(tab == self.nce_tab)
-        self.all_nce.setVisible(tab == self.nce_tab)
-        interactive = tab in (self.track_tab, self.nce_tab)
+    def _is_3d(self):
+        tab = self.tabs.currentIndex()
+        return ((tab == 0 and self.nce_view.currentIndex() == 1) or
+                (tab == 2 and self.track_view.currentIndex() == 1))
+
+    def _view_changed(self):
+        tab = self.tabs.currentIndex()
+        interactive = self._is_3d()
+        self.nce_view.setVisible(tab == 0)
+        self.track_view.setVisible(tab == 2)
+        self.section_box.setVisible(tab == 1)
+        height_index = self.metric_box.findData("height")
+        if tab == 1 and height_index < 0:
+            self._wafer_metric = self.metric_box.currentIndex()
+            self.metric_box.addItem("晶圆面形高度", "height")
+        elif tab != 1 and height_index >= 0:
+            if self.metric_box.currentIndex() == height_index:
+                self.metric_box.setCurrentIndex(self._wafer_metric)
+            self.metric_box.removeItem(height_index)
+        self.metric_box.setVisible(tab in (0, 1) and not interactive)
+        self.stage_box.setVisible(tab == 2 and not interactive)
+        self.track_box.setVisible(tab == 2 and interactive)
+        self.nce_box.setVisible(tab == 0 and interactive)
+        self.all_nce.setVisible(tab == 0 and interactive)
         self.view_hint.setVisible(interactive)
         self.reset_view.setVisible(interactive)
         self.field.setEnabled(tab != 3)
@@ -741,13 +768,20 @@ class Editor(Q.QDialog):
         i = self.field.value()-1
         mask = self.result["valid"][i]
         j, k = np.indices(mask.shape)
-        dist = np.where(mask, (j-(len(mask)-1)/2)**2+(k-(mask.shape[1]-1)/2)**2, np.inf)
+        # 边缘场的几何中心可能在片外。优先选横、纵都有一定跨度的样本，
+        # 仅改变初始光标，原始采样和用户手动选点保持不变。
+        coverage = np.minimum(mask.sum(axis=1)[:, None], mask.sum(axis=0)[None, :])
+        enough = min(7, coverage[mask].max(initial=0))
+        available = mask & (coverage >= enough)
+        dist = np.where(available, (j-(len(mask)-1)/2)**2+(k-(mask.shape[1]-1)/2)**2, np.inf)
         self.point = np.unravel_index(dist.argmin(), dist.shape)
         self.schedule_draw()
 
     def pick(self, event):
         r = self.result
-        if r is None or self.redraw.isActive() or event.inaxes is None or event.button != 1 or event.xdata is None:
+        if r is None or self.redraw.isActive() or self._is_3d():
+            return
+        if event.inaxes is None or event.button != 1 or event.xdata is None:
             return
         x, y = event.xdata, event.ydata
         tab = self.tabs.currentIndex()
@@ -777,7 +811,15 @@ class Editor(Q.QDialog):
         fig.clear()
         prefix = (f"第 {i+1} 场  {'↑' if f.sign > 0 else '↓'}    中心 ({f.x:g}, {f.y:g}) mm    "
                   f"扫描 {f.start:.2f} – {f.end:.2f} ms\n")
-        if tab in (0, 1):
+        if tab == 2 and self._is_3d():
+            import scan_track3d
+            detail = scan_track3d.draw(fig, r, i, self.track_box.currentData())
+        elif tab == 0 and self._is_3d():
+            import scan_nce3d
+            self.all_nce.setEnabled(not self.nce_box.currentData().endswith("_field"))
+            fig._all_nce = self.all_nce.isChecked()
+            detail = scan_nce3d.draw(fig, r, i, self.nce_box.currentData())
+        elif tab in (0, 1):
             detail = self._points(fig, r, i, tab)
         elif tab == 2:
             detail = self._trajectory(fig, r, i)
@@ -786,14 +828,6 @@ class Editor(Q.QDialog):
             detail = self._surface(fig, r)
         elif tab == 4:
             detail = self._grid(fig, r, i)
-        elif tab == self.track_tab:
-            import scan_track3d
-            detail = scan_track3d.draw(fig, r, i, self.track_box.currentData())
-        elif tab == self.nce_tab:
-            import scan_nce3d
-            self.all_nce.setEnabled(not self.nce_box.currentData().endswith("_field"))
-            fig._all_nce = self.all_nce.isChecked()
-            detail = scan_nce3d.draw(fig, r, i, self.nce_box.currentData())
         else:
             detail = self._commands(fig, r, i)
         self.detail.setText(prefix+detail)
@@ -826,8 +860,9 @@ class Editor(Q.QDialog):
         vals = r[key]
         good = r["valid"] & np.isfinite(vals)
         upper = abs(vals[good]).max(initial=1e-10)
-        colors = dict(cmap="RdBu_r" if key.endswith("ma") else "viridis",
-                      vmin=-upper if key.endswith("ma") else 0, vmax=upper)
+        signed = key.endswith("ma") or key == "height"
+        colors = dict(cmap="RdBu_r" if signed else "viridis",
+                      vmin=-upper if signed else 0, vmax=upper)
         if tab == 0:
             self._wafer(left, f)
             left.set_title("全片 " + self.metric_box.currentText() + "  / nm")
@@ -862,7 +897,13 @@ class Editor(Q.QDialog):
         if not r["valid"][idx]:
             return "当前场没有片内采样点，请切换场。"
         local.scatter(xx[j, k], yy[j, k], s=120, facecolors="none", edgecolors=GOLD, lw=2)
-        if tab == 1:
+        tip = "点击全片选场，点击场内选点。"
+        if tab == 1 and self.section_box.currentIndex():
+            tip = self._section(local, right, r, idx)
+        elif tab == 1:
+            tip = "灰柱为权重，点击左图换点。"
+            if key == "height":
+                tip = "左图为晶圆面形高度，右图时间曲线为几何 NCEz，灰柱为权重。"
             t = r["time"][idx]
             order = np.argsort(t)
             right.plot(t[order], r["nce"][idx][order], "-o", c=TEAL, ms=4)
@@ -872,10 +913,36 @@ class Editor(Q.QDialog):
             axis = right.twinx()
             axis.vlines(t, 0, r["weights"], color=INK, alpha=.24, lw=4)
             axis.set(ylim=(0, r["weights"].max()*1.4), ylabel="归一权重")
-        tip = "点击全片选场，点击场内选点。" if not tab else "灰柱为权重，点击左图换点。"
         return (f"行 {j+1}  列 {k+1}    高度 {_value(r['height'][idx])} nm    "
                 f"NCEz MA / MSD {_value(r['ma'][idx])} / {_value(r['msd'][idx])} nm    "
                 f"等效离焦 MA / MSD {_value(r['focus_ma'][idx])} / {_value(r['focus_msd'][idx])} nm    {tip}")
+
+    def _section(self, local, ax, r, idx):
+        i, j, k = idx
+        if self.section_box.currentIndex() == 1:
+            axis, fixed, line = "X", "Y", (i, j, slice(None))
+            guide = local.axhline
+        else:
+            axis, fixed, line = "Y", "X", (i, slice(None), k)
+            guide = local.axvline
+        coord = r[axis.lower()]
+        offset = r[fixed.lower()][idx]
+        guide(offset, color=GOLD, ls="--", lw=1)
+        values = r[self.metric_box.currentData()]
+        # 保留原采样位置，让片外和缺测点处的折线断开。
+        z = values[line]
+        z = np.where(r["valid"][line] & np.isfinite(z), z, np.nan)
+        ax.plot(coord[line], z, "-o", color=TEAL, ms=4)
+        ax.axvline(coord[idx], color=GOLD, ls="--", lw=1)
+        if np.isfinite(values[idx]):
+            ax.plot(coord[idx], values[idx], "o", color=GOLD, ms=8)
+        if not np.isfinite(z).any():
+            ax.text(.5, .6, "截面无有效数据", transform=ax.transAxes, ha="center",
+                    color=INK, family=["Microsoft YaHei", "DejaVu Sans"])
+        ax.set(title=f"{axis}OZ 截面 · {fixed} = {offset:g} mm", xlabel=f"{axis} / mm",
+               ylabel=f"Z · {self.metric_box.currentText()} / nm")
+        ax.grid(alpha=.18)
+        return f"固定 {fixed} 沿 {axis}，点击左图换点。"
 
     def _trajectory(self, fig, r, i):
         layout = fig.add_gridspec(3, 2, width_ratios=[1.2, 1])

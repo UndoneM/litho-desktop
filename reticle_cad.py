@@ -4,10 +4,15 @@ from copy import deepcopy
 import math
 import multiprocessing
 
+import numpy as np
+
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
+
+TITLE = "计算光刻工具 V1.81  ·  GDS 整版 CAD"
+EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 
 def length(v):
@@ -45,6 +50,7 @@ class Canvas(W.QWidget):
         self.pitch = 250000.
         self.image = self.start = self.drag = None
         self.caption = ""
+        self.beacons = []
         self.setCursor(Qt.CrossCursor)
 
     def world(self, p):
@@ -75,7 +81,7 @@ class Canvas(W.QWidget):
         self.doc.schedule()
 
     def resizeEvent(self, event):
-        if self.image:
+        if self.doc.bounds:
             self.changed()
 
     def zoom(self, scale, pos=None):
@@ -140,7 +146,7 @@ class Canvas(W.QWidget):
             p.fillRect(self.rect(),G.QColor(BACKGROUND))
             if not self.doc.bounds:
                 p.setPen(G.QColor("#b3cddc"))
-                p.drawText(self.rect(), Qt.AlignCenter, "打开 GDSII 文件，查看整版图形和单元层级")
+                p.drawText(self.rect().adjusted(24,24,-24,-24), Qt.AlignCenter | Qt.TextWordWrap, self.doc.message)
                 return
             if self.image:
                 dest = self.rect_of(self.image_box)
@@ -154,7 +160,17 @@ class Canvas(W.QWidget):
                 elif rect.intersects(C.QRectF(self.rect())):
                     p.setPen(G.QPen(G.QColor(color),1.4,Qt.DashLine if dashed else Qt.SolidLine))
                     p.drawRect(rect)
-            mark(self.doc.bounds,"#93adc0")
+            # Keep the reference outline outside the ink, especially on thin rows.
+            border = self.rect_of(self.doc.bounds).adjusted(-3,-3,3,3)
+            if border.intersects(C.QRectF(self.rect())):
+                p.setPen(G.QPen(G.QColor("#65859b"),1,Qt.DotLine))
+                p.drawRect(border)
+            if self.image and self.beacons:
+                p.setPen(G.QPen(G.QColor("#63e6d9"),1.5))
+                for x,y in self.beacons:
+                    at = self.pixel(x,y)
+                    if self.rect().contains(at.toPoint()):
+                        p.drawEllipse(at,6,6)
             for patch in self.doc.history:
                 if patch["spec"] in self.doc.visible_specs:
                     mark(patch["box"],"#e986ff",True)
@@ -183,7 +199,11 @@ class Canvas(W.QWidget):
             span = base*max(t for t in (1,2,5) if t<=span/base)
             p.fillRect(0,0,self.width(),30,G.QColor(10,31,50,215))
             p.setPen(G.QColor("#e9f5ff"))
-            p.drawText(12,20,self.caption)
+            caption = ("正在刷新预览…" if self.doc.pending or self.doc.busy=="frame" else self.caption)
+            p.drawText(12,20,p.fontMetrics().elidedText(caption,Qt.ElideRight,self.width()-110))
+            if not self.doc.ink_pixels and not self.doc.pending and self.doc.busy!="frame":
+                area = self.rect().adjusted(28,40,-28,-48)
+                p.drawText(area, Qt.AlignCenter | Qt.TextWordWrap, self.doc.hint())
             p.drawText(self.width()-88,20,"+X →  +Y ↑")
             y = self.height()-14
             p.fillRect(0,y-28,166,42,G.QColor(10,31,50,210))
@@ -196,7 +216,12 @@ class Editor(W.QDialog):
     def __init__(self, parent, c):
         super().__init__(parent)
         self.c = deepcopy(c)
-        self.setWindowTitle("计算光刻工具  ·  GDS 整版 CAD")
+        self.setWindowTitle(TITLE)
+        self.message = EMPTY
+        self.ink_pixels = self.top_count = 0
+        self.notice = ""
+        self.actual_specs = set()
+        self.counts = {}
         self.resize(1240,820)
         self.result_config = self.pipe = self.process = self.busy = None
         self.history, self.redo_stack, self.saved = [], [], ()
@@ -227,6 +252,11 @@ class Editor(W.QDialog):
         root.addLayout(bar)
         self.load = button("打开 GDSII…", self.open, True)
         self.fit = button("整版",self.home)
+        self.diagnose = button("显示诊断",self.diagnostics)
+        self.layer_fit = button("适配可见层",self.fit_layers)
+        self.feature = button("定位实际图形",self.first)
+        self.feature.setToolTip("在勾选层内寻找一个图形，定位到它的内部并放大。")
+        self.layer_fit.setToolTip("只按勾选图层的范围缩放，排除隐藏层里的远端图形。")
         self.zoom_in = button("放大",lambda:self.canvas.zoom(2))
         self.zoom_out = button("缩小",lambda:self.canvas.zoom(.5))
         self.undo = button("撤销",lambda:self.change_history(False))
@@ -238,7 +268,14 @@ class Editor(W.QDialog):
         self.meta.setToolTip("DBU 是源文件中一个坐标单位的物理长度。整版保存按此精度取整。")
         self.meta.setAlignment(Qt.AlignCenter)
         bar.addWidget(self.meta,1)
+        bar.addWidget(self.diagnose)
         bar.addWidget(self.save)
+        self.warning = W.QLabel()
+        self.warning.setTextFormat(Qt.PlainText)
+        self.warning.setWordWrap(True)
+        self.warning.setStyleSheet("background:#fff1cd;color:#814506;padding:6px")
+        self.warning.hide()
+        root.addWidget(self.warning)
         body = W.QHBoxLayout()
         root.addLayout(body,1)
         self.canvas = Canvas(self)
@@ -271,14 +308,14 @@ class Editor(W.QDialog):
         self.layers.itemChanged.connect(self.schedule)
         self.layers.currentRowChanged.connect(self.layer_changed)
         f.addWidget(self.layers)
-        row(button("全部显示", lambda:self.select(True)),button("仅显示当前层", lambda:self.select(False)))
+        row(button("全部显示", lambda:self.select(True)),button("仅当前层", lambda:self.select(False)),self.layer_fit)
         title("02    按掩模坐标定位")
         self.x, self.y = (number(0, -1e6,1e6,9) for _ in range(2))
         form = W.QFormLayout()
         for label, widget in [("X / mm",self.x),("Y / mm",self.y)]:
             form.addRow(label, widget)
         f.addLayout(form)
-        row(button("定位首个图形",self.first),button("跳到坐标",self.focus_edit))
+        row(self.feature,button("跳到坐标",self.focus_edit))
         title("03    局部矢量编辑  ·  橙框")
         self.side = number(4000, .001, 1e9, 3)
         row("掩模边长 / nm",self.side)
@@ -345,6 +382,9 @@ class Editor(W.QDialog):
         if self.discard():
             self.shutdown()
             super().done(result)
+        else:
+            self.result_config = None
+            self.sync()
 
     def shutdown(self):
         self.timer.stop()
@@ -361,34 +401,102 @@ class Editor(W.QDialog):
         self.process = self.busy = self.bounds = None
         self.pending = False
 
-    def abort(self):
-        if self.busy == "save":
-            return
+    def clear_document(self, message):
         self.shutdown()
-        self.canvas.image = None
+        self.name = self.path = None
+        self.message = message
+        self.notice = ""
+        self.warning.hide()
+        self.top_count = self.ink_pixels = 0
+        self.visible_specs, self.actual_specs, self.counts = {}, set(), {}
+        self.canvas.image = self.canvas.start = self.canvas.drag = None
+        self.canvas.caption = ""
+        self.canvas.setToolTip("")
+        self.coords.clear()
+        self.draw_roi.setChecked(False)
+        self.cells.clear()
+        self.layers.clear()
+        self.names = []
+        self.result_config = self.failed_edit = None
+        self.history, self.redo_stack, self.saved = [], [], ()
+        self.update_changes()
+        self.setWindowTitle(TITLE)
         self.meta.setText("未载入源文件")
-        self.status.setText("已停止读取，原文件未修改。")
+        self.status.setText(message)
         self.canvas.update()
         self.sync()
+
+    def abort(self):
+        if self.busy != "save" and self.discard():
+            self.clear_document("已停止读取，原文件未修改。")
 
     def sync(self):
         idle = not self.busy
         enabled = self.bounds is not None and self.pipe is not None
+        writable = idle and enabled and not self.notice
         self.load.setEnabled(idle)
-        self.save.setEnabled(idle and enabled)
-        self.undo.setEnabled(idle and bool(self.history) and enabled)
-        self.redo.setEnabled(idle and bool(self.redo_stack) and enabled)
-        self.fields.setEnabled(bool(self.pipe) and self.busy in (None, "view"))
+        self.save.setEnabled(writable)
+        self.undo.setEnabled(writable and bool(self.history))
+        self.redo.setEnabled(writable and bool(self.redo_stack))
+        self.fields.setEnabled(bool(self.pipe) and self.busy in (None, "frame"))
         self.fields.setToolTip("勾选控制显示和曝光，当前行指定编辑图层。")
-        self.cells.setEnabled(not self.history and not self.redo_stack and idle)
-        self.cells.setToolTip("存在编辑记录时固定当前单元。请整版另存后打开副本，再切换单元。")
-        self.edit.setEnabled(idle and enabled)
+        locked = bool(self.history or self.redo_stack)
+        self.cells.setEnabled(not locked and idle)
+        self.cells.setToolTip("存在编辑记录时固定当前单元。另存后打开副本可切换单元。" if locked else
+                              "多个顶层按估计图形数排序。请确认所选单元确实是设计顶层。")
+        self.edit.setEnabled(writable)
         self.focus_roi.setEnabled(enabled)
-        self.extract.setEnabled(idle and enabled and self.roi_valid)
-        self.cancel.setVisible(self.busy in ("open","cell","edit","extract") and not self.history)
-        for btn in (self.fit, self.zoom_in, self.zoom_out):
-            btn.setEnabled(enabled)
-        self.canvas.setEnabled(enabled and self.busy in (None,"view"))
+        self.draw_roi.setEnabled(enabled and not self.notice)
+        self.extract.setEnabled(writable and self.roi_valid and bool(self.visible_specs))
+        self.cancel.setVisible(self.busy in ("open","inspect","edit","extract","feature","bounds")
+                               and not self.history)
+        self.diagnose.setEnabled(bool(self.name) and idle)
+        for btn in (self.layer_fit,self.feature):
+            btn.setEnabled(enabled and idle and bool(self.visible_specs))
+        for btn in (self.fit, self.zoom_in, self.zoom_out, self.canvas):
+            btn.setEnabled(enabled and self.busy in (None,"frame"))
+
+    def hint(self):
+        if not self.visible_specs:
+            return "没有勾选图层。请在右侧选择图层。"
+        if not self.actual_specs.intersection(self.visible_specs) and not self.history:
+            return "当前单元在所选层上没有图形。请点“全部显示”或切换单元。"
+        return "当前视野没有可见图形。请试“适配可见层”或“定位实际图形”。"
+
+    def diagnostic_text(self):
+        def region(box):
+            if box is None:
+                return "无"
+            x,y,u,v = box
+            return f"X [{length(x)}, {length(u)}]    Y [{length(y)}, {length(v)}]"
+        def layers(specs):
+            return "、".join(f"{l}/{t}" for l,t in sorted(specs)[:20]) + (" …" if len(specs)>20 else "") or "无"
+        lines = [f"顶层 {self.top_count} 个，当前单元 {self.name}，DBU {self.dbu:g} nm",
+                 f"当前单元源图层（{len(self.actual_specs)}）  {layers(self.actual_specs)}",
+                 f"勾选层（{len(self.visible_specs)}）  {layers(self.visible_specs)}",
+                 "源单元范围  " + region(self.bounds)]
+        if self.bounds:
+            lines += ["当前视窗  " + region(self.canvas.limits()),
+                      f"每个屏幕像素约 {length(self.canvas.pitch)}",
+                      "正在刷新预览…" if self.pending or self.busy=="frame" else
+                      f"预览中非背景像素 {self.ink_pixels:,}    {self.canvas.caption}"]
+            if not self.ink_pixels:
+                lines.append(self.hint())
+        else:
+            lines.append(self.message)
+        if self.notice:
+            lines.append(self.notice)
+        lines.append("整版预览用最小标记或密度示意显示微小结构。请放大检查轮廓。诊断仅在本机显示。")
+        return "\n\n".join(lines)
+
+    def diagnostics(self):
+        dialog = W.QMessageBox(self)
+        dialog.setWindowTitle("整版 GDS · 显示诊断")
+        dialog.setTextFormat(Qt.PlainText)
+        dialog.setText(self.diagnostic_text())
+        dialog.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        dialog.exec()
+        dialog.deleteLater()
 
     def center(self):
         return round(self.x.value()*1e6, 3), round(self.y.value()*1e6, 3)
@@ -433,7 +541,8 @@ class Editor(W.QDialog):
             msg = f"计算域 {side:g} nm，{side/n:.4g} nm/格。矩形外补暗。"
         self.roi_info.setText(msg)
         self.roi_info.setStyleSheet("color:#306675" if self.roi_valid else "color:#a14a11")
-        self.extract.setEnabled(self.roi_valid and bool(self.bounds) and not self.busy)
+        self.extract.setEnabled(self.roi_valid and bool(self.bounds) and not self.busy
+                                and not self.notice and bool(self.visible_specs))
         self.canvas.update()
 
     def home(self):
@@ -463,7 +572,11 @@ class Editor(W.QDialog):
 
     def first(self):
         if self.bounds and not self.busy and self.visible_specs:
-            self.request("first", set(self.visible_specs))
+            self.request("feature", set(self.visible_specs))
+
+    def fit_layers(self):
+        if self.bounds and self.visible_specs and not self.busy:
+            self.request("bounds",set(self.visible_specs))
 
     def choose_cell(self, i):
         if i < 0 or self.history or self.busy:
@@ -474,7 +587,12 @@ class Editor(W.QDialog):
         self.pending = False
         self.delay.stop()
         self.status.setText("正在建立单元索引…")
-        self.request("cell",self.name)
+        self.ink_pixels = 0
+        self.actual_specs.clear()
+        self.canvas.caption = ""
+        self.message = "正在建立单元索引…"
+        self.canvas.update()
+        self.request("inspect",self.name)
 
     def open(self):
         path,_ = W.QFileDialog.getOpenFileName(self,"打开整版 GDSII","","GDSII (*.gds *.gdsii *.str)")
@@ -482,16 +600,8 @@ class Editor(W.QDialog):
             self.load_file(path)
 
     def load_file(self, path):
-        self.shutdown()
+        self.clear_document("正在读取完整 GDS 库…")
         self.path = Path(path).resolve()
-        self.history, self.redo_stack, self.saved = [], [], ()
-        self.failed_edit = None
-        self.update_changes()
-        self.canvas.image = None
-        self.canvas.caption = ""
-        self.canvas.update()
-        self.cells.clear()
-        self.layers.clear()
         self.busy = "open"
         self.status.setText("正在读取完整 GDS 库…")
         self.meta.setText("正在打开文件…")
@@ -503,8 +613,7 @@ class Editor(W.QDialog):
             self.process.start()
             self.timer.start()
         except Exception as exc:
-            self.abort()
-            self.status.setText(str(exc))
+            self.fail(str(exc))
         finally:
             child.close()
 
@@ -519,9 +628,7 @@ class Editor(W.QDialog):
             self.fail("读取进程已退出。")
 
     def fail(self, message):
-        self.shutdown()
-        self.status.setText(message)
-        self.sync()
+        self.clear_document(message)
 
     def poll(self):
         try:
@@ -552,18 +659,29 @@ class Editor(W.QDialog):
             if prev=="history":
                 self.history, self.redo_stack = self.previous
                 self.update_changes()
-            if prev=="cell":
-                self.bounds = None
-                self.meta.setText("当前单元读取失败，请更换单元")
-                self.pending = False
+            if prev in ("inspect","frame"):
+                self.canvas.image = None
+                self.ink_pixels = 0
+                if prev=="inspect":
+                    self.message = data
+                    self.bounds = None
+                    self.meta.setText("当前单元读取失败，请更换单元")
+                    self.pending = False
+                else:
+                    self.canvas.caption = data
                 self.canvas.update()
         elif op=="open":
-            self.names, top_count, specs, self.dbu = data
-            self.setWindowTitle(f"GDS 整版 CAD   ·   {self.path.name}")
+            self.names, self.top_count, specs, self.dbu, self.counts, self.notice = data
+            self.setWindowTitle(f"{TITLE}   ·   {self.path.name}")
+            self.warning.setText(self.notice)
+            self.warning.setVisible(bool(self.notice))
             with C.QSignalBlocker(self.cells):
-                self.cells.addItems([name+("  · 顶层" if k<top_count else "")
-                                     for k,name in enumerate(self.names)])
-            self.top_count = top_count
+                for k,name in enumerate(self.names):
+                    count = self.counts.get(name,-1)
+                    suffix = "  · 顶层" if k<self.top_count else ""
+                    if count>=0:
+                        suffix += f"  · 约 {count:,} 个图形" if count else "  · 空单元"
+                    self.cells.addItem(name+suffix)
             with C.QSignalBlocker(self.layers):
                 for k, spec in enumerate(specs):
                     item = W.QListWidgetItem(f"  {spec[0]} / {spec[1]}",self.layers)
@@ -574,29 +692,69 @@ class Editor(W.QDialog):
                     item.setCheckState(Qt.Checked)
             self.layers.setCurrentRow(0)
             self.choose_cell(0)
-        elif op=="cell":
-            if data is None:
-                self.bounds = (-52e6,-66e6,52e6,66e6)
-                self.status.setText("空单元，显示 104 × 132 mm 参考范围。")
+        elif op=="inspect":
+            self.bounds, specs = data
+            self.actual_specs = set(specs)
+            if self.bounds is None:
+                self.message = "当前单元为空。请在右侧切换到有图形的单元。"
+                self.meta.setText("空单元")
+                self.status.setText(self.message)
+                self.canvas.update()
             else:
-                (x,y),(u,v) = data
-                self.bounds = (x,y,u,v)
-                self.status.setText("单击定位，拖动平移，右键框选放大，双击进入局部。白色虚线为曝光区。")
-            x,y,u,v = self.bounds
-            self.meta.setText(f"{length(u-x)} × {length(v-y)}   ·   DBU {self.dbu:g} nm")
-            self.locate(((x+u)/2,(y+v)/2))
-            self.home()
-        elif op=="view":
-            raw, caption = data
+                x,y,u,v = self.bounds
+                self.meta.setText(f"{length(u-x)} × {length(v-y)}   ·   DBU {self.dbu:g} nm")
+                enabled = []
+                active = []
+                with C.QSignalBlocker(self.layers):
+                    for i in range(self.layers.count()):
+                        item = self.layers.item(i)
+                        layer = tuple(item.data(Qt.UserRole))
+                        exists = layer in self.actual_specs
+                        item.setToolTip("当前单元内有图形" if exists else "此层在当前源单元中为空")
+                        if exists:
+                            active.append(i)
+                            if item.checkState()==Qt.Checked:
+                                enabled.append(i)
+                    if not enabled:
+                        for i in active:
+                            self.layers.item(i).setCheckState(Qt.Checked)
+                    if active and self.layers.currentRow() not in (enabled or active):
+                        self.layers.setCurrentRow((enabled or active)[0])
+                self.layer_changed()
+                self.status.setText("已切换至当前单元的有效图层。" if not enabled else
+                    (f"库中有 {self.top_count} 个顶层，已按图形数量排序。请核对所选单元。" if self.top_count>1 else
+                     "拖动平移，滚轮缩放，右键框选放大。找不到图形时点“定位实际图形”。"))
+                self.locate(((x+u)/2,(y+v)/2))
+                self.home()
+        elif op=="bounds":
+            if data is None:
+                self.status.setText("勾选层中没有图形，请切换图层或单元。")
+            else:
+                self.canvas.fit(data)
+                self.status.setText("已按勾选层范围缩放。")
+        elif op=="frame":
+            raw, caption, ink = data
             rev, box, w,h = self.requested
             if rev==self.revision:
+                self.ink_pixels = ink
                 self.canvas.image = G.QImage(raw,w,h,w*4,G.QImage.Format_RGB32).copy()
                 self.canvas.image_box = box
+                self.canvas.beacons = []
+                if 0 < ink <= 64:
+                    rgb = np.frombuffer(raw,np.uint32).reshape(h,w)
+                    rows,cols = np.nonzero(rgb != G.QColor(BACKGROUND).rgb())
+                    x,y,u,v = box
+                    self.canvas.beacons = list(zip(x+(cols+.5)*(u-x)/w, v-(rows+.5)*(v-y)/h))
+                    caption = "青色圆圈标出微小图形，点“定位实际图形”放大  ·  " + caption
                 self.canvas.caption = caption
+                self.canvas.setToolTip(caption)
                 self.canvas.update()
-        elif op=="first":
-            self.locate(data)
-            self.focus_edit()
+        elif op=="feature":
+            center, box, spec = data
+            self.locate(center)
+            x,y,u,v = box
+            self.canvas.fit(square(center,max(u-x,v-y, self.dbu)*2.4))
+            self.status.setText(f"已定位到 {spec[0]} / {spec[1]} 层的图形内部。")
         elif op=="edit":
             self.busy = "editing"
             self.modify(*data)
@@ -621,7 +779,7 @@ class Editor(W.QDialog):
             return
         self.sync()
         if self.pending and not self.busy:
-            self.delay.start(1)
+            self.delay.start()
 
     def schedule(self):
         if not self.bounds:
@@ -631,6 +789,8 @@ class Editor(W.QDialog):
         self.visible_specs = {tuple(it.data(Qt.UserRole)): COLORS[i%len(COLORS)]
                               for i in range(self.layers.count())
                               if (it:=self.layers.item(i)).checkState()==Qt.Checked}
+        self.canvas.update()
+        self.sync()
         self.delay.start()
 
     def render(self):
@@ -640,7 +800,7 @@ class Editor(W.QDialog):
         box = self.canvas.limits()
         w,h = min(self.canvas.width(), 4096), min(self.canvas.height(),4096)
         self.requested = self.revision, box, w,h
-        self.request("view", self.visible_specs, box,w,h)
+        self.request("frame", self.visible_specs, box,w,h)
 
     def edit_region(self):
         if not self.bounds or not self.current_spec():

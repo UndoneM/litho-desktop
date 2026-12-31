@@ -80,7 +80,64 @@ class Panel(W.QFrame):
         v.cursor.connect(self.cursor.emit)
         w.exec();w.deleteLater()
 
+class AxialSection(pg.PlotWidget):
+    picked=C.Signal(float)
+
+    def __init__(self):
+        super().__init__(background='#0b182c')
+        self.setMinimumSize(80,80)
+        self.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Expanding)
+        self.getPlotItem().hideButtons()
+        self.getPlotItem().setMenuEnabled(False)
+        for name in ('left','bottom'):
+            axis=self.getAxis(name)
+            axis.setTextPen('#a4bcd1')
+            axis.setPen('#28425a')
+            axis.enableAutoSIPrefix(False)
+        self.setLabel('left','离焦 Z / nm',color='#a4bcd1')
+        self.image=pg.ImageItem(axisOrder='row-major')
+        self.image.setColorMap(CM)
+        self.focus_line=pg.InfiniteLine(angle=0,pen=pg.mkPen('#ffb756',width=2))
+        self.cursor_line=pg.InfiniteLine(angle=90,pen=pg.mkPen('w',style=Qt.DashLine))
+        for item in (self.image,self.focus_line,self.cursor_line):
+            self.addItem(item)
+        self.scene().sigMouseClicked.connect(self.click)
+        self.bounds=None
+
+    def click(self,event):
+        if self.bounds is None or event.button()!=Qt.LeftButton:return
+        view=self.getViewBox()
+        pos=view.mapSceneToView(event.scenePos())
+        if view.sceneBoundingRect().contains(event.scenePos()) and self.bounds.contains(pos):
+            self.picked.emit(pos.x())
+
+    def draw_section(self,axis,size,z,values,current,cursor):
+        # Map physical Z to uniformly spaced display pixel centres, even for
+        # irregular focus steps. Keep all lateral samples and the original peak.
+        intervals=len(z)-1
+        rows=intervals*max(1,(512+intervals-1)//intervals)+1
+        grid=np.linspace(z[0],z[-1],rows)
+        hi=np.searchsorted(z,grid).clip(1,len(z)-1)
+        lo=hi-1
+        weight=((grid-z[lo])/(z[hi]-z[lo]))[:,None]
+        pixels=values[lo]*(1-weight)+values[hi]*weight
+        peak=max(float(values.max()),1e-10)
+        self.image.setImage(pixels,levels=(0,peak),autoLevels=False)
+        dz=grid[1]-grid[0]
+        bounds=C.QRectF(-size/2,z[0]-dz/2,size,z[-1]-z[0]+dz)
+        self.image.setRect(bounds)
+        if bounds!=self.bounds or axis!=self.axis:
+            self.setLabel('bottom',axis+' / nm',color='#a4bcd1')
+            self.setRange(bounds,padding=.012)
+            self.bounds,self.axis=bounds,axis
+        self.focus_line.setValue(current)
+        self.cursor_line.setValue(cursor)
+        return peak
+
+
 class Viewer(W.QWidget):
+    request_stack=C.Signal()
+
     def __init__(self):
         super().__init__()
         grid=W.QGridLayout(self);grid.setContentsMargins(0,6,0,0);grid.setSpacing(8)
@@ -91,10 +148,33 @@ class Viewer(W.QWidget):
         bottom=W.QFrame();bottom.setObjectName('panel');box=W.QVBoxLayout(bottom);box.setContentsMargins(9,4,9,6)
         row=W.QHBoxLayout()
         self.label=W.QLabel('截面');self.label.setObjectName('caption');row.addWidget(self.label)
-        self.direction=W.QComboBox();self.direction.addItems(['沿 X','沿 Y']);row.addWidget(self.direction)
-        row.addStretch();row.addWidget(W.QLabel('<font color="#138296">━ 空中像</font>　<font color="#d17d1f">━ 显影</font>　<font color="#8395ac">┄ 目标</font>'))
+        self.direction=W.QComboBox();self.direction.addItems(['沿 X','沿 Y','XOZ 空中像','YOZ 空中像']);row.addWidget(self.direction)
+        row.addStretch()
+        self.legend=W.QLabel('<font color="#138296">━ 空中像</font>　<font color="#d17d1f">━ 显影</font>　<font color="#8395ac">┄ 目标</font>')
+        row.addWidget(self.legend)
+        self.scale=W.QLabel('强度 0')
+        self.ramp=W.QLabel()
+        self.ramp.setFixedSize(56,10)
+        stops=', '.join(f'stop:{t} {color.name()}' for t,color in zip(CM.pos,CM.getColors('qcolor')))
+        self.ramp.setStyleSheet(f'background:qlineargradient(x1:0,y1:0,x2:1,y2:0,{stops});')
+        self.peak=W.QLabel()
+        for widget in (self.scale,self.ramp,self.peak):
+            row.addWidget(widget)
+            widget.hide()
         box.addLayout(row)
-        self.trace=plot();box.addWidget(self.trace,1);self.trace.showGrid(x=True,y=True,alpha=.18)
+        self.pages=W.QStackedWidget()
+        box.addWidget(self.pages,1)
+        self.trace=plot()
+        self.trace.showGrid(x=True,y=True,alpha=.18)
+        self.section=AxialSection()
+        self.section.picked.connect(self.pick_section)
+        empty=W.QWidget()
+        self.compute=W.QPushButton('计算轴向截面')
+        W.QVBoxLayout(empty).addWidget(self.compute,0,Qt.AlignCenter)
+        self.compute.clicked.connect(self.request_stack.emit)
+        for page in (self.trace,self.section,empty):
+            self.pages.addWidget(page)
+        self.stack=None
         grid.addWidget(bottom,1,0,1,2)
         self.direction.currentIndexChanged.connect(lambda _:self.locate(*self.xy))
         self.xy=(0,0)
@@ -106,6 +186,20 @@ class Viewer(W.QWidget):
         self.metrics.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         self.metrics.setAlternatingRowColors(True)
         grid.addWidget(self.metrics,1,2)
+    def set_stack(self,focus,images,current_focus):
+        """Stage the stack for the following update_data, which supplies XY geometry."""
+        self.stack=None
+        if images is None:return
+        z=np.asarray(focus,dtype=float)
+        if (z.ndim==1 and len(z)>1 and images.ndim==3 and len(images)==len(z)
+                and np.all(np.isfinite(z)) and np.all(np.diff(z)>0)):
+            self.stack=(z,images,float(current_focus))
+
+    def pick_section(self,u):
+        x,y=self.xy
+        if self.direction.currentIndex()==2:self.locate(u,y)
+        elif self.direction.currentIndex()==3:self.locate(x,u)
+
     def update_data(self,c,mask,goal,im,dev,by):
         self.goal=goal
         self.views[0].set_data(mask,c['size'],fixed=1.)
@@ -120,14 +214,30 @@ class Viewer(W.QWidget):
                 item=W.QTableWidgetItem(t);item.setTextAlignment(Qt.AlignCenter);item.setToolTip(r.get('reason',''))
                 self.metrics.setItem(i,j,item)
     def locate(self,x,y):
+        mode=self.direction.currentIndex()
+        axial=mode>=2
+        ready=(axial and self.stack is not None and self.views[0].data is not None
+               and self.stack[1].shape[1:]==self.goal.shape)
+        self.legend.setVisible(not axial)
+        for widget in (self.scale,self.ramp,self.peak):
+            widget.setVisible(ready)
+        self.pages.setCurrentIndex(1 if ready else 2 if axial else 0)
         if self.views[0].data is None:return
         n=len(self.goal);d=self.views[0].size_nm
         x,y=self.xy=np.clip([x,y],-d/2,d/2)
         for p in self.views:p.mark(x,y)
-        vert=self.direction.currentIndex()
+        vert=mode in (1,3)
         i=int(np.clip(((x if vert else y)/d+.5)*n,0,n-1))
         u=(np.arange(n)+.5)*d/n-d/2
         self.label.setText(('X' if vert else 'Y')+f' = {u[i]:.2f} nm')
+        if axial:
+            if ready:
+                z,images,current=self.stack
+                values=images[:,:,i] if vert else images[:,i,:]
+                peak=self.section.draw_section('Y' if vert else 'X',d,z,values,current,y if vert else x)
+                self.peak.setText(f'{peak:.4g}')
+                self.scale.setText(f'<font color="#d17d1f">━ Z {current:g} nm</font>　强度 0')
+            return
         self.trace.clear()
         for a,color in [(self.goal,'#8395ac'),(self.views[1].data,'#138296'),(self.views[2].data,'#d17d1f')]:
             self.trace.plot(u,a[:,i] if vert else a[i,:],pen=pg.mkPen(color,width=1.8,style=Qt.DashLine if a is self.goal else Qt.SolidLine))

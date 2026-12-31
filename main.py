@@ -25,9 +25,11 @@ QWidget {font-size:13px;color:#19334a}
 QMainWindow, QWidget#base, QDialog {background:#edf2f6}
 QFrame#bar{background:#112d43;border:0}
 #bar QLabel {color:#f0f8ff}
-QLabel#brand{font-size:19px;font-weight:700}
-#bar QPushButton{border:1px solid #426077;background:#203f56;color:white;padding:6px 12px}
-#bar QPushButton:hover{background:#346181}
+#bar QPushButton{border:1px solid transparent;background:transparent;color:#d9e7f0;padding:6px 8px}
+#bar QPushButton:hover{background:#274b62;color:white;border-color:#42677e}
+#bar QPushButton:pressed{background:#0e2132}
+#bar QPushButton:disabled{color:#7692a5}
+#bar QFrame#divider{background:#3b596d;border:none}
 QPushButton {background:#fff;color:#173e56;border:1px solid #c3d2de;padding:6px 10px;border-radius:5px}
 QPushButton:hover{background:#e3f6f3;border-color:#28a397}
 QPushButton:pressed{background:#bde7e4}
@@ -101,12 +103,39 @@ def calculate(c,kind,notify,stop):
     if stop():raise InterruptedError()
     return dict(original=c,c=cfg,result=result,sraf=bars,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
 
+def axial_stack(record, notify, stop):
+    """补算多个离焦面的光强，保留原单点的掩模、光源、计量与剂量。"""
+    cfg, initial = record['c'], record['original']
+    span, nf = initial['focus_span'], initial['focus_steps']
+    if span <= 0 or nf < 2:
+        span, nf = 80., 9
+    cfg = dict(cfg, focus_span=span, focus_steps=nf+(nf%2==0), dose_mode='fixed')
+    n, focus, *_ = process._axes(cfg)
+    images = np.empty((len(focus), n, n))
+    engine = optics.Optics(cfg, record['mask'], cancel=stop)
+    for i, z in enumerate(focus):
+        if stop():
+            raise InterruptedError()
+        if i == len(focus)//2:
+            images[i] = record['result']['images'][0]
+        else:
+            images[i] = engine.image(float(z))
+        if not np.isfinite(images[i]).all():
+            raise ValueError('截面光强存在非有限值，请检查输入。')
+        notify((i+1)/len(focus), f"空中像截面   {i+1}/{len(focus)}   离焦 {z:+g} nm")
+    return focus, images
+
+
 class Worker(C.QThread):
     tick=C.Signal(float,str)
     def __init__(self,c,kind,parent):
         super().__init__(parent);self.c=c;self.kind=kind;self.stop=threading.Event();self.error=None;self.output=None
     def run(self):
-        try:self.output=calculate(self.c,self.kind,self.tick.emit,self.stop.is_set)
+        try:
+            if self.kind=='section':
+                self.output=axial_stack(self.c,self.tick.emit,self.stop.is_set)
+            else:
+                self.output=calculate(self.c,self.kind,self.tick.emit,self.stop.is_set)
         except InterruptedError:pass
         except Exception:self.error=traceback.format_exc()
 
@@ -258,19 +287,31 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.8');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.81');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
-        top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
-        icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.8'));bar.addStretch()
-        for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
-            bar.addWidget(button(t,f))
-        outer.addWidget(top)
-        self.nav=W.QTabBar();self.nav.setExpanding(True)
+        outer.setSpacing(0)
+        top=W.QFrame();top.setObjectName('bar');bar=line(top)
+        bar.setContentsMargins(12,5,12,6);bar.setSpacing(4)
+        self.nav=W.QTabBar();self.nav.setExpanding(False);self.nav.setDrawBase(False)
+        self.nav.setCursor(Qt.PointingHandCursor)
         for t in ('曝光成像','光源与掩模优化','扫描曝光'):self.nav.addTab(t)
-        self.nav.setStyleSheet('QTabBar::tab{font-size:15px;font-weight:bold;padding:9px;background:#dbe5ee;color:#314e62}QTabBar::tab:selected{background:#fff;color:#00766f;border-bottom:3px solid #008c81}')
-        outer.addWidget(self.nav)
+        self.nav.setStyleSheet("""
+            QTabBar::tab{font-size:15px;font-weight:600;background:transparent;color:#b6ccdb;
+                margin-right:4px;padding:8px 16px;border-radius:4px;border-bottom:2px solid transparent}
+            QTabBar::tab:hover{background:#203f56;color:#ecf9ff}
+            QTabBar::tab:selected{background:#21485c;color:#fff;border-bottom:2px solid #4bdfcc}
+            QTabBar::tab:disabled:!selected{color:#7993a5}
+        """)
+        bar.addWidget(self.nav)
+        bar.addStretch()
+        def divider():
+            rule=W.QFrame();rule.setObjectName('divider');rule.setFixedSize(1,18)
+            bar.addSpacing(5);bar.addWidget(rule);bar.addSpacing(5)
+        for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export)]:
+            bar.addWidget(button(t,f))
+        divider()
+        outer.addWidget(top)
         self.pages=W.QStackedWidget();outer.addWidget(self.pages,1)
         frame=W.QWidget();row=line(frame,9);self.pages.addWidget(frame)
         self.scanTabs=W.QTabWidget();self.pages.addWidget(self.scanTabs)
@@ -282,6 +323,8 @@ class Window(W.QMainWindow):
         self.addDockWidget(Qt.BottomDockWidgetArea,self.dock);self.dock.hide()
         bar.addWidget(button('计算日志',lambda:self.dock.setVisible(not self.dock.isVisible())))
         bar.addWidget(button('保存日志',self.save_log))
+        divider()
+        bar.addWidget(button('使用说明',self.help))
         self.export_btn=next(x for x in top.findChildren(W.QPushButton) if x.text()=='导出结果')
         splitter=W.QSplitter();row.addWidget(splitter)
         self.settings=Settings(self);splitter.addWidget(self.settings);self.settings.changed.connect(self.mark)
@@ -304,6 +347,7 @@ class Window(W.QMainWindow):
         panel.addWidget(stats)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
         self.view=Viewer();self.tabs.addTab(self.view,'成像与计量')
+        self.view.request_stack.connect(self.start_section)
         self.analysis=Analysis();self.tabs.addTab(self.analysis,'焦面 × 剂量')
         self.analysis.selected.connect(self.pick)
         self.comparison=Comparison();self.tabs.addTab(self.comparison,'优化前后对照')
@@ -377,6 +421,7 @@ class Window(W.QMainWindow):
             self.results[self.mode]=(self.record,self.stale)
             self.positions[self.mode]=([w.value() for w in self.sliders],self.tabs.currentIndex())
         self.mode=i;self.export_btn.setVisible(i!=2)
+        self.setWindowTitle('计算光刻工具 V1.81    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()
@@ -501,9 +546,21 @@ class Window(W.QMainWindow):
     def enable(self,on):
         for w in [self.settings,self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
         self.nav.setEnabled(on);self.stop.setEnabled(not on)
+        self.view.compute.setEnabled(on)
         self.browse.setEnabled(on and self.record is not None)
         self.use.setEnabled(bool(on and self.record and self.record['opt']))
         self.light_only.setEnabled(self.use.isEnabled())
+    def start_section(self):
+        if self.worker or self.record is None or len(self.record['result']['focus'])!=1:
+            return
+        self.log("补算轴向空中像 · 复用当前结果对应的掩模和光源")
+        self.enable(False)
+        self.progress.setValue(0)
+        self.status.setText("正在计算空中像截面…")
+        w=self.worker=Worker(self.record,'section',self)
+        w.tick.connect(self.progress_update)
+        w.finished.connect(self.complete)
+        w.start()
     def start(self,kind):
         if self.worker:return
         try:c=config.validate(self.settings.get())
@@ -534,6 +591,13 @@ class Window(W.QMainWindow):
             if w.error:
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
+            elif w.kind=='section':
+                self.record['stack']=w.output
+                self.view.set_stack(*w.output,self.current_focus)
+                self.view.locate(*self.view.xy)
+                focus=w.output[0]
+                self.status.setText(f"轴向截面 · {len(focus)} 个焦面，离焦 {focus[0]:g} 至 {focus[-1]:g} nm，层间线性插值。"+
+                                    ('配置已更改，仍显示上次曝光结果。' if self.stale else '原曝光计量保持不变。'))
             else:
                 self.present(w.output)
                 w.output['log']='\n'.join(self.logs.toPlainText().splitlines()[max(0,self.log_start-1):])+'\n'+self.status.text()
@@ -576,6 +640,8 @@ class Window(W.QMainWindow):
         self.dev=dev
         peak=r.get('sraf_peak')
         if peak is not None and peak[i,j]>.9:v['passed']=False
+        focus,stack=rec.get('stack',(r['focus'],r['images']))
+        self.view.set_stack(focus,stack,f)
         self.view.update_data(c,rec['mask'],rec['goal'],im,dev,by)
         def num(x):return f'{x:.3f}' if x is not None and np.isfinite(x) else '—'
         dof=('≥ ' if r['clipped'] else '')+num(r['dof']) if len(r['focus'])>1 and r['limits'] else '—'
@@ -610,7 +676,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.8',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.81',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'
@@ -635,6 +701,8 @@ def app():
     q=W.QApplication.instance() or W.QApplication(sys.argv)
     q.styleHints().setColorScheme(Qt.ColorScheme.Light)
     q.setFont(G.QFont('Microsoft YaHei UI',10));q.setApplicationName('计算光刻工具');q.setStyle('Fusion');q.setStyleSheet(STYLE)
+    import window_chrome
+    window_chrome.install(q)
     return q
 def smoke(q,w):
     for module in ('machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
@@ -672,12 +740,25 @@ def smoke(q,w):
         try:
             doc.load_file(path)
             wait_document()
-            assert doc.canvas.image is not None,doc.status.text()
+            assert doc.canvas.image is not None and doc.ink_pixels>0,doc.status.text()
             doc.to_wafer()
             wait_document()
             np.testing.assert_array_equal(layout.raster(doc.result_config),layout.raster(c))
         finally:
             doc.shutdown()
+    a=calculate(c,'single',lambda *_:None,lambda:False)
+    w.present(a)
+    w.view.direction.setCurrentIndex(2)
+    assert w.view.stack is None
+    w.view.compute.click()
+    deadline=time.monotonic()+35
+    while w.worker and time.monotonic()<deadline:
+        q.processEvents()
+        time.sleep(.005)
+    assert not w.worker and w.view.stack is not None and w.record is a
+    np.testing.assert_array_equal(a['stack'][1][len(a['stack'][0])//2],w.current_img)
+    w.view.direction.setCurrentIndex(3)
+    w.view.direction.setCurrentIndex(0)
     for kind in ['process','opt']:
         w.nav.setCurrentIndex(int(kind=='opt'))
         a=calculate(c,kind,lambda *_:None,lambda:False);w.present(a);q.processEvents()
