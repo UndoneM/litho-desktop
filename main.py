@@ -258,12 +258,12 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.7');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.8');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.7'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.8'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -289,7 +289,7 @@ class Window(W.QMainWindow):
         splitter.setChildrenCollapsible(False);splitter.setSizes([337,1080]);splitter.setStretchFactor(1,1)
         quick=W.QHBoxLayout()
         self.editables=[]
-        for t,f in [('整版导航',lambda:self.editor('reticle')),('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
+        for t,f in [('整版 GDS',lambda:self.editor('reticle_cad')),('整版导航',lambda:self.editor('reticle')),('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
             btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
         self.unlock=button('改用当前图为目标',self.unfreeze)
         self.unlock.setToolTip('解除原目标锁定，把当前辅助图形也作为需要印出的设计。')
@@ -610,7 +610,7 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.7',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.8',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
             exposure=layout.replay(a) if a['opt'] else dict(a['c'])
             if exposure.get('mask_reference'):exposure['pattern']='custom'
@@ -637,7 +637,7 @@ def app():
     q.setFont(G.QFont('Microsoft YaHei UI',10));q.setApplicationName('计算光刻工具');q.setStyle('Fusion');q.setStyleSheet(STYLE)
     return q
 def smoke(q,w):
-    for module in ('machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','drc_ui','metrology_ui','fidelity','orders_ui'):
+    for module in ('machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
         importlib.import_module(module)
     for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()
@@ -658,6 +658,26 @@ def smoke(q,w):
         finally:
             dialog.reject()
     assert w.worker is None and w.record is None and w.progress.value()==0
+    import reticle_cad
+    with tempfile.TemporaryDirectory() as folder:
+        path=Path(folder)/"整版.gds"
+        gds_ui.write_gds(path,c,mag=4.)
+        doc=reticle_cad.Editor(None,c)
+        def wait_document():
+            deadline=time.monotonic()+35
+            while (doc.busy or doc.pending or doc.delay.isActive()) and time.monotonic()<deadline:
+                q.processEvents()
+                time.sleep(.006)
+            assert not doc.busy and not doc.pending,doc.status.text()
+        try:
+            doc.load_file(path)
+            wait_document()
+            assert doc.canvas.image is not None,doc.status.text()
+            doc.to_wafer()
+            wait_document()
+            np.testing.assert_array_equal(layout.raster(doc.result_config),layout.raster(c))
+        finally:
+            doc.shutdown()
     for kind in ['process','opt']:
         w.nav.setCurrentIndex(int(kind=='opt'))
         a=calculate(c,kind,lambda *_:None,lambda:False);w.present(a);q.processEvents()

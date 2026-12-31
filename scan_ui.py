@@ -31,6 +31,7 @@ QLabel#note {color: #486984}
 QLabel#summary {color: #006975; background: #e0f5f5; border-radius: 5px; padding: 8px}
 QTabWidget::pane, QScrollArea {background: white; border: 1px solid #ccdee9}
 QTabBar::tab {background: #e6eff6; color: #335573; padding: 8px 12px}
+QTabBar#scanViews::tab {padding: 8px 7px}
 QTabBar::tab:selected {background: white; border-top: 3px solid #0099a5; color: #006d77}
 QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QPushButton {
   background: white; padding: 5px; border: 1px solid #b7cfde; border-radius: 4px}
@@ -264,13 +265,16 @@ class Editor(Q.QDialog):
         body.addLayout(right, 1)
         self.summary = _label("", "summary")
         right.addWidget(self.summary)
-        bar = Q.QHBoxLayout()
-        right.addLayout(bar)
         self.tabs = Q.QTabBar()
+        self.tabs.setObjectName("scanViews")
+        self.tabs.setExpanding(False)
         for name in ("全片点阵", "单点曝光", "扫描轨迹", "晶圆面形", "面内栅格", "镜组指令"):
             self.tabs.addTab(name)
-        bar.addWidget(self.tabs)
-        bar.addStretch()
+        self.track_tab = self.tabs.addTab("三维轨迹")
+        self.nce_tab = self.tabs.addTab("三维 NCE")
+        right.addWidget(self.tabs)
+        bar = Q.QHBoxLayout()
+        right.addLayout(bar)
         self.metric_box = Q.QComboBox()
         self.metric_box.addItem("NCEz MA", "ma")
         self.metric_box.addItem("NCEz MSD", "msd")
@@ -280,8 +284,26 @@ class Editor(Q.QDialog):
         self.stage_box = Q.QComboBox()
         self.stage_box.addItems(["合成补偿面", "晶圆台 WS", "掩模台 RS"])
         self.stage_box.currentIndexChanged.connect(self.schedule_draw)
-        self.stage_box.setVisible(False)
         bar.addWidget(self.stage_box)
+        self.track_box = Q.QComboBox()
+        self.nce_box = Q.QComboBox()
+        for box, scope, modes in (
+            (self.track_box, "全程", (("晶圆台 WS", "ws"), ("掩模台 RS", "rs"))),
+            (self.nce_box, "全片", (("NCEz MA", "ma"), ("NCEz MSD", "msd"))),
+        ):
+            for label, suffix in ((scope, ""), ("当前场", "_field")):
+                for name, key in modes:
+                    box.addItem(f"{label} · {name}", key + suffix)
+            box.currentIndexChanged.connect(self.schedule_draw)
+            bar.addWidget(box)
+        self.all_nce = Q.QCheckBox("全片全部点")
+        self.all_nce.setToolTip("显示所有有效规划点。关闭时按场抽样并保留每场极值，拖动更流畅。")
+        self.all_nce.toggled.connect(self.schedule_draw)
+        bar.addWidget(self.all_nce)
+        self.view_hint = _label("拖动旋转 · 滚轮缩放")
+        bar.addWidget(self.view_hint)
+        self.reset_view = _button(bar, "重置视角", self.draw)
+        bar.addStretch()
         self.field = Q.QSpinBox()
         self.field.setRange(1, 1)
         self.field.setPrefix("场 ")
@@ -303,7 +325,8 @@ class Editor(Q.QDialog):
         footer.addStretch()
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
-        self.tabs.currentChanged.connect(self.schedule_draw)
+        self.tabs.currentChanged.connect(self._view_changed)
+        self._view_changed(self.tabs.currentIndex())
         self.metric_box.currentIndexChanged.connect(self.schedule_draw)
         self.field.valueChanged.connect(self.select)
         self.changed()
@@ -504,6 +527,7 @@ class Editor(Q.QDialog):
         self.detail.clear()
         for b in self.exports:
             b.setEnabled(False)
+        self.reset_view.setEnabled(False)
         self.canvas.setVisible(False)
 
     def config(self):
@@ -681,6 +705,7 @@ class Editor(Q.QDialog):
                 self.field.setValue(1 + int(inside.any(axis=(1, 2)).argmax()))
         for b in self.exports:
             b.setEnabled(True)
+        self.reset_view.setEnabled(True)
         self.canvas.show()
         self.select()
 
@@ -693,6 +718,18 @@ class Editor(Q.QDialog):
         else:
             self.result_config = self.config()
             self.accept()
+
+    def _view_changed(self, tab):
+        self.metric_box.setVisible(tab in (0, 1))
+        self.stage_box.setVisible(tab == 2)
+        self.track_box.setVisible(tab == self.track_tab)
+        self.nce_box.setVisible(tab == self.nce_tab)
+        self.all_nce.setVisible(tab == self.nce_tab)
+        interactive = tab in (self.track_tab, self.nce_tab)
+        self.view_hint.setVisible(interactive)
+        self.reset_view.setVisible(interactive)
+        self.field.setEnabled(tab != 3)
+        self.schedule_draw()
 
     def schedule_draw(self):
         if self.result is not None:
@@ -734,9 +771,6 @@ class Editor(Q.QDialog):
         if r is None:
             return
         tab = self.tabs.currentIndex()
-        self.metric_box.setVisible(tab in (0, 1))
-        self.stage_box.setVisible(tab == 2)
-        self.field.setEnabled(tab != 3)
         i = self.field.value()-1
         f = r["fields"][i]
         fig = self.canvas.figure
@@ -752,6 +786,14 @@ class Editor(Q.QDialog):
             detail = self._surface(fig, r)
         elif tab == 4:
             detail = self._grid(fig, r, i)
+        elif tab == self.track_tab:
+            import scan_track3d
+            detail = scan_track3d.draw(fig, r, i, self.track_box.currentData())
+        elif tab == self.nce_tab:
+            import scan_nce3d
+            self.all_nce.setEnabled(not self.nce_box.currentData().endswith("_field"))
+            fig._all_nce = self.all_nce.isChecked()
+            detail = scan_nce3d.draw(fig, r, i, self.nce_box.currentData())
         else:
             detail = self._commands(fig, r, i)
         self.detail.setText(prefix+detail)

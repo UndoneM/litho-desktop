@@ -1,4 +1,4 @@
-"""V1.7 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V1.8 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -11,7 +11,7 @@ import collect_licenses as licenses
 
 ROOT = licenses.ROOT
 APP = licenses.APP
-OUTPUT = ROOT.parent / "计算光刻工具-1.7"
+OUTPUT = ROOT.parent / "计算光刻工具-1.8"
 HELP = ("README.md", "HANDBOOK.md", "references.md", "AUDIT.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
@@ -103,7 +103,7 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(ROOT / "tmp")
-    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v17"))
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v18"))
     docs = [*sorted(ROOT.glob("*.md")), ROOT / "LICENSE"]
     for name in ("README.md", "HANDBOOK.md", "references.md", "THIRD_PARTY.md",
                  "requirements.txt", "app.ico", "LithoDesktop.spec", "main.py"):
@@ -111,10 +111,10 @@ def main():
     for path in docs:
         require(path)
     old = [p.name for p in [ROOT / "main.py", *docs]
-           if "V1.6" in p.read_text("utf-8-sig").splitlines()[0]
-           or (p.name == "main.py" and "V1.6" in p.read_text("utf-8-sig"))]
+           if "V1.7" in p.read_text("utf-8-sig").splitlines()[0]
+           or (p.name == "main.py" and "V1.7" in p.read_text("utf-8-sig"))]
     if old:
-        print("请核对旧版标识 V1.6：" + "、".join(old))
+        print("请核对旧版标识 V1.7：" + "、".join(old))
     samples = dict(examples())
     if not (args.prepare or args.verify or args.zip):
         print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")
@@ -130,6 +130,11 @@ def main():
         for path, content in samples.items():
             path.parent.mkdir(exist_ok=True)
             path.write_text(content, encoding="utf-8")
+    import bench_reticle
+    mask_sample = APP / "示例配置" / "09 整版掩模 104x132mm.gds"
+    if args.prepare:
+        bench_reticle.generate(mask_sample)
+    bench_reticle.verify(mask_sample)
     verify(docs, samples)
     print(f"发布目录检查通过：{APP}")
     if args.zip:

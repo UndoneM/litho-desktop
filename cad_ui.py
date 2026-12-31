@@ -163,12 +163,16 @@ class Canvas(QWidget):
     def refresh(self):
         d = self.d
         a = d.ink.copy()
-        for r in d.rows:
-            layout.paint(a,d.axis,r)
+        if not d.mask:
+            for r in d.rows:
+                layout.paint(a,d.axis,r)
         buf = np.ascontiguousarray(a,dtype=np.uint8)
         self.image = QImage(buf.data,d.n,d.n,d.n,QImage.Format.Format_Indexed8).copy()
         self.image.setColorTable([QColor("#11283e").rgb(),QColor("#51dbc3").rgb()])
-        d.info.setText(f"{len(d.rows)} 个图元   亮区 {a.mean():.2%}   步长 {d.dx:g} nm")
+        if d.mask:
+            d.info.setText(f"{len(d.rows)} 个掩模图元   ·   墨迹格距 {d.dx:g} nm   ·   输入坐标相对橙框中心")
+        else:
+            d.info.setText(f"{len(d.rows)} 个图元   亮区 {a.mean():.2%}   步长 {d.dx:g} nm")
         self.update()
 
     def scale(self):
@@ -229,6 +233,15 @@ class Canvas(QWidget):
             p.scale(k,-k)
             p.setClipRect(box)
             p.drawImage(box,self.image)
+            if d.mask:
+                # Preserve vector edges even at scales finer than the ink grid.
+                p.setRenderHint(QPainter.Antialiasing)
+                p.setPen(QPen(QColor("#73e1d3"),0))
+                p.setBrush(QColor("#51dbc3"))
+                for r in d.rows:
+                    p.drawPath(path(r))
+                p.setBrush(Qt.NoBrush)
+                p.setRenderHint(QPainter.Antialiasing,False)
             if d.mesh.isChecked():
                 step = d.step.value()
                 stride = step*max(1,math.ceil(9/(k*step)))
@@ -414,12 +427,13 @@ class Canvas(QWidget):
 
 
 class Editor(QDialog):
-    def __init__(self,parent,c):
+    def __init__(self,parent,c,mask=False):
         super().__init__(parent)
         ensure_font()
         if os.name == "nt":
             self.setFont(QFont("Microsoft YaHei",9))
         self.setWindowTitle("计算光刻工具 · 版图编辑器")
+        self.mask = mask
         self.c = deepcopy(c)
         self.axis,self.size = layout.grid(c)
         self.n = len(self.axis)
@@ -472,8 +486,12 @@ class Editor(QDialog):
         button(top,"放大",lambda:self.canvas.zoom_at(1.25))
         button(top,"适合窗口",self.canvas.fit,"Home")
         top.addSpacing(8)
+        self.whole = button(top,"整版 GDS", self.load_reticle, primary=True)
         self.gds = button(top,"GDS 版图",self.load_gds)
+        self.gds.setToolTip("快速裁窗和单层导出。浏览、修改完整掩模请用「整版 GDS」。")
         self.drc = button(top,"设计规则检查",self.show_drc,primary=True)
+        for control in (self.whole,self.gds,self.drc):
+            control.setVisible(not mask)
         body = QHBoxLayout()
         main.addLayout(body,1)
         body.addWidget(self.canvas,1)
@@ -596,7 +614,7 @@ class Editor(QDialog):
         main.addLayout(status)
         status.addWidget(self.info,1)
         bar = QDialogButtonBox()
-        bar.addButton("应用自定义版图",QDialogButtonBox.AcceptRole).setProperty("primary",True)
+        bar.addButton("应用到掩模局部" if mask else "应用自定义版图",QDialogButtonBox.AcceptRole).setProperty("primary",True)
         bar.addButton("取消",QDialogButtonBox.RejectRole)
         bar.accepted.connect(self.accept)
         bar.rejected.connect(self.reject)
@@ -631,7 +649,7 @@ class Editor(QDialog):
         self.canvas.update()
 
     def refresh(self,i):
-        self.title.setText(f"晶圆侧 ±{self.size/2:g} nm    +X →    +Y ↑")
+        self.title.setText(("掩模局部" if self.mask else "晶圆侧")+f" ±{self.size/2:g} nm    +X →    +Y ↑")
         self.pick.blockSignals(True)
         self.pick.clear()
         self.pick.addItem("选择矢量图元")
@@ -684,10 +702,17 @@ class Editor(QDialog):
     def redo(self):
         self.restore(self.future,self.history)
 
+    def load_reticle(self):
+        import reticle_cad
+        self._import_gds(reticle_cad)
+
     def load_gds(self):
+        import gds_ui
+        self._import_gds(gds_ui)
+
+    def _import_gds(self,module):
         try:
-            import gds_ui
-            result = gds_ui.edit(self,self.config())
+            result = module.edit(self,self.config())
             if result is None:
                 return
             cfg = deepcopy(result)
