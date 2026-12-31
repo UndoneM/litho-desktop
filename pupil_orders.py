@@ -6,29 +6,73 @@ import numpy as np
 
 
 _BLOCK = 131072
-_BANDS = ("all", "dc", "zero", "-1", "+1", "first", "higher")
+_BANDS = ("all", "dc", "zero", "-1", "+1", "first", "higher", "-2", "+2", "second", "other")
 
 
-def _selection(op, side, band, axis, pitch):
+def _orders(op, freq, pitch):
+    pitch = float(pitch)
+    if not math.isfinite(pitch) or pitch <= 0:
+        raise ValueError("周期须为有限正数")
+    # 与 Spectrum.bands 一致，半整数向外取整。
+    return np.floor(np.abs(freq)*pitch/op.size + .5)*np.sign(freq)
+
+
+def order_of(data, i, j, axis, pitch):
+    """按原始频点求有符号带次，axis=0 沿 X，axis=1 沿 Y。"""
+    if axis not in (0, 1):
+        raise ValueError("轴须为 0 或 1")
+    return int(_orders(data.op, i if axis == 0 else j, pitch))
+
+
+def outside_points(c, beams, axis, pitch):
+    """返回瞳外几何参考点 [x, y, m, 源序号, sx, sy]，不参与功率计算。"""
+    if axis not in (0, 1):
+        raise ValueError("轴须为 0 或 1")
+    wavelength = float(c.get("wavelength", 13.5))
+    na = float(c.get("na", .33))
+    pitch = float(pitch)
+    if not all(math.isfinite(v) and v > 0 for v in (wavelength, na, pitch)):
+        raise ValueError("波长、NA 和周期须为有限正数")
+    src = np.asarray(beams, dtype=np.float64)
+    if not src.size:
+        return np.empty((0, 6), dtype=np.float64)
+    if src.ndim != 2 or src.shape[1] not in (2, 3) or not np.isfinite(src).all():
+        raise ValueError("照明点须为有限的 [sx, sy] 或 [sx, sy, 权重]")
+    m = np.arange(-2, 3)
+    offsets = m * wavelength / na / pitch
+    along = src[:, axis, None] + offsets
+    outside = along**2 + src[:, 1-axis, None]**2 > 1 + 3e-12
+    if src.shape[1] == 3:
+        outside &= src[:, 2, None] > 0
+    beam, order = np.nonzero(outside)
+    xy = src[beam, :2]
+    result = np.column_stack((xy, m[order], beam, xy))
+    result[:, axis] = along[beam, order]
+    return result
+
+
+def _selection(op, side, band, axis, pitch, classify=False):
     side = operator.index(side)
     if side < 2 or axis not in (0, 1) or band not in _BANDS:
         raise ValueError("瞳面边长至少为 2，轴须为 0 或 1，分带须为已知名称")
     freq = op.freq
     full = np.arange(len(freq))
+    labels = None
+    if classify or band not in ("all", "dc"):
+        m = _orders(op, freq, pitch)
+        if classify:
+            labels = np.where(abs(m) <= 2, m+2, 5).astype(np.intp)
     if band == "all":
-        return side, full, full
+        return side, full, full, labels
     if band == "dc":
         dc = np.flatnonzero(freq == 0)
-        return side, dc, dc
-    pitch = float(pitch)
-    if not math.isfinite(pitch) or pitch <= 0:
-        raise ValueError("周期须为有限正数")
-    # 与 Spectrum.bands 一致，半整数向外取整。axis 是被求和的维度。
-    m = np.floor(np.abs(freq)*pitch/op.size + .5)*np.sign(freq)
+        return side, dc, dc, labels
     keep = {"zero": m == 0, "-1": m == -1, "+1": m == 1,
-            "first": abs(m) == 1, "higher": abs(m) >= 2}
+            "-2": m == -2, "+2": m == 2, "first": abs(m) == 1,
+            "second": abs(m) == 2, "higher": abs(m) >= 2, "other": abs(m) >= 3}
     selected = np.flatnonzero(keep[band])
-    return (side, selected, full) if axis == 0 else (side, full, selected)
+    cols, rows = (selected, full) if axis == 0 else (full, selected)
+    return side, cols, rows, labels
 
 
 def _pixel(x, side):
@@ -92,30 +136,40 @@ def _blocks(data, side, cols, rows, cell=(None, None), progress=None, cancel=Non
     _check(cancel)
 
 
-def project(data, side=801, band="all", axis=0, pitch=44., progress=None, cancel=None):
-    """返回 [v, u] 功率和及入瞳非零贡献数。行沿 +Y，功率均未除以 clear。"""
+def project(data, side=801, band="all", axis=0, pitch=44., progress=None, cancel=None, classify=False):
+    """返回 [v, u] 功率和及入瞳非零贡献数。行沿 +Y，功率均未除以 clear。
+
+    classify=True 时另返回 groups[入/出, 带次, v, u]，带次依次为 -2、-1、0、+1、+2、其余。
+    """
     _check(cancel)
-    side, cols, rows = _selection(data.op, side, band, axis, pitch)
+    side, cols, rows, labels = _selection(data.op, side, band, axis, pitch, classify)
     if progress is not None:
         progress(0., "准备投射衍射级次")
     before = np.zeros((side, side), dtype=np.float64)
     after = np.zeros_like(before)
     counts = np.zeros(before.shape, dtype=np.int64)
-    for _, _, _, u, v, a, b in _blocks(data, side, cols, rows, progress=progress, cancel=cancel):
+    result = dict(before=before, after=after, counts=counts, side=side, band=band,
+                  axis=axis, pitch=pitch, clear=data.op.clear)
+    if classify:
+        groups = result["groups"] = np.zeros((2, 6, side, side), dtype=np.float64)
+    for _, ix, iy, u, v, a, b in _blocks(data, side, cols, rows, progress=progress, cancel=cancel):
         index = _pixel(v, side)*side + _pixel(u, side)
         # 同一块也可能有多个频点落入同一格，不能用高级索引 +=。
         np.add.at(before.ravel(), index, a)
         np.add.at(after.ravel(), index, b)
         np.add.at(counts.ravel(), index, 1)
-    return dict(before=before, after=after, counts=counts, side=side, band=band,
-                axis=axis, pitch=pitch, clear=data.op.clear)
+        if classify:
+            group_index = labels[ix if axis == 0 else iy]*(side*side) + index
+            np.add.at(groups[0].ravel(), group_index, a)
+            np.add.at(groups[1].ravel(), group_index, b)
+    return result
 
 
 def probe(data, u, v, side=801, band="all", axis=0, pitch=44., *, limit=8, cancel=None):
     """按出瞳、入瞳功率降序列出该格最强贡献。source 从零开始，u/v 为实际落点。"""
     _check(cancel)
     op = data.op
-    side, cols, rows = _selection(op, side, band, axis, pitch)
+    side, cols, rows, _ = _selection(op, side, band, axis, pitch)
     limit = operator.index(limit)
     if limit <= 0 or not (-1 <= u <= 1 and -1 <= v <= 1):
         return []

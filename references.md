@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.87 参考资料
+# 计算光刻工具 V1.88 参考资料
 
 以下文献按三个主界面排列，供查阅物理背景和评价方法。计算步骤与符号见 [模型手册](HANDBOOK.md)，算法、阈值和默认参数以本地实现为准。
 
@@ -10,6 +10,13 @@
 2. Micron，*Introduction to Photolithography*，第 30 页。用于对照胶面靠近物镜时离焦为正的约定。与沿光传播方向为正的数据比较时需换号。
 3. EUV Lithography Symposium，ASML 2011 年报告第 21 页，ZEISS 2012 年报告第 8、13、17、19 页，ASML 2013 年报告第 5、11 页。可对照照明瞳形、投影光学、散射光与波前误差。公开图表不能确定本程序所用离散源权重、瞳振幅或散射核。
 4. ASML，US6924884B2，式（1）至（3）。用于理解一次曝光期间离焦均值与波动的区别。「曝光成像」 直接累加各扫描位置的强度，未在此步骤求解晶圆台调平轨迹。
+
+### NXE:3400B 参考照明
+
+- Christophe Smeets（ASML），*EUV Lithography Industrialization Progress*，2016 年广岛 EUV Lithography Symposium，第 24 页「NXE:3400B illuminator: increased pupil flexibility at full throughput」。按该页左、中、右三列分别自上而下编号 01–07、08–14、15–22。配置标识 `nxe01` 至 `nxe22` 和中文名称由本程序定义。
+- ZEISS 与 ASML Brion，*Flexible illumination for ultra-fine resolution with 0.33 NA EUV lithography*，同次会议，第 10–13 页。对照连续轮廓、叶形双极（Leafshape Dipoles）、四极（Quasar）、六极（Hexapoles）及 30°、22° 旋转双极。叶形采用报告中 λ = 13.5 nm、NA = 0.33、节距 26 nm 的归一化级距作为固定圆心距。
+
+公开图用于辨认轮廓与方向。环带半径、曲边拟合参数和等权采样见 [数值核验](NUMERICS.md)。这些近似没有引入实机逐点强度、镜面分配或透过率标定，不能由点数、覆盖面积或图中 dB 推算机台吞吐量。全源图的级次分带、混合格判色和动态范围由本程序定义，读图方法见 [模型手册](HANDBOOK.md)。
 
 ### 显影与计量
 
@@ -45,6 +52,8 @@
 | 核查内容 | 本地实现 |
 | --- | --- |
 | 几何、源点与场系数 | `layout.raster`、`source.samples`、`zernike.wave`、`zernike.fields` |
+| 22 种参考照明轮廓、对称采样与图谱 | `nxe3400._limits`、`nxe3400.samples`、`nxe_gallery._thumbnail` |
+| 全源分带、落点、功率反查与 dB 显示 | `pupil_orders.project`、`pupil_orders.probe`、`all_orders_ui._prepare`、`AllOrders.colour_image` |
 | 瞳内级次、相位、全亮场归一与强度滤波 | `optics.Optics` |
 | 剂量、边缘、粗糙度与失效统计 | `resist.develop`、`resist.measure`、`resist.statistics` |
 | 合格判据与连续焦段 | `process._score`、`process.metrics`、`process._intervals`、`process._auto`、`process.window` |

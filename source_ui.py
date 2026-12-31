@@ -6,11 +6,12 @@ from PySide6.QtCore import Qt, QRectF
 from PySide6.QtGui import QPainter, QImage, QKeySequence
 from PySide6.QtWidgets import (
     QWidget, QDialog, QDialogButtonBox, QVBoxLayout, QHBoxLayout, QFormLayout,
-    QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton, QFileDialog, QMessageBox)
+    QLabel, QScrollArea, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton, QFileDialog, QMessageBox)
 import config
 import illumination_solve
 import source
 import pupil_view
+from nxe_gallery import Gallery, DISCLAIMER
 
 
 def load_points(path, resolution):
@@ -30,7 +31,7 @@ class Pupil(QWidget):
     def __init__(self, editor):
         super().__init__()
         self.editor = editor
-        self.setMinimumSize(340, 340)
+        self.setMinimumSize(240, 240)
         self.setMouseTracking(True)
         self.setCursor(Qt.CrossCursor)
         self.last = None
@@ -103,17 +104,27 @@ class Editor(QDialog):
         self.coord = QLabel("σx    —       σy    —")
         left.addWidget(self.coord)
         self.status = QLabel()
+        self.status.setWordWrap(True)
         self.status.setMinimumHeight(3*self.status.fontMetrics().lineSpacing()+4)
         left.addWidget(self.status)
-        panel = QVBoxLayout()
-        row.addLayout(panel)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        controls = QWidget()
+        panel = QVBoxLayout(controls)
+        panel.setContentsMargins(0, 0, 0, 0)
+        scroll.setWidget(controls)
+        row.addWidget(scroll)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         panel.addLayout(form)
         self.mode = QComboBox()
+        self.mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         for key, name in source.MODES.items():
             self.mode.addItem(name, key)
         self.mode.setCurrentIndex(self.mode.findData(c.get("source", "disk")))
         form.addRow("照明类型", self.mode)
+        self.form = form
         self.inputs = {}
         for key, label in zip(source.DEFAULTS, ["外半径 σ", "内半径 σ", "极心距 σ", "光斑半径 σ", "目标点数"]):
             box = QSpinBox() if key == "source_count" else QDoubleSpinBox()
@@ -141,12 +152,16 @@ class Editor(QDialog):
             layout.addWidget(b)
             return b
 
+        self.gallery_btn = button("3400B 参考照明图谱…", self.choose_reference)
+        self.gallery_btn.setToolTip(DISCLAIMER)
+        panel.insertWidget(0, self.gallery_btn)
         self.kind = QComboBox()
         self.kind.addItems(["常规", "环形", "低 σ", "双极 X", "双极 Y", "轴向四极", "对角四极"])
         self.kind.addItem("全瞳方格 253 点", "grid")
         form.addRow("复眼形状", self.kind)
         button("载入复眼预设", self.preset)
         tools = QFormLayout()
+        tools.setRowWrapPolicy(QFormLayout.WrapLongRows)
         panel.addLayout(tools)
         self.weight = QDoubleSpinBox()
         self.weight.setDecimals(6)
@@ -171,6 +186,7 @@ class Editor(QDialog):
         button("清空", self.clear, actions)
         button("导出点集…", self.export)
         panel.addStretch()
+        scroll.setFixedWidth(330)
         note = QLabel("左键添加或改写最近点，右键擦除，可拖动。绘制会转为自定义。颜色表示归一化权重，虚线圈 σ = 0.5，外圈 σ = 1。\n"
                       "CSV 每行 x,y,w。图片取亮度乘透明度，顶部为 +Y，裁去瞳外。复眼为 253 个候选方向，非设备实测。\n"
                       "连续源按对称性调整点数，重叠极区强度相加。请加密采样检查收敛。自定义逐点计算，点多会增加耗时与内存。")
@@ -184,6 +200,12 @@ class Editor(QDialog):
         root.addWidget(buttons)
         self.refresh()
 
+    def choose_reference(self):
+        gallery = Gallery(self, self.mode.currentData())
+        if gallery.exec() == QDialog.Accepted:
+            self.mode.setCurrentIndex(self.mode.findData(gallery.selected_mode()))
+        gallery.deleteLater()
+
     def config(self):
         values = {k: self.original[k][1] if b.value() == self.original[k][0] else b.value()
                   for k, b in self.inputs.items()}
@@ -192,10 +214,14 @@ class Editor(QDialog):
 
     def refresh(self):
         mode = self.mode.currentData()
+        self.mode.setToolTip(self.mode.currentText())
+        active = {"outer": ("ring", "disk"), "inner": ("ring",)}
         for key, box in self.inputs.items():
-            box.setEnabled(mode in {"outer": ("ring", "disk"), "inner": ("ring",),
-                           "source_count": ("disk", "ring", "x", "y", "quad", "quad45")
-                           }.get(key, ("x", "y", "quad", "quad45")))
+            if key == "source_count":
+                box.setEnabled(mode not in ("custom", "point"))
+            else:
+                box.setEnabled(mode in active.get(key, ("x", "y", "quad", "quad45")))
+                self.form.setRowVisible(box, mode not in source.NXE_MODES)
         try:
             if mode == "custom":
                 self.points = source._checked(self.custom)
@@ -203,10 +229,10 @@ class Editor(QDialog):
                 self.points = source.samples(self.config())
                 self.points[:, 2] /= self.points[:, 2].max()
             displayed = pupil_view.directions(self.points)
-            basis = pupil_view.editor_basis(displayed)
+            basis = None if mode in source.NXE_MODES else pupil_view.editor_basis(displayed)
             peak = displayed[:, 2].max()
             self.canvas.image = pupil_view.pupil(displayed, peak, basis)
-            guide = ""
+            guide = DISCLAIMER + "<br>" if mode in source.NXE_MODES else ""
             if basis is not None:
                 label = ("复眼参考 253 点 · σ = 0.2–0.9" if pupil_view.facet_subset(basis)
                          else "全瞳方格 253 点 · σ ≤ 1")

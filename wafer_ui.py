@@ -28,7 +28,12 @@ def _exposure_inputs(c, p, step):
         keys.add("source_points")
     elif source != "point":
         keys.add("source_count")
-        keys.update({"disk": ("outer",), "ring": ("inner", "outer")}.get(source, ("pole", "radius")))
+        if source in ("disk", "ring"):
+            keys.add("outer")
+            if source == "ring":
+                keys.add("inner")
+        elif source in ("x", "y", "quad", "quad45"):
+            keys.update(("pole", "radius"))
     inputs = {"focus_step": step}
     for switch, fields in (
             ("aberration_on", "coeff field_coeff arc_delta"), ("mask3d_on", "mask_height angle mask_axis"),

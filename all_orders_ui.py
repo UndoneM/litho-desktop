@@ -3,7 +3,7 @@ from threading import Event
 from time import monotonic
 
 import numpy as np
-from scipy.ndimage import maximum_filter
+from numpy.lib.stride_tricks import sliding_window_view
 from PySide6 import QtWidgets as Q
 from PySide6.QtCore import Qt, Signal, QThread, QTimer, QPointF, QRectF, QSignalBlocker
 from PySide6.QtGui import QColor, QPainter, QPen, QImage, QLinearGradient, QFontDatabase
@@ -14,7 +14,12 @@ import pupil_orders
 SIDE = 801
 BANDS = (("全部级次", "all"), ("直流 · (0, 0)", "dc"), ("零级带 · m = 0", "zero"),
          ("一阶 · ±1", "first"), ("负一阶 · −1", "-1"), ("正一阶 · +1", "+1"),
-         ("高阶 · |m| ≥ 2", "higher"))
+         ("二阶 · ±2", "second"), ("负二阶 · −2", "-2"), ("正二阶 · +2", "+2"),
+         ("高阶 · |m| ≥ 2", "higher"), ("其余 · |m| ≥ 3", "other"))
+ORDER_NAMES = ("−2", "−1", "0", "+1", "+2", "其余")
+ORDER_CODES = ("-2", "-1", "zero", "+1", "+2", "other")
+ORDER_COLORS = ("#76a6ff", "#41e5ce", "#ffd16b", "#ff868c", "#c99aff", "#acbec9")
+ORDER_PALETTE = [0] + [QColor(c).rgba() for c in ORDER_COLORS + ("#ffffff",)]
 COLORS = ("#355da9", "#228ed1", "#12c6c3", "#89e59c", "#ffdf69", "#ff8543", "#fff3e1")
 DARK = "#0c2037"
 STYLE = """
@@ -36,18 +41,44 @@ def _label(text, name=""):
     return label
 
 
+def _peak_offsets(values, width):
+    # 先沿 X 再沿 Y 找真实功率最大格。并列时取行优先的首格，颜色与探针共用。
+    d = width//2
+
+    def columns(a):
+        padded = np.pad(a, ((0, 0), (d, d)), mode="edge")
+        windows = sliding_window_view(padded, width, axis=1)
+        # 限制 argmax 展开滑窗时的临时内存。
+        x = np.empty(a.shape, dtype=np.int32)
+        for start in range(0, len(a), 48):
+            x[start:start+48] = windows[start:start+48].argmax(axis=2)
+        x += np.arange(a.shape[1], dtype=np.int32) - d
+        return np.maximum(x, 0, out=x)
+
+    x = columns(values)
+    y = columns(np.take_along_axis(values, x, axis=1).T).T
+    # 801 边长、最大偏移 7 格，存相对索引即可。
+    indices = y*values.shape[1] + np.take_along_axis(x, y, axis=0)
+    return (indices.ravel() - np.arange(values.size, dtype=np.int32)).astype(np.int16).reshape(values.shape)
+
+
 def _prepare(result):
-    # 每级 0.05 dB，仅供着色。缩小时扩展峰值足迹，避免孤立频点消失。
     before, after = result["before"], result["after"]
     peak = float(max(before.max(), after.max()))
     maps = []
-    for values in (before, after):
+    for values, groups in zip((before, after), result["groups"]):
+        # 单一带或过半主导带用固定色。无过半带的混合格用白色。
+        order = groups.argmax(axis=0).astype(np.uint8) + 1
+        order[groups.max(axis=0) <= groups.sum(axis=0)*.5] = 7
+        order[values == 0] = 0
+        # 每级 0.05 dB，仅供着色。仅保留当前投射的缩图偏移。
         db = np.full(values.shape, -np.inf)
         if peak:
             np.log10(values, out=db, where=values > 0)
             db -= np.log10(peak)
-        codes = np.floor(np.clip(200*db, -2401, 0)).astype(np.int16)
-        maps.append({k: -(maximum_filter(codes, size=k) if k > 1 else codes) for k in (1, 3, 7)})
+        # 容忍对数运算在显示下限处的舍入误差。
+        codes = np.ceil(np.clip(-200*db, 0, 2401) - 1e-9).astype(np.uint16)
+        maps.append((codes, order, {k: _peak_offsets(values, k) for k in (3, 7, 15)}))
     return peak, maps, (float(before.sum()), float(after.sum())), int(result["counts"].sum())
 
 
@@ -78,7 +109,8 @@ class _Task(QThread):
         try:
             if self.cell is None:
                 result = pupil_orders.project(self.data, SIDE, *self.key,
-                                              progress=self.report, cancel=self.cancelled.is_set)
+                                              progress=self.report, cancel=self.cancelled.is_set,
+                                              classify=True)
                 if not self.cancelled.is_set():
                     self.result = result, _prepare(result)
             else:
@@ -134,9 +166,10 @@ class _Pupil(Q.QWidget):
         self.drag = None
         self.image = QImage()
         self.level = None
+        self.overlay_key = self.overlay = None
 
     def transform(self):
-        scale = (min(self.width(), self.height())/2-25)*self.panel.zoom
+        scale = self.panel.fit_scale()*self.panel.zoom
         center = QPointF(self.width()/2, self.height()/2)
         return center - self.panel.offset*scale, scale
 
@@ -177,11 +210,34 @@ class _Pupil(Q.QWidget):
                 self.panel._clear_probe()
             else:
                 self.panel.inspect(*self.coords(event.position()), self.index)
-                if self.panel.cell is not None:
+                if self.panel.cell is not None or self.panel.marker is not None:
                     self.panel.pinned = True
-                    self.panel.readout.setText("已锁定  "+self.panel.readout.text())
+                    self.panel._update_readout()
         self.drag = None
         self.setCursor(Qt.CrossCursor)
+
+    def _draw_outside(self, painter, center, scale):
+        # 只缓存当前视口的透明层。以屏幕像素批量画叉，避免为密集光源逐个创建 Qt 对象。
+        key = (self.size(), center, scale)
+        if key != self.overlay_key:
+            w, h = self.width(), self.height()
+            points = self.panel.outside_points
+            x = np.rint(center.x() + points[:, 0]*scale).astype(np.int32)
+            y = np.rint(center.y() - points[:, 1]*scale).astype(np.int32)
+            visible = (x >= -4) & (x < w+4) & (y >= -4) & (y < h+4)
+            pixels = np.zeros((h+16, w+16), dtype=np.uint8)
+            # 各带独立绘制。重叠时反查仍保留所有光源和带次。
+            for m in range(-2, 3):
+                hit = visible & (points[:, 2] == m)
+                xx, yy = x[hit]+8, y[hit]+8
+                for d in range(-3, 4):
+                    pixels[yy+d, xx+d] = m+3
+                    pixels[yy-d, xx+d] = m+3
+            image = QImage(pixels.data, w+16, h+16, w+16, QImage.Format_Indexed8)
+            image.setColorTable(ORDER_PALETTE)
+            self.overlay = image.copy(8, 8, w, h)
+            self.overlay_key = key
+        painter.drawImage(0, 0, self.overlay)
 
     def paintEvent(self, event):
         with QPainter(self) as p:
@@ -202,20 +258,29 @@ class _Pupil(Q.QWidget):
             p.setPen(QPen(QColor("#769cb5"), 1.2))
             p.drawEllipse(center, r, r)
             if self.panel.result is not None:
-                level = 7 if r < 265 else 3 if r < 660 else 1
+                level = 15 if r < 125 else 7 if r < 265 else 3 if r < 660 else 1
                 if self.level != level:
                     self.image = self.panel.colour_image(self.index, level)
                     self.level = level
                 half = r*SIDE/(SIDE-1)
                 p.drawImage(QRectF(cx-half, cy-half, 2*half, 2*half), self.image)
             p.setPen(QColor("#b6d2e3"))
-            if self.panel.zoom == 1:
+            if self.index == 0 and len(self.panel.outside_points):
+                self._draw_outside(p, center, r)
+            if self.panel.zoom == 1 and len(self.panel.outside_points):
+                p.drawText(QRectF(8, 3, 95, 20), Qt.AlignLeft | Qt.AlignVCenter, "+Y ↑   +X →")
+            elif self.panel.zoom == 1:
                 for x, y, label in ((1, 0, "+X"), (-1, 0, "−1"), (0, -1, "+Y"), (0, 1, "−1")):
                     box = QRectF(cx+x*(r+12)-13, cy+y*(r+12)-10, 26, 20)
                     p.drawText(box, Qt.AlignCenter, label)
+            pt = None
             if self.panel.cell is not None:
                 col, row = self.panel.cell
                 pt = center + QPointF(2*col/(SIDE-1)-1, 1-2*row/(SIDE-1))*r
+            elif self.index == 0 and self.panel.marker is not None:
+                u, v = self.panel.outside_points[self.panel.marker, :2]
+                pt = center + QPointF(u, -v)*r
+            if pt is not None:
                 for color, width in (("#071a2e", 3), ("#ffffff", 1.4)):
                     p.setPen(QPen(QColor(color), width))
                     p.drawEllipse(pt, 7, 7)
@@ -237,6 +302,9 @@ class AllOrders(Q.QWidget):
         self.active = self.closed = False
         self.job = self.result = self.cell = self.key = None
         self.zoom, self.offset = 1., QPointF()
+        self.outside_points = np.empty((0, 6))
+        self.extent = (1., 1.)
+        self.marker = None
         self.placeholder = "等待计算"
         self.delay = QTimer(self, singleShot=True, interval=160)
         self.delay.timeout.connect(self._launch)
@@ -249,9 +317,7 @@ class AllOrders(Q.QWidget):
         controls = Q.QGridLayout()
         root.addLayout(controls)
         row = Q.QHBoxLayout()
-        self.filters = row
-        controls.addLayout(row, 0, 0)
-        self.controls = controls
+        controls.addLayout(row, 0, 0, 1, 2)
         self.band, self.axis = Q.QComboBox(), Q.QComboBox()
         for label, code in BANDS:
             self.band.addItem(label, code)
@@ -267,8 +333,8 @@ class AllOrders(Q.QWidget):
             row.addWidget(_label(text))
             row.addWidget(widget)
         row.addStretch()
-        self.zoom_row = row = Q.QHBoxLayout()
-        controls.addLayout(row, 0, 1, Qt.AlignRight)
+        row = Q.QHBoxLayout()
+        controls.addLayout(row, 1, 1, Qt.AlignRight)
         self.zoom_label = _label("1×")
         row.addWidget(self.zoom_label)
         for text, factor in (("−", .5), ("＋", 2.), ("复位", 0)):
@@ -281,7 +347,7 @@ class AllOrders(Q.QWidget):
         self.summary = _label(self.source_info)
         self.summary.setTextFormat(Qt.PlainText)
         self.summary.setWordWrap(True)
-        controls.addWidget(self.summary, 1, 0, 1, 2)
+        controls.addWidget(self.summary, 1, 0)
         self.retry = Q.QPushButton("重新计算")
         self.retry.clicked.connect(self.activate)
         self.retry.hide()
@@ -298,8 +364,8 @@ class AllOrders(Q.QWidget):
         root.addLayout(charts, 1)
         self.views, self.totals = [], []
         for i, (title, caption) in enumerate((
-                ("入瞳", "圆瞳内入射相对功率  ·  光源权重 × 频点功率"),
-                ("出瞳", "经过瞳振幅后的相对功率  ·  入射功率 × |A|²"))):
+                ("入瞳", "圆瞳内 · 光源权重 × 频点功率"),
+                ("出瞳", "通过瞳面 · 入射功率 × |A|²"))):
             frame = Q.QFrame()
             frame.setObjectName("pupilCard")
             charts.addWidget(frame, 1)
@@ -321,6 +387,43 @@ class AllOrders(Q.QWidget):
 
         row = Q.QHBoxLayout()
         root.addLayout(row)
+        self.outside = Q.QCheckBox("瞳外级次 −2 至 +2")
+        self.outside.setToolTip("按参考节距沿所选轴平移光源坐标 m × λ / (NA × 节距)。"
+                                "只标出单位圆外的几何中心，实际衍射振幅可能为零。")
+        row.addWidget(self.outside)
+        self.outside_note = _label("入瞳 × 为参考节距的几何中心，振幅可能为零，不计入功率或成像。", "hint")
+        self.outside_note.setWordWrap(True)
+        row.addWidget(self.outside_note, 1)
+        row = Q.QHBoxLayout()
+        root.addLayout(row)
+        self.mode = Q.QComboBox()
+        self.mode.addItems(["级次色", "功率图"])
+        row.addWidget(self.mode)
+        self.chips = {}
+        for name, code, color in zip(ORDER_NAMES, ORDER_CODES, ORDER_COLORS):
+            chip = Q.QPushButton(name)
+            chip.setCheckable(True)
+            chip.setAutoDefault(False)
+            chip.setStyleSheet(f"""
+                QPushButton {{background:{color}; color:{DARK}; font-size:15px; font-weight:bold;
+                    border:2px solid transparent; border-radius:5px; padding:3px 4px; min-width:26px}}
+                QPushButton:hover {{border-color:#54738c}}
+                QPushButton:checked {{border-color:{DARK}; text-decoration:underline}}
+            """)
+            chip.setToolTip("单击只看" + (" |m| ≥ 3" if code == "other" else " m = "+name) + "，再点恢复全部")
+            chip.clicked.connect(lambda checked, c=code: self.band.setCurrentIndex(
+                self.band.findData(c if checked else "all")))
+            self.chips[code] = chip
+            row.addWidget(chip, 1)
+        mixed = _label("● 混合")
+        mixed.setStyleSheet(f"background:{DARK}; color:white; border-radius:5px; padding:5px")
+        self.mixed = mixed
+        row.addWidget(mixed)
+        self.caption = _label("", "hint")
+        self.caption.setWordWrap(True)
+        root.addWidget(self.caption)
+        row = Q.QHBoxLayout()
+        root.addLayout(row)
         row.addWidget(_label("动态范围"))
         self.range_db = Q.QSpinBox()
         self.range_db.setRange(10, 120)
@@ -329,49 +432,49 @@ class AllOrders(Q.QWidget):
         self.range_db.setSuffix(" dB")
         self.range_db.setKeyboardTracking(False)
         self.range_db.setToolTip("两图共用峰值。低于下限的格点隐藏，原始功率与总和保持不变。")
+        self.range_db.setSizePolicy(Q.QSizePolicy.Fixed, Q.QSizePolicy.Fixed)
         row.addWidget(self.range_db)
         self.low = _label("−60 dB")
         self.high = _label("0 dB  ·  共同峰值 —")
         row.addSpacing(10)
         row.addWidget(self.low)
-        row.addWidget(_Legend(), 1)
+        self.gradient = _Legend()
+        row.addWidget(self.gradient, 1)
+        self.high.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         row.addWidget(self.high)
+        db_note = _label("dB = 10 × log10(格功率 / 共同峰值)。60 dB 下限为峰值的百万分之一。"
+                         "只影响显示。", "hint")
+        db_note.setWordWrap(True)
+        root.addWidget(db_note)
         self.readout = _label("", "power")
+        self.breakdown = _label("", "hint")
         self.details = _label("", "hint")
         self.details.setTextFormat(Qt.PlainText)
-        for label in (self.readout, self.details):
+        for label in (self.readout, self.breakdown, self.details):
             label.setWordWrap(True)
             root.addWidget(label)
         self._clear_probe()
         pupil = "已启用" if op.pupil is not None else "未启用"
-        note = _label(
+        explanation = (
             "有效曝光掩模频谱（含已启用的掩模三维修正）按全源加权。归一化瞳坐标 +Y 向上，图示为衍射功率，非光源形状或实机瞳面几何。\n"
             f"两图未做清场归一。出瞳总功率除以清场功率 {op.clear:.6g} 即为归一值。"
             "瞳相位影响成像干涉，不改变图中功率。\n"
             f"切趾边缘振幅 {op.edge:.5g}   ·   实测瞳振幅 {pupil}   ·   "
-            "滚轮缩放，拖动平移，双击复位，单击锁定或解锁。", "hint")
+            "缩图按各侧原始格功率取邻域最大值，并列时按行列索引从小到大取首格。"
+            "放大或筛选可分辨被覆盖的弱点。")
+        note = _label(f"全源衍射功率 · +Y 向上 · 未归一（清场 {op.clear:.6g}） · 悬停查看计算说明\n"
+                      "滚轮缩放，拖动平移，双击复位，单击锁定或解锁。缩图取邻域峰值，弱点可能被覆盖。", "hint")
+        note.setToolTip(explanation)
         note.setWordWrap(True)
         root.addWidget(note)
         self.band.currentIndexChanged.connect(self._request)
         self.axis.currentIndexChanged.connect(self._request)
         self.pitch.valueChanged.connect(self._request)
         self.range_db.valueChanged.connect(self._recolour)
+        self.mode.currentIndexChanged.connect(self._recolour)
+        self.outside.toggled.connect(self._set_outside)
+        self._recolour()
         self._request()
-        self._arrange(True)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._arrange(self.width() < 810)
-
-    def _arrange(self, compact):
-        if compact != getattr(self, "_compact", False):
-            self._compact = compact
-            self.controls.removeItem(self.filters)
-            self.controls.removeItem(self.zoom_row)
-            self.controls.addLayout(self.filters, 0, 0, 1, 2 if compact else 1)
-            self.controls.removeWidget(self.summary)
-            self.controls.addLayout(self.zoom_row, int(compact), 1, Qt.AlignRight)
-            self.controls.addWidget(self.summary, 1, 0, 1, 1 if compact else 2)
 
     def set_reference(self, axis, pitch):
         with QSignalBlocker(self.axis), QSignalBlocker(self.pitch):
@@ -401,7 +504,9 @@ class AllOrders(Q.QWidget):
 
     def _request(self):
         band = self.band.currentData()
-        by_axis = band not in ("all", "dc")
+        for code, chip in self.chips.items():
+            chip.setChecked(code == band)
+        by_axis = band != "dc"
         self.axis.setEnabled(by_axis)
         self.pitch.setEnabled(by_axis)
         key = (band, self.axis.currentIndex(), self.pitch.value()) if by_axis else (band, 0, 44.)
@@ -411,6 +516,8 @@ class AllOrders(Q.QWidget):
         if self.job is not None:
             self.job.cancelled.set()
         self.result = self.maps = None
+        if self.outside.isChecked():
+            self._set_outside()
         self.placeholder = "计算中…"
         self.retry.hide()
         self.progress.setValue(0)
@@ -463,6 +570,8 @@ class AllOrders(Q.QWidget):
             self._redraw()
             return
         self.result, (peak, self.maps, totals, pairs) = job.result
+        if self.outside.isChecked():
+            self._set_outside()
         for label, power in zip(self.totals, totals):
             label.setText(f"总功率  {power:.8g}")
         self.high.setText(f"0 dB  ·  共同峰值 {peak:.6g}" if peak else "无非零功率")
@@ -472,24 +581,70 @@ class AllOrders(Q.QWidget):
         self._recolour()
 
     def _recolour(self):
+        orders = self.mode.currentIndex() == 0
+        self.gradient.setVisible(not orders)
+        self.high.setSizePolicy(Q.QSizePolicy.Expanding if orders else Q.QSizePolicy.Preferred,
+                                Q.QSizePolicy.Preferred)
+        self.mixed.setVisible(orders)
+        self.caption.setText("点色块筛选，再点恢复。其余 |m| ≥ 3。"
+                             + ("混合格取功率过半带，否则为白色。颜色不表示强弱。"
+                                if orders else "功率图按 dB 着色，蓝色弱、亮白色强。"))
         self.low.setText(f"−{self.range_db.value()} dB")
+        if self.cell is not None:
+            self._update_readout()
         for view in self.views:
             view.level = None
         self._redraw()
 
     def colour_image(self, index, level):
         span = self.range_db.value()*20
-        # 仅在 2402 个 dB 级上换算颜色，避免为整幅图创建浮点临时数组。
-        codes = np.arange(2402)
-        lut = np.where(codes > span, 0, 255-codes*254//span).astype(np.uint8)
-        pixels = np.ascontiguousarray(lut[self.maps[index][level][::-1]])
+        codes, order, peaks = self.maps[index]
+        if self.mode.currentIndex() == 0:
+            pixels = np.where(codes <= span, order, np.uint8(0))
+            palette = ORDER_PALETTE
+        else:
+            levels = np.arange(2402)
+            lut = np.where(levels > span, 0, 255-levels*254//span).astype(np.uint8)
+            pixels = lut[codes]
+            palette = PALETTE
+        if level > 1:
+            indices = np.arange(pixels.size, dtype=np.int32).reshape(pixels.shape)
+            indices += peaks[level]
+            pixels = pixels.ravel()[indices]
+        pixels = np.ascontiguousarray(pixels[::-1])
         image = QImage(pixels.data, SIDE, SIDE, SIDE, QImage.Format_Indexed8).copy()
-        image.setColorTable(PALETTE)
+        image.setColorTable(palette)
         return image
 
     def _redraw(self):
         for view in self.views:
             view.update()
+
+    def _set_outside(self):
+        self._clear_probe()
+        self.views[0].overlay_key = self.views[0].overlay = None
+        points = np.empty((0, 6))
+        if self.outside.isChecked() and self.result is not None:
+            band, axis, pitch = self.key
+            op = self.data.op
+            c = {"na": op.na, "wavelength": op.size*op.na/op.F}
+            points = pupil_orders.outside_points(c, op.beams, axis, pitch)
+            allowed = {"dc": (0,), "zero": (0,), "first": (-1, 1), "second": (-2, 2),
+                       "higher": (-2, 2), "other": (), "-2": (-2,), "+2": (2,),
+                       "-1": (-1,), "+1": (1,)}
+            if band != "all":
+                points = points[np.isin(points[:, 2], allowed[band])]
+        self.outside_points = points
+        self.extent = tuple(np.abs(points[:, :2]).max(axis=0, initial=1.).tolist())
+        self.zoom_to(1.)
+        if self.outside.isChecked() and self.result is not None:
+            self.readout.setText(f"瞳外几何中心 {len(points):,} 个 · 悬停查看叉号或瞳内功率。"
+                                 if len(points) else "当前筛选下，−2 至 +2 级没有瞳外几何中心。")
+
+    def fit_scale(self):
+        width = min(view.width() for view in self.views)
+        height = min(view.height() for view in self.views)
+        return min((width/2-25)/self.extent[0], (height/2-25)/self.extent[1])
 
     def zoom_to(self, zoom, anchor=None):
         previous = self.zoom
@@ -501,8 +656,9 @@ class AllOrders(Q.QWidget):
         self.pan(offset)
 
     def pan(self, offset):
-        limit = 1-1/self.zoom
-        self.offset = QPointF(*(max(-limit, min(limit, x)) for x in (offset.x(), offset.y())))
+        limits = [(1-1/self.zoom)*extent for extent in self.extent]
+        self.offset = QPointF(*(max(-limit, min(limit, x))
+                                for x, limit in zip((offset.x(), offset.y()), limits)))
         self._redraw()
 
     def _cancel_probe(self):
@@ -514,55 +670,123 @@ class AllOrders(Q.QWidget):
     def _clear_probe(self):
         self._cancel_probe()
         self.pinned = False
-        self.cell = None
+        self.marker = self.cell = None
         self.readout.setText("移动鼠标查看两侧同一瞳坐标的功率")
-        self.details.setText("停留查看主要贡献。缩小时扩展亮点以保留峰值，读数取原始采样格。")
+        self.breakdown.setText("缩图显示邻域最强格，弱点可能被覆盖。放大或按级次筛选可分辨。")
+        self.details.setText("停留查看光源、带次 m 和 FFT 索引。m 由所选方向的频率 × 参考节距就近取整。")
         self.details.setToolTip("")
         self._redraw()
+
+    def _hit_outside(self, u, v):
+        points = self.outside_points
+        # 命中半径以屏幕像素计，缩放后仍可选中同一叉号。
+        scale = self.views[0].transform()[1]
+        distance = ((points[:, 0]-u)**2 + (points[:, 1]-v)**2)*scale**2
+        hits = np.flatnonzero(distance <= 25.)
+        if not len(hits):
+            return False
+        self._cancel_probe()
+        self.cell = None
+        nearest = hits[distance[hits].argmin()]
+        # 完全重合时优先报告最上层的颜色，同时列明其他带次。
+        tied = hits[distance[hits] == distance[nearest]]
+        self.marker = int(tied[points[tied, 2].argmax()])
+        self._update_readout()
+        orders = "、".join(ORDER_NAMES[int(m)+2] for m in np.unique(points[hits, 2]))
+        self.breakdown.setText(f"附近 {len(hits):,} 个几何中心 · m = {orders}。"
+                               "叉号表示参考节距的预测位置，实际振幅可能为零。")
+        self.details.setText("沿分带轴移动 m × λ / (NA × 节距)，单位瞳外不通光。此处无 FFT 功率读数。")
+        self.details.setToolTip("")
+        self._redraw()
+        return True
 
     def inspect(self, u, v, index=0):
         if self.result is None or self.closed:
             return
         col, row = (round((1+x)*(SIDE-1)/2) for x in (u, v))
-        if not (0 <= col < SIDE and 0 <= row < SIDE):
+        in_grid = 0 <= col < SIDE and 0 <= row < SIDE
+        # 瞳缘附近的叉号可能覆盖真实频点。在瞳内直接命中功率格时优先反查该格。
+        if index == 0 and len(self.outside_points):
+            on_power = in_grid and u*u+v*v <= 1 and self.result["counts"][row, col]
+            if not on_power and self._hit_outside(u, v):
+                return
+        self.marker = None
+        if not in_grid:
             self._clear_probe()
             return
-        # 与当前图的峰值扩展范围一致，空格上优先读取可见亮点。
-        snapped = False
+        # 即使光标下原格非空，也必须跟随屏幕显示的邻域峰值。
+        original = col, row
         level = self.views[index].level or 1
-        if level > 1 and not self.result["counts"][row, col]:
-            code = self.maps[index][level][row, col]
-            if code <= 20*self.range_db.value():
-                d = level//2
-                x0, y0 = max(0, col-d), max(0, row-d)
-                field = self.result[("before", "after")[index]][y0:row+d+1, x0:col+d+1]
-                dy, dx = np.unravel_index(field.argmax(), field.shape)
-                col, row = int(x0+dx), int(y0+dy)
-                snapped = True
-        if (col, row) == self.cell:
+        codes, _, peaks = self.maps[index]
+        if level > 1:
+            y_peak, x_peak = divmod(row*SIDE + col + int(peaks[level][row, col]), SIDE)
+            if codes[y_peak, x_peak] <= 20*self.range_db.value():
+                col, row = x_peak, y_peak
+        changed = (col, row) != self.cell
+        self.cell = col, row
+        self.probe_side = index
+        self.snapped = original != self.cell
+        self._update_readout()
+        if not changed:
             return
         self._cancel_probe()
-        self.cell = col, row
         n = self.result["counts"][row, col]
-        a, b = (self.result[k][row, col] for k in ("before", "after"))
-        x, y = (2*i/(SIDE-1)-1 for i in self.cell)
-        prefix = "吸附  " if snapped else ""
-        self.readout.setText(prefix+f"u {x:+.4f}    v {y:+.4f}     ·     入瞳 {a:.7g}    出瞳 {b:.7g}     ·     {n:,} 对贡献")
+        self.breakdown.setText(self._bands_at(col, row) if n else "—")
         self.details.setToolTip("")
         self.want_probe = bool(n)
         if n:
             self.details.setText("正在查询贡献…")
             self.hover.start()
         else:
+            x, y = (2*i/(SIDE-1)-1 for i in self.cell)
             self.details.setText("此格无入射功率" if x*x+y*y <= 1 else "圆瞳外")
         self._redraw()
+
+    def _update_readout(self):
+        prefix = "已锁定  " if self.pinned else ""
+        if self.marker is not None:
+            x, y, m, beam, sx, sy = self.outside_points[self.marker]
+            self.readout.setText(prefix + f"瞳外 m = {ORDER_NAMES[int(m)+2]}  ·  u {x:+.5f}  v {y:+.5f}  ·  "
+                                 f"光源 #{int(beam)+1} ({sx:+.5f}, {sy:+.5f})")
+            return
+        col, row = self.cell
+        n = self.result["counts"][row, col]
+        a, b = (self.result[k][row, col] for k in ("before", "after"))
+        x, y = (2*i/(SIDE-1)-1 for i in self.cell)
+        if self.snapped:
+            prefix += "缩图吸附  "
+        codes = self.maps[self.probe_side][0]
+        if (a, b)[self.probe_side] and codes[row, col] > 20*self.range_db.value():
+            prefix += "弱点低于下限  "
+        self.readout.setText(prefix + f"u {x:+.4f}  v {y:+.4f} · 入瞳 {a:.7g}  出瞳 {b:.7g} · {n:,} 对贡献")
+
+    def _bands_at(self, col, row):
+        groups = self.result["groups"][:, :, row, col]
+        active = np.flatnonzero(groups.any(axis=0))
+        names = ["m = "+name for name in ORDER_NAMES[:-1]] + ["其余 |m| ≥ 3"]
+        if len(active) == 1:
+            return "所属带   " + names[active[0]]
+
+        def summary(values):
+            if not values.any():
+                return "无功率"
+            k = values.argmax()
+            return names[k]+" 主导" if values[k] > values.sum()*.5 else "无过半带"
+
+        parts = [f"{ORDER_NAMES[k]}\u00a0{groups[0, k]:.4g}/{groups[1, k]:.4g}" for k in active]
+        return (f"混合格 · 入瞳 {summary(groups[0])}，出瞳 {summary(groups[1])}   "
+                "各带功率（入/出）  " + "   ·   ".join(parts))
 
     def _show_sources(self, sources, error):
         if error or not sources:
             self.details.setText(error or "未找到贡献")
             return
-        lines = [f"光源 #{s['source']+1}   FFT 索引 ({s['i']:+d}, {s['j']:+d})   "
-                 f"落点 ({s['u']:+.5f}, {s['v']:+.5f})   入 {s['before']:.6g}   出 {s['after']:.6g}"
-                 for s in sources]
-        self.details.setText("首要贡献   "+lines[0]+("   ·   悬停此行查看更多" if len(lines)>1 else ""))
+        lines = []
+        for s in sources:
+            m = pupil_orders.order_of(self.data, s["i"], s["j"], *self.key[1:])
+            signed = f"{m:+d}" if m else "0"
+            lines.append(f"光源 #{s['source']+1}   m = {signed}   FFT 索引 ({s['i']:+d}, {s['j']:+d})   "
+                         f"落点 ({s['u']:+.5f}, {s['v']:+.5f})   入 {s['before']:.6g}   出 {s['after']:.6g}")
+        more = f"   ·   悬停此行看前 {len(lines)} 对" if len(lines) > 1 else ""
+        self.details.setText("按出瞳优先   "+lines[0]+more)
         self.details.setToolTip("\n".join(lines))

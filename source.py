@@ -4,6 +4,8 @@ import math
 import numpy as np
 from scipy.special import roots_legendre
 
+import nxe3400
+
 
 def _disk(inner, outer, n, m):
     """在 r² 上用 Gauss-Legendre 求积，方位角周期梯形求积，逐环错位。"""
@@ -46,6 +48,8 @@ def _checked(points):
 MODES = {"disk": "圆盘", "ring": "环形", "x": "双极 X", "y": "双极 Y",
          "quad": "轴向四极 ＋", "quad45": "对角四极 ×", "point": "轴上点",
          "custom": "自定义 / 复眼"}
+NXE_MODES = nxe3400.MODES
+MODES.update({key: f"3400B · {name}" for key, name in sorted(NXE_MODES.items())})
 DEFAULTS = dict(outer=.8, inner=.45, pole=.65, radius=.18, source_count=21)
 
 
@@ -74,6 +78,8 @@ def samples(c):
         if not isinstance(mode, str) or mode not in MODES:
             raise ValueError(f"未知照明类型 {mode}")
         count = _number(c, "source_count")
+        if mode in NXE_MODES:
+            return _checked(nxe3400.samples(mode, count))
         if mode in ("disk", "ring"):
             radius = _number(c, "outer")
             inner = _number(c, "inner") if mode == "ring" else 0.

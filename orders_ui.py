@@ -5,7 +5,8 @@ from PySide6.QtCore import Qt, QRectF, QPointF, Signal
 from PySide6.QtGui import QFontDatabase, QColor, QImage, QPainter, QPen
 
 import optics
-from all_orders_ui import AllOrders
+import source
+from all_orders_ui import AllOrders, ORDER_COLORS, ORDER_NAMES
 
 
 class Spectrum:
@@ -132,6 +133,7 @@ class Plot(Q.QWidget):
         self.setMinimumSize(300, 260)
         self.setMouseTracking(True)
         self.setCursor(Qt.CrossCursor)
+        self.show_outside = True
         self.full = False
         self.image = QImage()
         self.last_mode = None
@@ -154,11 +156,17 @@ class Plot(Q.QWidget):
             self.image = _heat(values[::-1], self.peak)
         self.update()
 
+    def set_show_outside(self, enabled):
+        self.show_outside = enabled
+        self.update()
+
     def geometry_units(self):
         d = self.data
         half = min(self.width() / 2 - 68, self.height() / 2 - 28)
         if self.pupil:
-            extent = min(3.5, max(1.32, 2*d.op.size/self.pitch/d.op.F + .35))
+            # 为单位瞳内任一源点的 ±2 级留边。拖动探针时比例保持不变。
+            delta = d.op.size / self.pitch / d.op.F
+            extent = max(1.2, 1.1*(1 + 2*delta)) if self.show_outside else 1.2
         else:
             extent = (d.center + .5 if self.full else d.h + .5) / d.op.F
         return QPointF(self.width()/2, self.height()/2), half / extent, extent
@@ -211,7 +219,7 @@ class Plot(Q.QWidget):
         p.setPen(QColor(INK))
         for s in (-1, 1):
             val = s * (1 if self.pupil else (d.center if self.full else d.h)/d.op.size)
-            if not val:
+            if not val or (self.pupil and scale < 14):
                 continue
             tick = s*scale if self.pupil else val*d.op.size*step
             p.drawText(QRectF(tick-31, half+3, 62, 20), Qt.AlignCenter, f"{val:.4g}")
@@ -225,19 +233,44 @@ class Plot(Q.QWidget):
         direction = QPointF(0, -1) if self.axis else QPointF(1, 0)
         p.drawLine(shift - direction*(half + self.source[self.axis]*scale),
                        shift + direction*(half - self.source[self.axis]*scale))
-        for m, label in zip(ORDERS, NAMES):
-            pos = shift + direction * (float(m)*step*d.op.size/self.pitch)
-            if max(abs(pos.x()), abs(pos.y())) > half:
-                continue
+        spacing = step*d.op.size/self.pitch
+        # 点位保持物理坐标。大节距下分开文字标签，以引线标明各自的中心。
+        gap = 24 if self.axis else 32
+        marks = []
+        for m, label, tint in zip(range(-2, 3), ORDER_NAMES, ORDER_COLORS):
+            pos = shift + direction * (m*spacing)
             inside = QPointF.dotProduct(pos, pos) <= scale**2*(1+3e-12)
-            color = (INK if not m else TEAL) if inside else "#8294a4"
-            p.setPen(QPen(QColor(color), 2))
-            p.setBrush(QColor(color if inside else "white"))
-            p.drawEllipse(pos, 7, 7)
-            p.setPen(QColor(color))
-            offset = QPointF(25, 0) if self.axis else QPointF(0, -21)
+            if inside or self.show_outside:
+                marks.append((pos, QColor(tint), label, inside))
+        if not marks:
+            return
+        if self.axis:
+            offset = QPointF(-28 if shift.x() > half - 46 else 28, 0)
+        else:
+            offset = QPointF(0, 26 if shift.y() < -half + 36 else -26)
+        first = QPointF.dotProduct(marks[0][0], direction)
+        if spacing < gap:
+            span = (len(marks)-1)*gap
+            start = min(half-span, max(-half, first - (gap-spacing)*(len(marks)-1)/2))
+        for i, (pos, color, label, inside) in enumerate(marks):
             a = pos + offset
-            p.drawText(QRectF(a.x()-18, a.y()-10, 36, 20), Qt.AlignCenter, label)
+            if spacing < gap:
+                a += direction * (start-first + i*(gap-spacing))
+                p.setPen(QPen(QColor("#7497ad"), 1))
+                p.drawLine(pos, a)
+            p.setPen(QPen(QColor(INK), 1))
+            p.setBrush(color)
+            p.drawEllipse(pos, 7, 7)
+            if not inside:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("white"))
+                p.drawEllipse(pos, 4, 4)
+            rect = QRectF(a.x()-14, a.y()-10, 28, 20)
+            p.setPen(Qt.NoPen)
+            p.setBrush(color)
+            p.drawRoundedRect(rect, 4, 4)
+            p.setPen(QColor(INK))
+            p.drawText(rect, Qt.AlignCenter, label)
 
 
 class OrdersDialog(Q.QDialog):
@@ -247,7 +280,7 @@ class OrdersDialog(Q.QDialog):
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
         self.data = d = data if data is not None else Spectrum(c, mask)
         op = d.op
-        self.setWindowTitle("计算光刻工具 · 衍射级次与瞳面通光分析")
+        self.setWindowTitle("计算光刻工具 · 衍射级次与瞳面通光分析 · "+source.MODES.get(c.get("source","disk"),"当前照明"))
         self.setObjectName("orders")
         self.setStyleSheet(STYLE)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
@@ -291,11 +324,19 @@ class OrdersDialog(Q.QDialog):
         root.addLayout(charts, 1)
         left, right = _card(charts, 1), _card(charts, 1)
         self.pupil, self.map = Plot(d, True), Plot(d, False)
-        left.addWidget(_label("归一化物镜瞳   ·   拖动零级调节入射方向", "heading"))
+        pupil_row = Q.QHBoxLayout()
+        left.addLayout(pupil_row)
+        pupil_row.addWidget(_label("归一化物镜瞳", "heading"))
+        pupil_row.addStretch()
+        self.show_outside = Q.QCheckBox("显示瞳外级次并适配 −2 至 +2")
+        self.show_outside.setChecked(self.pupil.show_outside)
+        self.show_outside.setToolTip("勾选时自动缩放，显示全部五个理想位置。取消后仅显示瞳内级次。仅影响左图。")
+        self.show_outside.toggled.connect(self.pupil.set_show_outside)
+        pupil_row.addWidget(self.show_outside)
         left.addWidget(self.pupil, 1)
         self.order_info = _label()
         left.addWidget(self.order_info)
-        left.addWidget(_label("实心为瞳内，空心为截止。标记按 m / p 定位，图外级次见下表。"))
+        left.addWidget(_label("拖动零级调整入射方向。实心为瞳内，空心为截止，按 m / p 定位。"))
         row = Q.QHBoxLayout()
         right.addLayout(row)
         row.addWidget(_label("二维功率谱   (1/nm)", "heading"))

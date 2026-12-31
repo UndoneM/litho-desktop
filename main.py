@@ -248,6 +248,21 @@ class Settings(W.QScrollArea):
                         w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
                     w.setMinimumWidth(110);form.addRow(desc,w)
                 self.items[key]=w;w.setObjectName(key)
+                if key=='source':
+                    self.nxe_button=button('3400B · 22 种参考照明图谱…',self.choose_reference)
+                    self.nxe_button.setToolTip('点击图谱直接选用。可在照明编辑器查看实际采样，或导出方向和权重。')
+                    form.addRow(self.nxe_button)
+                    self.nxe_preview=W.QWidget()
+                    row=W.QHBoxLayout(self.nxe_preview)
+                    row.setContentsMargins(0,2,0,2)
+                    self.nxe_icon=label('')
+                    row.addWidget(self.nxe_icon)
+                    self.nxe_info=label('','muted')
+                    self.nxe_info.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    self.nxe_info.setWordWrap(True)
+                    row.addWidget(self.nxe_info,1)
+                    form.addRow(self.nxe_preview)
+                    self.nxe_key=None
                 if key=='n':
                     self.sample_hint=label('','muted')
                     self.sample_hint.setWordWrap(True)
@@ -302,6 +317,27 @@ class Settings(W.QScrollArea):
         c.update(smo_mode='legacy' if legacy else 'grid',smo_expand=True,
                  mask_rule='free' if legacy else 'regular',smo_seed='preset' if legacy else 'uniform')
         self.load(c)
+    def choose_reference(self):
+        from nxe_gallery import Gallery
+        combo=self.items['source']
+        dialog=Gallery(self,combo.currentData())
+        if dialog.exec():
+            combo.setCurrentIndex(combo.findData(dialog.selected_mode()))
+        dialog.deleteLater()
+
+    def preview_reference(self,current):
+        import source
+        mode=current['source']
+        self.nxe_preview.setVisible(mode in source.NXE_MODES)
+        key=mode,current['source_count']
+        if mode not in source.NXE_MODES or key==self.nxe_key:return
+        import pupil_view
+        pts=source.samples(current)
+        image=pupil_view.pupil(pts,pts[:,2].max())
+        self.nxe_icon.setPixmap(G.QPixmap.fromImage(image).scaled(86,86,Qt.KeepAspectRatio,Qt.SmoothTransformation))
+        self.nxe_info.setText(f'{source.NXE_MODES[mode]}\n{len(pts)} 个方向 · 等权\n公开轮廓近似')
+        self.nxe_key=key
+
     def sync_rules(self,c):
         free=c['mask_rule']=='free'
         # 按输入的十进制值换算，避免整格边界因二进制浮点误差多取一格。
@@ -354,6 +390,7 @@ class Settings(W.QScrollArea):
             note=f"仅计算中心离焦 {center:+.8g} nm。"
         self.focus_hint.setText(note)
         self.sync_rules(current)
+        self.preview_reference(current)
         active=current['smo_on']
         mode=current['smo_mode']
         pooled=active and mode in ('grid','annulus')
@@ -371,7 +408,7 @@ class Settings(W.QScrollArea):
         self.items['target'].setEnabled(current['pattern']=='HV')
         for item in ['outer','inner','pole','radius','source_count']:
             mode=current['source']
-            self.items[item].setEnabled(mode not in ('custom','point') and (item=='source_count' or (item=='inner' and mode=='ring') or (item=='outer' and mode in ('disk','ring')) or (item in ('pole','radius') and mode not in ('disk','ring'))))
+            self.items[item].setEnabled(mode not in ('custom','point') and (item=='source_count' or (item=='inner' and mode=='ring') or (item=='outer' and mode in ('disk','ring')) or (item in ('pole','radius') and mode in ('x','y','quad','quad45'))))
     def load(self,c):
         self.install(config.validate(c))
     def install(self,c):
@@ -392,7 +429,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.87');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.88');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -584,7 +621,7 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.87    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.88    ·    '+self.nav.tabText(i))
         if i==2:
             import scan_ui,wafer_ui
             c=self.settings.get()

@@ -7,7 +7,7 @@ resources = ("HANDBOOK.md", "references.md", "README.md", "AUDIT.md", "app.ico")
 
 # 也收集按需打开的编辑器和计算模块，避免缺失模块时仍生成看似成功的包。
 modules = (
-    "window_chrome", "layout", "source", "zernike", "optics", "resist", "optimize", "process",
+    "window_chrome", "layout", "source", "nxe3400", "nxe_gallery", "zernike", "optics", "resist", "optimize", "process",
     "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan", "scan_ui", "scan_track3d", "scan_nce3d",
     "objective_matrix", "objective_matrix_io", "objective_matrix_ui", "etc_optics",
     "pupil_orders", "all_orders_ui", "desktop_io", "replay_resist", "result_browser", "wafer_ui", "wafer_imaging", "wafer_inputs", "fidelity", "metrology_ui",

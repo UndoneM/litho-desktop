@@ -10,9 +10,8 @@ import source
 
 class Integration(unittest.TestCase):
     def test_moments(self):
-        for mode in source.MODES:
-            if mode == "custom":
-                continue
+        # 以下解析矩仅适用于均匀圆盘、圆环、圆形极区和轴上点。
+        for mode in ("disk", "ring", "x", "y", "quad", "quad45", "point"):
             for n in (1, 21, 100, 1024):
                 x, y, w = source.samples(dict(source=mode, source_count=n)).T
                 r2 = x*x+y*y
@@ -31,6 +30,20 @@ class Integration(unittest.TestCase):
                 else:
                     self.assertEqual(len(w), 1)
                     self.assertEqual(r2[0], 0)
+
+    def test_reference_sources(self):
+        for mode in (f"nxe{i:02}" for i in range(1, 23)):
+            for count in (1, 21, 100, 1024):
+                with self.subTest(mode=mode, count=count):
+                    cfg = dict(source=mode, source_count=count)
+                    points = source.samples(cfg)
+                    self.assertEqual(points.dtype, np.float64)
+                    x, y, w = points.T
+                    self.assertTrue((np.hypot(x, y) <= 1+1e-12).all())
+                    self.assertTrue((w > 0).all())
+                    self.assertAlmostEqual(w.sum(), 1.)
+                    np.testing.assert_array_equal(points, source.samples(dict(
+                        cfg, inner=.9, outer=.1, pole=1., radius=1., source_points=[[0, 0, 1]])))
 
     def test_edges(self):
         p = source.samples(dict(source="ring", inner=np.nextafter(1., 0), outer=1))

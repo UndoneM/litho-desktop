@@ -58,8 +58,15 @@ class AllOrdersTests(unittest.TestCase):
             self.assertAlmostEqual(a[600, 500], 2/3)
             self.assertAlmostEqual(b.sum()/self.data.op.clear, self.data.average.sum())
             self.assertIn(f"{b.sum():.8g}", w.totals[1].text())
+            self.assertEqual(w.key, ("all", 1, 16.))
+            self.assertEqual(w.mode.currentText(), "级次色")
+            self.assertFalse(w.gradient.isVisible())
+            for view in w.views:
+                self.assertEqual(view.image.pixelColor(500, 200).name(), "#ffd16b")
+            result, maps = w.result, w.maps
             w.activate()
-            w.set_reference(0, 37.)
+            w.set_reference(1, 16.)
+            w.mode.setCurrentIndex(w.mode.findText("功率图"))
             for width in (600, 1150, 800):
                 w.resize(width, 600)
                 self.app.processEvents()
@@ -68,6 +75,9 @@ class AllOrdersTests(unittest.TestCase):
             w.range_db.setValue(95)
             self.app.processEvents()
             self.assertEqual(project.call_count, 1)
+            self.assertTrue(w.gradient.isVisible())
+            self.assertIs(w.result, result)
+            self.assertIs(w.maps, maps)
             self.assertIs(w.result["before"], a)
             self.assertFalse(w.delay.isActive())
             left, right = w.views
@@ -94,7 +104,78 @@ class AllOrdersTests(unittest.TestCase):
             QTest.mouseDClick(right, Qt.LeftButton)
             self.assertEqual(w.zoom, 1.)
             self.assertEqual(w.offset, QPointF())
+            w.mode.setCurrentIndex(w.mode.findText("级次色"))
+            self.app.processEvents()
+            self.assertEqual(left.image.pixelColor(500, 200).name(), "#ffd16b")
+            self.assertIs(w.result, result)
+            self.assertIs(w.maps, maps)
+            self.assertFalse(w.delay.isActive())
             self.assertEqual(project.call_count, 1)
+
+    def test_all_reclassifies_on_axis_and_pitch_changes(self):
+        w = self.w
+        # FFT (+2, −1) 在第一束光下落入 (u, v) = (0.5, 0.375)。
+        h = self.data.h
+        self.data.incident[h-1, h+2] = .25
+        w.set_reference(1, 128.)
+        self.assertTrue(w.axis.isEnabled())
+        self.assertTrue(w.pitch.isEnabled())
+        with patch.object(ui.pupil_orders, "project", wraps=ui.pupil_orders.project) as project:
+            w.activate()
+            baseline = None
+            for count, (axis, pitch, m, color) in enumerate((
+                    (1, 128., -1, "#41e5ce"), (0, 128., 2, "#c99aff"),
+                    (0, 64., 1, "#ff868c")), 1):
+                with self.subTest(axis=axis, pitch=pitch):
+                    if count > 1:
+                        w.set_reference(axis, pitch)
+                        self.assertIsNone(w.result)
+                        self.assertIsNone(w.maps)
+                        self.assertIsNone(w.cell)
+                        self.assertTrue(w.delay.isActive())
+                    self.wait(lambda: w.result is not None)
+                    r = w.result
+                    self.assertEqual(w.key, ("all", axis, pitch))
+                    self.assertEqual((r["band"], r["axis"], r["pitch"]), w.key)
+                    self.assertEqual(project.call_count, count)
+                    self.assertEqual(project.call_args.args[2:], w.key)
+                    self.assertIs(project.call_args.kwargs["classify"], True)
+                    if baseline is None:
+                        baseline = (r["before"], r["after"])
+                    for side, key in enumerate(("before", "after")):
+                        np.testing.assert_array_equal(r[key], baseline[side])
+                        self.assertGreater(r[key][550, 600], 0.)
+                        bands = r["groups"][side, :, 550, 600]
+                        self.assertEqual(np.count_nonzero(bands), 1)
+                        self.assertEqual(bands[m+2], r[key][550, 600])
+                        self.assertEqual(w.views[side].image.pixelColor(600, 250).name(), color)
+                    w.inspect(.5, .375)
+                    self.wait(lambda: "FFT 索引 (+2, -1)" in w.details.text())
+                    self.assertIn(f"m = {m:+d}", w.details.text())
+
+    def test_revisited_reference_rejects_queued_projection(self):
+        w = self.w
+        w.set_reference(1, 16.)
+        with patch.object(ui.pupil_orders, "project", wraps=ui.pupil_orders.project) as project:
+            w.activate()
+            old = w.job
+            # 工作线程已完成，但主线程尚未处理 finished。切回相同键也要丢弃旧任务。
+            self.assertTrue(old.wait(6000))
+            self.assertIsNone(old.error)
+            self.assertIsNotNone(old.result)
+            old_result, (_, old_maps, _, _) = old.result
+            self.assertIsNone(w.result)
+            w.set_reference(0, 37.)
+            w.set_reference(1, 16.)
+            self.assertTrue(old.cancelled.is_set())
+            self.assertEqual(w.key, old.key)
+            self.wait(lambda: w.result is not None)
+            self.assertEqual(project.call_count, 2)
+            self.assertEqual([call.args[2:] for call in project.call_args_list], [w.key, w.key])
+            self.assertIsNot(w.result, old_result)
+            self.assertIsNot(w.maps, old_maps)
+            self.assertFalse(w.delay.isActive())
+            self.assertIsNone(w.job)
 
     def test_debounce_band_and_empty(self):
         w = self.w
@@ -113,6 +194,9 @@ class AllOrdersTests(unittest.TestCase):
             w.band.setCurrentIndex(w.band.findData("dc"))
             self.wait(lambda: w.result is not None)
             self.assertFalse(w.axis.isEnabled())
+            self.assertFalse(w.pitch.isEnabled())
+            self.assertEqual(project.call_count, 3)
+            self.assertEqual(w.result["band"], "dc")
             self.assertAlmostEqual(w.result["before"].sum(), 1.)
 
     def test_cancel_replace_and_shutdown(self):
@@ -121,10 +205,10 @@ class AllOrdersTests(unittest.TestCase):
         original = ui.pupil_orders.project
         workers = []
 
-        def slow(data, side, band, axis, pitch, progress, cancel):
+        def slow(data, side, band, axis, pitch, progress, cancel, classify=False):
             workers.append(QThread.currentThread())
             if band == "dc":
-                return original(data, side, band, axis, pitch, progress, cancel)
+                return original(data, side, band, axis, pitch, progress, cancel, classify=classify)
             entered.set()
             while not cancel():
                 sleep(.002)
