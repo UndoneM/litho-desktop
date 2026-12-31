@@ -128,6 +128,9 @@ def _expose(c, plan, index, progress, cancel, mask):
     mask = mask.astype(complex if np.iscomplexobj(mask) else float, copy=False)
     # 传播保留相位，显影测量仅用振幅确定目标区域。
     measurement_mask = np.abs(mask) if np.iscomplexobj(mask) else mask
+    if c.get("mask_reference"):
+        measurement_mask,_=layout.reference(c,measurement_mask)
+        c=dict(c,pattern=c["mask_reference"]["pattern"])
     intensity = _engine(c, mask, states, cancel)
     target = c.get("target", "both")
     if target == "both":

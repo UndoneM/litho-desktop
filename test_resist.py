@@ -161,6 +161,21 @@ class TestResist(unittest.TestCase):
         m[:] = 0
         self.assertFalse(resist.measure(c, m, resist.develop(c, m))["all"]["valid"])
 
+    def test_custom_full_grid_epe(self):
+        c = dict(self.c, pattern="custom", size=64)
+        goal = np.zeros_like(self.mask)
+        goal[40:88, 40:88] = 1
+        for defect, expected in [(None, 0), (np.s_[40:48, 40:48], 4),
+                                 (np.s_[37, 36], 2.5), (np.s_[0, 40], 20)]:
+            image = goal.copy()
+            if defect is not None:
+                image[defect] = 1 - image[defect]
+            d = resist.develop(c, image, 40)
+            measured = resist.measure(c, goal, d)
+            self.assertEqual(measured["H"]["epe"], 0)
+            self.assertEqual(measured["V"]["epe"], 0)
+            self.assertEqual(measured["all"]["epe"], expected)
+
     def test_poisson(self):
         x = np.ones_like(self.mask)
         d = resist.develop(self.c, x, 40, True)

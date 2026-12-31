@@ -11,7 +11,7 @@ groups=[
 ('focus','中心离焦 / nm',0.,-5000,5000),('focus_span','离焦扫描半宽 / nm',80.,0,2000),('focus_steps','焦面采样数',9,1,301),
 ('dose','剂量 / mJ·cm⁻²',40.,.001,5000),('dose_mode','剂量搜索','auto',{'auto':'自动搜索','fixed':'固定剂量','range':'指定范围'}),
 ('dose_min','剂量下限',25.,.001,5000),('dose_max','剂量上限',55.,.001,5000),('dose_steps','剂量采样数',13,2,301),
-('target','优化目标','both',{'both':'水平与垂直双向','H':'水平方向优先','V':'垂直方向优先'}),('tolerance','CD 相对公差',.10,.001,1)]),
+('target','优化目标','both',{'both':'水平与垂直双向','H':'水平方向优先','V':'垂直方向优先'}),('tolerance','CD 相对公差',.10,.001,1),('epe_limit','EPE 限值 / nm',4.,0,5000)]),
 ('物镜与照明',[
 ('wavelength','波长 / nm',13.5,.1,1000),('na','数值孔径 NA',.33,.001,.999),('mag','缩小倍率',4.,1,20),
 ('polarization','偏振','unpolarized',{'unpolarized':'非偏振 · 矢量','scalar':'标量','x':'线偏振 X','y':'线偏振 Y'}),
@@ -29,20 +29,29 @@ groups=[
 ('resist_on','扩散与软响应',True),('blur','扩散长度 / nm',2.,0,100),('threshold','阈值 / mJ·cm⁻²',12.,.001,5000),('contrast','光刻胶对比度',8.,.01,500),
 ('stochastic_on','单次光子抽样',False),('absorption','吸收率',.5,.001,1),('seed','随机种子',42,0,2147483647)]),
 ('光源与掩模联合优化',[
+('smo_on','SMO 光源优化',True),
+('smo_mode','照明搜索','grid',{'grid':'自由 · 全瞳方格','annulus':'自由 · 参考环带','locked':'已亮方向调权','legacy':'原模式扩展'}),
+('smo_seed','起始权重','uniform',{'uniform':'均匀 · 独立起步','preset':'映射现有照明'}),
+('smo_steps','光源内迭代',60,1,300),
+('opc_on','OPC 主图形修正',True),('sraf_on','SRAF 辅助图形',True),
 ('mask_rule','掩模规则','regular',{'regular':'规则锤头','strict':'严格矩形','free':'自由探索'}),
 ('mask_min_width','掩模最小线宽 / nm',40.0,0.1,10000),
 ('mask_min_gap','掩模最小间距 / nm',32.0,0.1,10000),
 ('mask_min_bar','掩模辅助条最小宽 / nm',20.0,0.1,10000),
-('smo_on','SMO 光源优化',True),('smo_expand','搜索未启用的照明方向',True),('opc_on','OPC 主图形修正',True),('sraf_on','SRAF 辅助图形',True),
+
 ('rounds','优化轮数',3,1,100),('opt_df','验证离焦半幅 / nm',0.,0,2000),('opt_de','验证剂量相对半幅',0.,0,.99)])
 ]
 def defaults():
     d={row[0]:row[2] for name,rows in groups for row in rows}
-    return dict(d,coeff=[0.]*64,field_coeff=[],weights=[],layout=[],source_points=[])
+    return dict(d,smo_expand=True,coeff=[0.]*64,field_coeff=[],weights=[],layout=[],source_points=[])
 def validate(c):
     import math
     if not isinstance(c,dict):raise ValueError('配置应为 JSON 对象')
     out={**defaults(),**deepcopy(c)}
+    if "smo_mode" not in c and "smo_expand" in c:
+        out["smo_mode"]="legacy" if c["smo_expand"] else "locked"
+        if "epe_limit" not in c:out["epe_limit"]=0.
+    out["smo_expand"]=out["smo_mode"]!="locked"
     for _,rows in groups:
         for k,title,v,*p in rows:
             a=out[k]

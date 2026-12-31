@@ -1,9 +1,9 @@
-﻿# 在 Windows PowerShell 中运行 .\build.ps1。重复构建会替换 dist 下的同名应用目录。
+﻿# 在 Windows PowerShell 中运行 .\build.ps1。重复构建会替换 dist-v15 下的同名应用目录。
 [CmdletBinding()]
 param([string]$Python = 'python')
 
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $PSScriptRoot 'tmp\build'
+$work = Join-Path $PSScriptRoot 'tmp\build-v15'
 $tools = Join-Path $PSScriptRoot '.builddeps'
 $deps = Join-Path $PSScriptRoot '.deps'
 $settings = @{
@@ -45,8 +45,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '打包依赖或应用依赖无法导入。' }
 
     & $Python -m PyInstaller --clean --noconfirm --workpath "$work\work" `
-        --distpath "$PSScriptRoot\dist-v14" LithoDesktop.spec
-    $exe = Join-Path $PSScriptRoot 'dist-v14\计算光刻工具\计算光刻工具.exe'
+        --distpath "$PSScriptRoot\dist-v15" LithoDesktop.spec
+    $exe = Join-Path $PSScriptRoot 'dist-v15\计算光刻工具\计算光刻工具.exe'
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw '构建失败，请查看上方 PyInstaller 日志。'
     }
@@ -89,6 +89,8 @@ try {
         throw
     }
     finally { $test.Dispose() }
+    & $Python -B .\package_release.py --prepare
+    if ($LASTEXITCODE -ne 0) { throw '准备示例、文档和许可证失败。' }
     Write-Host "独立启动测试通过，已生成 $exe"
 }
 finally {

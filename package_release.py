@@ -1,0 +1,135 @@
+"""V1.5 本地发布工具。默认只检查输入，不构建或上传。"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+from zipfile import ZIP_DEFLATED, ZipFile
+
+import collect_licenses as licenses
+
+ROOT = licenses.ROOT
+APP = licenses.APP
+OUTPUT = ROOT.parent / "计算光刻工具-1.5"
+HELP = ("README.md", "HANDBOOK.md", "references.md", "AUDIT.md")
+ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
+
+
+def require(path):
+    if not path.is_file() or not path.stat().st_size:
+        raise SystemExit(f"文件缺失或为空：{path}")
+
+
+def examples():
+    import config
+    from main import dump
+
+    presets = {
+        "01 规则锤头": {"mask_rule": "regular"},
+        "02 严格矩形": {"mask_rule": "strict"},
+        "04 高剂量观察主图内缩": {"dose":65.},
+        "05 参考环带与九工况": {"n":128,"smo_mode":"annulus","rounds":2,"opt_de":.05,"opt_df":10.},
+        "06 V1.0 优化对照": {"smo_mode":"legacy","smo_seed":"preset","mask_rule":"free"},
+        "03 加密采样": {"n": 512, "source_count": 256, "focus_steps": 33},
+    }
+    for name, params in presets.items():
+        data = config.validate({**config.defaults(), **params})
+        content = dump(data)
+        if config.validate(json.loads(content)) != data:
+            raise SystemExit(f"示例配置回读不一致：{name}")
+        yield APP / "示例配置" / f"{name}.json", content
+
+
+def verify(docs, samples):
+    for path in (APP / (APP.name + ".exe"), APP / "_internal/base_library.zip",
+                 APP / "licenses/INDEX.txt"):
+        require(path)
+    for src in docs:
+        dest = APP / src.name
+        require(dest)
+        if dest.read_bytes() != src.read_bytes():
+            raise SystemExit(f"文档与源码不一致：{dest}")
+    for name in HELP:
+        internal = APP / "_internal" / name
+        require(internal)
+        if internal.read_bytes() != (ROOT / name).read_bytes():
+            raise SystemExit(f"内置帮助文档与源码不一致：{name}")
+    for path, content in samples.items():
+        require(path)
+        if path.read_text("utf-8") != content:
+            raise SystemExit(f"示例需要更新：{path}")
+    index = (APP / "licenses/INDEX.txt").read_text("utf-8-sig")
+    _, marker, entries = index.partition("\n本次复制的文件\n")
+    if not marker or not any(line.startswith("licenses/") for line in entries.splitlines()):
+        raise SystemExit("许可索引缺少文件清单")
+    for entry in entries.splitlines():
+        require(APP / entry)
+
+
+def portable_zip():
+    OUTPUT.mkdir(exist_ok=True)
+    partial = ARCHIVE.with_suffix(".zip.part")
+    try:
+        with ZipFile(partial, "w", ZIP_DEFLATED, compresslevel=3) as archive:
+            for path in sorted(APP.rglob("*")):
+                if path.is_file():
+                    archive.write(path, path.relative_to(APP.parent))
+        with ZipFile(partial) as archive:
+            bad = archive.testzip()
+            if bad is not None:
+                raise SystemExit(f"ZIP 校验失败：{bad}")
+        partial.replace(ARCHIVE)
+    finally:
+        partial.unlink(missing_ok=True)
+    print(ARCHIVE, ARCHIVE.stat().st_size)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="检查源码输入和示例（默认）")
+    mode.add_argument("--prepare", action="store_true", help="向已构建应用添加文档、示例和许可")
+    mode.add_argument("--verify", action="store_true", help="检查已准备的应用目录")
+    mode.add_argument("--zip", action="store_true", help="检查应用目录并生成免安装 ZIP")
+    args = parser.parse_args()
+
+    sys.path.insert(0, str(ROOT / ".deps"))
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        os.environ[key] = str(ROOT / "tmp")
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v15"))
+    docs = [*sorted(ROOT.glob("*.md")), ROOT / "LICENSE"]
+    for name in ("README.md", "HANDBOOK.md", "references.md", "THIRD_PARTY.md",
+                 "requirements.txt", "app.ico", "LithoDesktop.spec", "main.py"):
+        require(ROOT / name)
+    for path in docs:
+        require(path)
+    old = [p.name for p in [ROOT / "main.py", *docs]
+           if "V1.4" in p.read_text("utf-8-sig").splitlines()[0]
+           or (p.name == "main.py" and "V1.4" in p.read_text("utf-8-sig"))]
+    if old:
+        print("请核对旧版标识 V1.4：" + "、".join(old))
+    samples = dict(examples())
+    if not (args.prepare or args.verify or args.zip):
+        print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")
+        return
+    if args.prepare:
+        require(licenses.WORK / "PYZ-00.toc")
+        licenses.main()
+        for name in HELP:
+            shutil.copyfile(ROOT / name, APP / "_internal" / name)
+        for src in docs:
+            if src.name not in ("THIRD_PARTY.md", "LICENSE"):
+                shutil.copyfile(src, APP / src.name)
+        for path, content in samples.items():
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+    verify(docs, samples)
+    print(f"发布目录检查通过：{APP}")
+    if args.zip:
+        portable_zip()
+
+
+if __name__ == "__main__":
+    main()

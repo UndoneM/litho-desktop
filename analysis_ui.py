@@ -95,6 +95,12 @@ class _Window:
                      f"CD  {_num(self.cd)} nm  ±{self.tol*100:.4g}%")
         if c.get("pattern", "HV") == "HV":
             self.rule += "  ·  " + {"H": "横线", "V": "竖线"}.get(c.get("target"), "横竖线取最差值")
+        limit=c.get("epe_limit",0)
+        if self.custom:
+            self.rule=f"EPE ≤ {_num(min(limit or float('inf'),self.cd*self.tol))} nm"
+        elif limit:
+            self.rule+=f" · EPE ≤ {limit:g} nm"
+        if "sraf_peak" in result:self.rule+=" · 辅助区 ≤ 90%"
         self.best = tuple(map(int, result["best"]))
         if len(self.best) != 2 or any(not 0 <= i < n for i, n in zip(self.best, shape)):
             raise ValueError("最优点索引超出工艺窗口")
@@ -104,7 +110,9 @@ class _Window:
         depth = "—" if dof is None or not self.found else f"{_num(dof)} nm"
         if dof is not None and result.get("clipped"):
             depth += " (触边)"
-        self.summary = f"合格  {self.passed.sum()} / {self.passed.size}      最优点焦深  {depth}"
+        self.has_window=bool(self.passed.any())
+        self.summary = (f"合格  {self.passed.sum()} / {self.passed.size}   焦深  {depth}"
+                        if self.has_window else "无合格点" if self.found else "无可测点")
 
     def status(self, index):
         if self.passed[index]:
@@ -231,7 +239,7 @@ class _Plot(QWidget):
             _text(p, QRectF(x+85, 52, 45, 27), "无值")
         if self.data.found:
             self._marker(p, QPointF(x+146, 65), True)
-            _text(p, QRectF(x+153, 52, 47, 27), "最优")
+            _text(p, QRectF(x+153, 52, 47, 27), "最优" if self.data.has_window else "候选")
         self._marker(p, QPointF(x+218, 65), False)
         _text(p, QRectF(x+227, 52, 47, 27), "当前")
 
@@ -518,6 +526,7 @@ class Analysis(QWidget):
         """传入目标掩模和工艺矩阵。result 为 None 时清空。"""
         data = _Window(c, mask, result) if result is not None else None
         self.plot.data = data
+        self.best_button.setText("最优点" if data is None or data.has_window else "候选点")
         self.best_button.setEnabled(data is not None and data.found)
         self.export_button.setEnabled(data is not None)
         self.plot.update()

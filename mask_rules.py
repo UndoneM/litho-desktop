@@ -1,4 +1,4 @@
-"""Periodic binary mask rules and isolated rectangular OPC/SRAF candidates."""
+"""Periodic binary mask rules and constrained OPC/SRAF candidates."""
 import numpy as np
 from scipy import ndimage as ndi
 
@@ -86,9 +86,11 @@ def _components(mask):
 def _draw(a, y, x, move, extend, head, width, gap):
     if len(y) < len(x):
         a, y, x = a.T, x, y
+    if extend and len(y) == len(a):  # A periodic stripe has no ends.
+        return False
     length, thick = len(y) + 2*extend, len(x) + 2*move
     depth = max(width, 2*extend, len(x)//2)
-    if thick < width or (head and length - 2*depth < max(1, gap)):
+    if min(length, thick) < width or (head and length - 2*depth < max(1, gap)):
         return False
     if length > len(a) or thick + 2*head > a.shape[1]:
         return False
@@ -107,43 +109,154 @@ def _draw(a, y, x, move, extend, head, width, gap):
     return True
 
 
-def structured(main, goal, residual, roi, px, scale, rule, width=2, gap=1, bar=1, bars=None):
-    """Yield (method, main) without modifying inputs or pixels outside roi."""
-    region = np.zeros(main.shape, bool)
-    region[roi] = True
-    parts = [(y, x) for y, x, view in _components(goal)
-             if view.all() and region[np.ix_(y, x)].all()]
+def _symmetric(main, parts, radius, rule, width, gap, bar):
+    """Move matching rectangles together, including dense periodic arrays."""
     if not parts:
         return
-    if bars is None:
-        bars = np.zeros_like(region)
-    base = main.copy()
-    base[roi] = goal[roi]
-    r = max(1, round(.1*scale/px))
-    bars = np.asarray(bars, bool)
-    for direction in (None, True, False):
-        group = [(y, x) for y, x in parts
-                 if direction is None or (len(y) > len(x)) == direction]
-        if not group or (direction is not None and len(group) == len(parts)):
-            continue
-        blank = base.copy()
-        for y, x in group:
-            blank[np.ix_(y, x)] = 0
-        shoulder = min(min(len(y), len(x)) for y, x in group)//3
-        for k in sorted({1, max(1, r//2), r}):
-            shapes = [(k, 0, 0), (-k, 0, 0), (0, k, 0), (k, k, 0), (-k, k, 0)]
-            if rule == "regular":
-                h = max(k, min(width, bar), shoulder)
-                shapes.extend([(0, k, h), (0, k, 2*h), (-k, k, h), (k, k, h)])
-            for move, extend, head in shapes:
-                a = blank.copy()
-                if not all(_draw(a, y, x, move, extend, head, width, gap) for y, x in group):
-                    continue
-                changed = a != main
-                if not changed.any() or (changed & ~region).any():
-                    continue
-                if _geometry(a.astype(bool, copy=False), bars, width, gap, bar):
-                    yield ("规则锤头" if head else "矩形移边"), a
+    blank = main.copy()
+    for y, x in parts:
+        blank[np.ix_(y, x)] = 0
+    shoulder = min(min(len(y), len(x)) for y, x in parts)//3
+    for k in dict.fromkeys((radius, 1, max(1, radius//2))):
+        shapes = [(-k, 0, 0), (k, 0, 0), (0, k, 0), (-k, k, 0), (k, k, 0)]
+        if rule == "regular":
+            h = max(k, min(width, bar), shoulder)
+            shapes.extend([(0, k, h), (0, k, 2*h), (-k, k, h), (k, k, h)])
+        shapes.extend([(0, -k, 0), (-k, -k, 0)])
+        for move, extend, head in shapes:
+            a = blank.copy()
+            if all(_draw(a, y, x, move, extend, head, width, gap) for y, x in parts):
+                yield ("规则锤头" if head else "矩形移边"), a
+
+
+def _edges(mask, eligible, signal):
+    """Identify continuous exposed runs, joining endpoints across the period."""
+    for transpose in (False, True):
+        a, allowed, weight = (v.T if transpose else v for v in (mask, eligible, signal))
+        for side in (-1, 1):
+            edge = a & allowed & ~np.roll(a, -side, axis=0)
+            starts = edge & ~np.roll(edge, 1, axis=1)
+            stops = edge & ~np.roll(edge, -1, axis=1)
+            full = edge.all(axis=1)
+            starts[:, 0] |= full
+            stops[:, -1] |= full
+            ys, xs = np.nonzero(starts)
+            if not ys.size:
+                continue
+            ends = np.flatnonzero(stops)
+            n = a.shape[1]
+            indices = np.searchsorted(ends, ys*n + xs)
+            # Wrapped runs end at the first stop of the same row.
+            wrapped = indices == np.searchsorted(ends, (ys+1)*n)
+            indices[wrapped] = np.searchsorted(ends, ys[wrapped]*n)
+            for y, x, end in zip(ys, xs, ends[indices]):
+                length = (end-x) % n + 1
+                cols = (x + np.arange(length)) % n
+                values = weight[y, cols]
+                yield transpose, side, y, x, length, values
+
+
+def _patch(main, transpose, side, y, x, length, depth, add):
+    """Change a strip with a solid back and clear front. Keep the neck intact."""
+    a = main.T if transpose else main
+    if depth >= len(a):
+        return
+    rows = (y + side * (np.arange(depth+2) - (0 if add else depth))) % len(a)
+    cols = (x + np.arange(-1, length+1)) % a.shape[1]
+    view = a[np.ix_(rows, cols)].astype(bool, copy=False)
+    if not view[0, 1:-1].all() or view[-1, 1:-1].any():
+        return
+    if (view[1:-1, 1:-1] == add).any():
+        return
+    # A solid flank joined to the back permits an inside corner. Reject
+    # detached neighbors, diagonal contacts and cuts across a branch.
+    for flank in (view[:, 0], view[:, -1]):
+        if flank[1:].any() and not flank[:-1].all():
+            return
+    trial = main.copy()
+    dest = trial.T if transpose else trial
+    dest[np.ix_(rows[1:-1], cols[1:-1])] = add
+    return trial
+
+
+def _local(main, mask, eligible, residual, radius, rule, width, bar):
+    # B - S is positive just inside a missed edge, negative just outside
+    # an overprinted edge. Sample both sides even after earlier corrections.
+    signal = ndi.gaussian_filter(np.asarray(residual, float), max(.7, radius/2), mode="wrap")
+    step = min(width, bar)
+    span = max(width, radius)
+    guided = signal.any()
+    moves = {}
+    for trans, side, y, x, length, values in _edges(mask, eligible, signal):
+        for add in (False, True):
+            scores = values if add else -values
+            peak = int(scores.argmax())
+            score = scores[peak]
+            if guided and score <= 0:
+                continue
+            key = (add, False)
+            moves.setdefault(key, []).append((scores.mean(), trans, side, y, x, length))
+            size = min(span, length-step)
+            if rule != "regular" or score <= 0 or size < step:
+                continue
+            # Snap near-end corrections to the corner to avoid short shoulders.
+            offset = min(max(0, peak-size//2), length-size)
+            if offset < step:
+                offset = 0
+            elif length-size-offset < step:
+                offset = length-size
+            moves.setdefault((add, True), []).append((score, trans, side, y, x+offset, size))
+    for (add, local), choices in moves.items():
+        depths = (step, span) if local else (1, radius)
+        ranked = sorted(choices, reverse=True)[:6]
+        for depth in dict.fromkeys(depths):
+            for _, trans, side, y, x, length in ranked:
+                trial = _patch(main, trans, side, y, x, length, depth, add)
+                if trial is not None:
+                    kind = ("直角补块" if add else "直角减角") if local else ("移边外扩" if add else "移边内缩")
+                    yield kind, trial
+
+
+def structured(main, goal, residual, roi, px, scale, rule, width=2, gap=1, bar=1, bars=None):
+    """Yield bounded incremental edits. The fixed goal already enters B - S."""
+    region = np.zeros(main.shape, bool)
+    region[roi] = True
+    mask = np.asarray(main, bool)
+    bars = np.zeros_like(region) if bars is None else np.asarray(bars, bool)
+    parts = []
+    eligible = np.zeros_like(region)
+    for y, x, view in _components(mask):
+        idx = np.ix_(y, x)
+        if view.all() and region[idx].all():
+            parts.append((y, x))
+            eligible[idx] = True
+    if rule == "regular":
+        eligible = mask
+    radius = max(1, round(.1*scale/px))
+    seen = {np.packbits(mask).tobytes()}
+    local = _local(main, mask, eligible, np.where(region, residual, 0), radius, rule, width, bar)
+    symmetric = _symmetric(main, parts, radius, rule, width, gap, bar)
+    # Bound expensive optical evaluations independently of feature count.
+    # Reserve space for both signs and for local corners in mixed fields.
+    per_kind = 3 if rule == "regular" else 4
+    for proposals, limit in ((local, per_kind), (symmetric, 12)):
+        budget = 12
+        counts = {}
+        for kind, a in proposals:
+            if counts.get(kind, 0) >= limit:
+                continue
+            if ((a != main) & ~region).any():
+                continue
+            signature = np.packbits(a.astype(bool, copy=False)).tobytes()
+            if signature in seen:
+                continue
+            seen.add(signature)
+            if _geometry(a.astype(bool, copy=False), bars, width, gap, bar):
+                yield kind, a
+                counts[kind] = counts.get(kind, 0) + 1
+                budget -= 1
+                if not budget:
+                    break
 
 
 def straight_bars(trial, bars, roi, bar=1, gap=1, main=None, width=1):

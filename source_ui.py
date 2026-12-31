@@ -2,12 +2,15 @@
 from copy import deepcopy
 import math
 import numpy as np
-from PySide6.QtCore import Qt, QPointF
-from PySide6.QtGui import QColor, QPainter, QImage, QPen, QKeySequence
+from PySide6.QtCore import Qt, QRectF
+from PySide6.QtGui import QPainter, QImage, QKeySequence
 from PySide6.QtWidgets import (
     QWidget, QDialog, QDialogButtonBox, QVBoxLayout, QHBoxLayout, QFormLayout,
     QLabel, QComboBox, QSpinBox, QDoubleSpinBox, QPushButton, QFileDialog, QMessageBox)
+import config
+import illumination_solve
 import source
+import pupil_view
 
 
 def load_points(path, resolution):
@@ -33,34 +36,14 @@ class Pupil(QWidget):
         self.last = None
 
     def scale(self):
-        return min(self.width(), self.height())/2-28
+        return min(self.width(), self.height()) * pupil_view.RADIUS / pupil_view.SIDE
 
     def paintEvent(self, event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.translate(self.width()/2, self.height()/2)
-        s = self.scale()
-        p.setBrush(QColor("#102842"))
-        p.setPen(QColor("#64839d"))
-        p.drawEllipse(QPointF(), s, s)
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor("#496783"), 1, Qt.DashLine))
-        p.drawEllipse(QPointF(), s/2, s/2)
-        p.drawLine(QPointF(-s, 0), QPointF(s, 0))
-        p.drawLine(QPointF(0, -s), QPointF(0, s))
-        p.setPen(QColor("#254567"))
-        p.drawText(QPointF(-9, -s-7), "+Y")
-        p.drawText(QPointF(s+3, 5), "+X")
-        p.drawText(QPointF(-42, s+19), "单位瞳   σ = 1")
-        pts = self.editor.points
-        if len(pts):
-            peak = pts[:, 2].max()
-            r = min(7., max(1., s*.65/math.sqrt(len(pts))))
-            p.setPen(Qt.NoPen)
-            for x, y, w in pts:
-                p.setBrush(QColor.fromRgbF(.99, .81, .32, .12+.88*math.sqrt(w/peak)))
-                p.drawEllipse(QPointF(x*s, -y*s), r, r)
-        p.end()
+        side = min(self.width(), self.height())
+        rect = QRectF((self.width()-side)/2, (self.height()-side)/2, side, side)
+        with QPainter(self) as p:
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.drawImage(rect, self.image)
 
     def mousePressEvent(self, e):
         if e.button() in (Qt.LeftButton, Qt.RightButton):
@@ -120,6 +103,7 @@ class Editor(QDialog):
         self.coord = QLabel("σx    —       σy    —")
         left.addWidget(self.coord)
         self.status = QLabel()
+        self.status.setMinimumHeight(3*self.status.fontMetrics().lineSpacing()+4)
         left.addWidget(self.status)
         panel = QVBoxLayout()
         row.addLayout(panel)
@@ -134,14 +118,16 @@ class Editor(QDialog):
         for key, label in zip(source.DEFAULTS, ["外半径 σ", "内半径 σ", "极心距 σ", "光斑半径 σ", "目标点数"]):
             box = QSpinBox() if key == "source_count" else QDoubleSpinBox()
             if key == "source_count":
-                box.setRange(1, 65536)
+                limits = next(field[3:] for _, fields in config.groups
+                              for field in fields if field[0] == key)
+                box.setRange(*limits)
             else:
                 box.setDecimals(15)
                 box.setRange(0, 1)
                 box.setSingleStep(.01)
             value = source._number(c, key)
             box.setValue(value)
-            self.original[key] = (box.value(), value)
+            self.original[key] = (box.value(), box.value() if key == "source_count" else value)
             self.inputs[key] = box
             form.addRow(label, box)
             box.valueChanged.connect(self.refresh)
@@ -157,6 +143,7 @@ class Editor(QDialog):
 
         self.kind = QComboBox()
         self.kind.addItems(["常规", "环形", "低 σ", "双极 X", "双极 Y", "轴向四极", "对角四极"])
+        self.kind.addItem("全瞳方格 253 点", "grid")
         form.addRow("复眼形状", self.kind)
         button("载入复眼预设", self.preset)
         tools = QFormLayout()
@@ -184,7 +171,7 @@ class Editor(QDialog):
         button("清空", self.clear, actions)
         button("导出点集…", self.export)
         panel.addStretch()
-        note = QLabel("左键添加或改写最近点，右键擦除，可拖动。绘制会转为自定义。亮度按相对权重开方显示，点大小仅用于辨认。\n"
+        note = QLabel("左键添加或改写最近点，右键擦除，可拖动。绘制会转为自定义。颜色表示归一化权重，虚线圈 σ = 0.5，外圈 σ = 1。\n"
                       "CSV 每行 x,y,w。图片取亮度乘透明度，顶部为 +Y，裁去瞳外。复眼为 253 个候选方向，非设备实测。\n"
                       "连续源按对称性调整点数，重叠极区强度相加。请加密采样检查收敛。自定义逐点计算，点多会增加耗时与内存。")
         note.setWordWrap(True)
@@ -215,10 +202,21 @@ class Editor(QDialog):
             else:
                 self.points = source.samples(self.config())
                 self.points[:, 2] /= self.points[:, 2].max()
-            self.status.setText(f"实际 {len(self.points)} 个方向   ·   计算时总权重归一为 1")
+            displayed = pupil_view.directions(self.points)
+            basis = pupil_view.editor_basis(displayed)
+            peak = displayed[:, 2].max()
+            self.canvas.image = pupil_view.pupil(displayed, peak, basis)
+            guide = ""
+            if basis is not None:
+                label = ("复眼参考 253 点 · σ = 0.2–0.9" if pupil_view.facet_subset(basis)
+                         else "全瞳方格 253 点 · σ ≤ 1")
+                guide = f"{label} · 蓝灰为未点亮<br>"
+            self.status.setText(f"{guide}点亮 {len(displayed)} 个方向 · 峰值 {peak:.3%}<br>"
+                                f"归一化权重　{pupil_view.legend(peak)}")
             self.ok.setEnabled(True)
         except ValueError as exc:
             self.points = np.empty((0, 3))
+            self.canvas.image = pupil_view.pupil(self.points, 0)
             self.status.setText(str(exc))
             self.ok.setEnabled(False)
         self.canvas.update()
@@ -244,7 +242,11 @@ class Editor(QDialog):
 
     def preset(self):
         self.remember()
-        self.replace(source.facets(self.kind.currentText()))
+        if self.kind.currentData() == "grid":
+            xy = illumination_solve.basis("grid")
+            self.replace(np.column_stack((xy, np.ones(len(xy)))))
+        else:
+            self.replace(source.facets(self.kind.currentText()))
 
     def clear(self):
         self.remember()

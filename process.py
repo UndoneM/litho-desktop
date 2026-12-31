@@ -1,6 +1,7 @@
 """确定性焦面 × 剂量矩阵。长度单位 nm，剂量单位 mJ/cm²。
 
-标准图形按所选方向最差单线 CD 判定，自绘按全图最大 EPE 判定。
+标准图形按所选方向最差单线 CD 判定，自绘按截面及全图栅格最大 EPE 判定。
+正 epe_limit (nm) 额外约束最大 EPE。error 取各约束折算到相对公差尺度的最大值。
 found 表示至少有一格可测。超差仍保留计量值，失效格误差为 inf。
 DOF 只计最佳剂量下包含最佳点的连续合格采样段，不跨越失效点或外推。
 limits_interp 在该段两侧按相对误差线性插值，dof_interp 为两端之差（nm）。
@@ -12,7 +13,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from scipy.optimize import brentq, minimize_scalar
+from scipy.optimize import brentq
 
 from optics import Optics
 import resist
@@ -84,7 +85,8 @@ def _criteria(c):
     cd = _number(c.get("cd", 20), "目标 CD", 0)
     if not cd:
         raise ValueError("目标 CD 须为正数")
-    return cd, _number(c.get("tolerance", .1), "相对公差", 0)
+    return (cd, _number(c.get("tolerance", .1), "相对公差", 0),
+            _number(c.get("epe_limit", 0), "EPE 上限", 0))
 
 
 def metrics(c, mask, d):
@@ -93,10 +95,12 @@ def metrics(c, mask, d):
     return summary, by_dir
 
 
-def _score(c, mask, d):
-    cd, tol = _criteria(c)
+def _score(c, mask, d, *, search=False):
+    cd, tol, limit = _criteria(c)
     dirs = _directions(c)
-    r = resist.measure(c, mask, d)
+    custom = c.get("pattern") == "custom"
+    bounds = {} if search and (custom or limit) else None
+    r = resist.measure(c, mask, d) if bounds is None else resist.measure(c, mask, d, _bounds=bounds)
     selected = [r.get(k, {}) for k in dirs]
 
     def value(item, key):
@@ -110,7 +114,6 @@ def _score(c, mask, d):
         v.update(error=math.inf, passed=False, valid=False)
         return v, r, math.nan
 
-    custom = c.get("pattern") == "custom"
     widths = []
     for item in selected:
         # 旧版计量只有方向均值。仅在缺键时回退，不用均值掩盖失效的单线。
@@ -136,9 +139,30 @@ def _score(c, mask, d):
     if not math.isfinite(error):
         return invalid()
     within = delta <= cd*tol if custom else cd*(1-tol) <= lo and hi <= cd*(1+tol)
-    if within and error > tol:
-        error = tol
-    v.update(error=error, passed=error <= tol, valid=True)
+    if within:
+        error = min(error, tol)
+    if limit:
+        epe = abs(v["epe"])
+        if not math.isfinite(epe):
+            return invalid()
+        # 在同一尺度比较 CD 与 EPE，保持 DOF 插值的交点为 tol。
+        edge_error = tol*(epe/limit) if tol else max(0., epe-limit)/cd
+        error = max(error, edge_error)
+        within = within and epe <= limit
+    if not within:
+        error = max(error, math.nextafter(tol, math.inf))
+    if bounds is not None:
+        # 在每个可测区间，剂量增加时外扩单调增加，内缩单调减少。
+        # 取两侧最坏约束之差求根，避免只优化 CD 或在栅格平台上漏掉窄窗口。
+        out, inside = (max(bounds[k][j] for k in dirs) for j in (0, 1))
+        if custom:
+            balance = out - inside
+        elif tol:
+            scale = cd*tol/limit
+            balance = max(hi-cd, out*scale) - max(cd-lo, inside*scale)
+        else:
+            balance = max(hi-cd, out-limit) - max(cd-lo, inside-limit)
+    v.update(error=error, passed=within, valid=True)
     return v, r, balance
 
 
@@ -279,9 +303,10 @@ def _rank(v, df, de):
             round(epe, 10) if math.isfinite(epe) else math.inf, abs(df), abs(de))
 
 
-def _measure(c, target, field, dose):
+def _measure(c, target, field, dose, *, search=False):
     # 无噪声下扩散是线性的，缩放阈值与缩放整幅潜像得到相同的亚像素交点。
-    return _score(c, target, {"latent": field, "threshold": float(c.get("threshold", 12))/dose})
+    return _score(c, target, {"latent": field, "threshold": float(c.get("threshold", 12))/dose},
+                  search=search)
 
 
 def _auto(c, target, field, check, image=None):
@@ -300,22 +325,20 @@ def _auto(c, target, field, check, image=None):
             return math.inf
         if verify and image is not None:
             # 扩散和剂量缩放的舍入顺序可改变恰达阈值的像素归属。
-            v, _, balance = _score(c, target, resist.develop(c, image, dose))
+            v, _, balance = _score(c, target, resist.develop(c, image, dose), search=True)
         else:
-            v, _, balance = _measure(c, target, field, dose)
+            v, _, balance = _measure(c, target, field, dose, search=True)
         if not v["valid"]:
             return math.inf
         key = _rank(v, 0, dose-nominal)
         if best is None or key < best[0]:
             best = key, dose, v
-        if c.get("pattern") == "custom":
-            return v["error"]
-        # 各条线的 CD 随阈值升高单调减小。全局最窄和最宽线偏差相抵时最优。
         return balance
 
     for low, high in _intervals(c, target, field, check):
         # 暗端必须严格低于阈值。亮端可等于阈值（如平顶像），由计量确认。
-        low, high = float(low), float(high)
+        low, high = max(float(low),c.get("_sraf_floor",0.)), float(high)
+        if high<low:continue
         margin = min((high-low)/4, max((high-low)*1e-12, 8*math.ulp(high)))
         a, b = low+margin, high
         if nominal > 0 and a <= threshold/nominal < b-margin:
@@ -329,24 +352,12 @@ def _auto(c, target, field, check, image=None):
             sample(a+(b-a)/2)
         if a >= b:
             continue
-        if c.get("pattern") == "custom":
-            # bounded 的停止误差含 sqrt(eps)*abs(x)。在初解附近平移到零再精修。
-            def objective(x):
-                return sample(a+(b-a)*x)
-
-            fit = minimize_scalar(objective, bounds=(0., 1.), method="bounded",
-                                  options={"xatol": 1e-12})
-            x = fit.x
-            if fit.fun > 0:
-                minimize_scalar(lambda offset: objective(x+offset),
-                                bounds=(max(-x, -1e-6), min(1-x, 1e-6)),
-                                method="bounded", options={"xatol": math.ulp(1.)})
-        elif fa > 0 > fb and math.isfinite(fa):
+        if fa > 0 > fb and math.isfinite(fa):
             brentq(sample, a, b, xtol=math.ulp(b), rtol=4*math.ulp(1.))
     return None if best is None else best[1:]
 
 
-def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=None):
+def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=None, assist_mask=None):
     """扫描时关闭随机性。传入 target_mask 可相对 OPC 前的原始设计计量。
 
     省略 dose_mode 时，已指定 dose 则固定曝光，两者均省略则自动搜索。
@@ -366,6 +377,13 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     target = np.asarray(mask if target_mask is None else target_mask, dtype=float)
     if target.shape != (n, n) or not np.isfinite(target).all():
         raise ValueError("目标掩模须为 n×n 有限数矩阵")
+    if cfg.get("pattern") == "custom":
+        cfg["_target_distances"] = target, resist._target_distances(target)
+    guard=None
+    if assist_mask is not None and np.any(assist_mask):
+        from scipy.ndimage import maximum_filter
+        if np.shape(assist_mask)!=(n,n):raise ValueError("辅助区尺寸与掩模不一致")
+        guard=maximum_filter(np.asarray(assist_mask,bool),3,mode="wrap")
     nf = len(focus)
     auto = dose is None
     mode = "自动" if auto else "固定" if nd == 1 else "范围"
@@ -386,6 +404,8 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
             field = resist.develop(cfg, images[i], 1.)["latent"]
             if images.nbytes <= 128 << 20:
                 fields[i] = field
+            if guard is not None:
+                cfg["_sraf_floor"]=float(field[guard].max())/.9
             opt = _auto(cfg, target, field, check, images[i])
             if opt is not None:
                 d, v = opt
@@ -409,6 +429,10 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
         _check_axis(dose, "自动剂量")
 
     result = {key: np.empty((nf, nd)) for key in (*_MEASURES, "error")}
+    if guard is not None:
+        import sraf_check
+        ratios=sraf_check.check_window(cfg,images,dose,assist_mask,cancel)
+        report(.55,f"辅助区峰值超过阈值 90% 的采样点 {int((ratios>.9).sum())}/{nf*nd}")
     passed = np.empty((nf, nd), dtype=bool)
     best = None
     for i, image in enumerate(images):
@@ -427,16 +451,22 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
                 v = _measure(cfg, target, field, float(d))[0]
             for key, array in result.items():
                 array[i, j] = v[key]
+            if guard is not None and ratios[i,j]>.9:
+                v["passed"]=False
             passed[i, j] = v["passed"]
             key = _rank(v, focus[i]-f0, d-d0)
             if best is None or key < best[0]:
                 best = key, (i, j)
 
     check()
+    if guard is not None:result['sraf_peak']=ratios
     i, j = best[1]
     w = window(focus, passed[:, j], i)
     limits = None if w is None else tuple(float(focus[k]) for k in w)
     limits_interp, note = _interpolate_limits(focus, result["error"][:, j], w, _criteria(cfg)[1])
+    if guard is not None and w and any(0<=k<nf and ratios[k,j]>.9 for k in (w[0]-1,w[1]+1)):
+        limits_interp=None
+        note="辅助区安全限制截断合格区，仅报告采样焦深"
     result.update(focus=focus, dose=dose, images=images, best=(i, j),
                   found=bool(np.isfinite(result["error"][i, j])), passed=passed,
                   dof=limits[1]-limits[0] if limits else 0., limits=limits,

@@ -7,10 +7,13 @@ from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout,
-    QLabel, QPushButton, QSizePolicy, QToolTip, QVBoxLayout, QWidget,
+    QLabel, QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem,
+    QToolTip, QVBoxLayout, QWidget,
 )
 
 import source
+import pupil_view
+from pupil_view import pupil as _pupil
 
 
 _NAVY = "#143451"
@@ -43,33 +46,13 @@ def _heat(values, peak):
     return _indexed(np.rint(scaled, out=scaled), colors)
 
 
-def _mask(goal, opening):
+def _mask(goal, opening, bars=None):
     # 移除的区域保留橙色底图，亮边仅描出本侧的实际开口。
     codes = goal.astype(np.uint8) + 2 * opening.astype(np.uint8)
     codes[opening & ~binary_erosion(opening)] += 2
-    return _indexed(codes, [_DARK, "#ffad52", "#0ac8b0", "#87b7db", "#62ffe1", "#d4f0ff"])
-
-
-def _pupil(points, peak):
-    image = QImage(1024, 1024, QImage.Format_RGB32)
-    image.fill(QColor(_DARK))
-    with QPainter(image) as p:
-        p.setRenderHint(QPainter.Antialiasing)
-        p.translate(512, 512)
-        p.setPen(QPen(QColor("#6890a9"), 5))
-        p.drawEllipse(QPointF(), 450, 450)
-        p.setPen(QPen(QColor("#41647e"), 4, Qt.DashLine))
-        p.drawEllipse(QPointF(), 225, 225)
-        p.drawLine(-450, 0, 450, 0)
-        p.drawLine(0, -450, 0, 450)
-        p.setPen(Qt.NoPen)
-        r = min(42., 300 / math.sqrt(len(points)))
-        for x, y, w in points:
-            t = math.sqrt(w / peak)
-            p.setBrush(QColor.fromRgbF(.09 + .91*t, .54 + .38*t, .84 - .27*t))
-            radius = max(1.5, r * (.32 + .68*t))
-            p.drawEllipse(QPointF(450*x, -450*y), radius, radius)
-    return image
+    if bars is not None:
+        codes[bars] = 6
+    return _indexed(codes, [_DARK, "#ffad52", "#0ac8b0", "#87b7db", "#62ffe1", "#d4f0ff", "#ff66cd"])
 
 
 def _source_change(before, after):
@@ -105,8 +88,69 @@ def _errors(goal, printed, roi, area):
 
 
 def _number(record, key):
-    value = record.get(key)
-    return float(value) if value is not None and math.isfinite(value) else None
+    try:
+        value = float(record.get(key))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+_DETAILS = {
+    "tested": "测试数", "rejected_geometry": "规则排除", "rejected_print": "辅助区超限",
+    "no_gain": "无收益", "error_nm2": "名义错印", "delta": "较上步变化",
+    "worst_nm2": "最坏错印", "loss": "平滑损失", "added_nm2": "主图新增",
+    "removed_nm2": "主图移除", "sraf_nm2": "辅助面积", "sraf_peak": "辅助区峰比",
+    "active_directions": "光源正权点",
+}
+
+
+def _decision(row):
+    if row.get("stage") == "原始" or _number(row, "round") == 0:
+        return "基准"
+    if row.get("accepted") is None:
+        return "—"
+    if row["accepted"]:
+        return "已采纳"
+    reasons = [_DETAILS[key] for key in ("rejected_geometry", "rejected_print", "no_gain")
+               if (_number(row, key) or 0) > 0]
+    if not reasons and _number(row, "tested") == 0:
+        reasons.append("无候选进入测试")
+    return "未采纳\n" + ("\n".join(reasons) or "原因未记录")
+
+
+def _history_table(rows):
+    titles = ["轮次", "阶段", "决策与原因", "方法", *_DETAILS.values()]
+    table = QTableWidget(len(rows), len(titles))
+    split = {"辅助区超限": "辅助区\n超限", "较上步变化": "较上步\n变化", "辅助区峰比": "辅助区\n峰比"}
+    table.setHorizontalHeaderLabels([split.get(s, s if len(s) < 4 else s[:2]+"\n"+s[2:]) for s in titles])
+    table.horizontalHeader().setMinimumSectionSize(30)
+    table.verticalHeader().hide()
+    table.setEditTriggers(QTableWidget.NoEditTriggers)
+    table.setSelectionBehavior(QTableWidget.SelectRows)
+    table.setAlternatingRowColors(True)
+    previous = None
+    for i, row in enumerate(rows):
+        current = _number(row, "error_nm2")
+        delta = None if previous is None or current is None else current - previous
+        previous = current
+        step = _number(row, "round")
+        cells = ["—" if step is None else f"{step:g}", row.get("stage") or "—",
+                 _decision(row), row.get("method") or "—"]
+        for key in _DETAILS:
+            value = delta if key == "delta" else _number(row, key)
+            if key == "sraf_peak" and (_number(row, "sraf_nm2") == 0 or
+                                       (row.get("stage") == "原始" and value == 0)):
+                value = None
+            cells.append("—" if value is None else format(value, "+.7g" if key == "delta" and value else ".7g"))
+        for j, text in enumerate(cells):
+            item = QTableWidgetItem(str(text))
+            item.setTextAlignment(Qt.AlignCenter)
+            if j == 2 and row.get("accepted") is not None:
+                item.setForeground(QColor(_TEAL if row["accepted"] else "#a94c20"))
+            table.setItem(i, j, item)
+    table.resizeColumnsToContents()
+    table.resizeRowsToContents()
+    return table
 
 
 def _draw(p, rect, image, crop=None):
@@ -362,8 +406,12 @@ class Comparison(QWidget):
         controls = QHBoxLayout()
         controls.addWidget(_label("优化历史", bold=True))
         controls.setSpacing(8)
-        controls.addWidget(_label("按步骤", _MUTED))
         controls.addStretch()
+        self.details = QPushButton("逐轮明细")
+        self.details.setStyleSheet("color:#006e7c; background:white; border:1px solid #afcfdc;"
+                                   "border-radius:4px; padding:3px 7px; font-size:12px;")
+        self.details.clicked.connect(self._show_history)
+        controls.addWidget(self.details)
         self.metric_box = QComboBox()
         for key in ("loss", "error_nm2", "worst_nm2", "over_nm2", "under_nm2"):
             self.metric_box.addItem(_METRICS[key] + (" / nm²" if key != "loss" else ""), key)
@@ -391,6 +439,37 @@ class Comparison(QWidget):
                 tile.image = image
                 tile.setToolTip(f"{title} · 单击联动放大\n{detail}")
                 tile.update()
+
+    def _show_history(self):
+        if self.dialog is not None:
+            self.dialog.close()
+        d = QDialog(self)
+        self.dialog = d
+        d.setAttribute(Qt.WA_DeleteOnClose)
+        d.finished.connect(self._closed)
+        d.setWindowTitle("优化历史 · 逐轮明细")
+        layout = QVBoxLayout(d)
+        rows = self.curve.history
+        if self.stage_note:
+            layout.addWidget(_label(self.stage_note, _MUTED))
+        if not rows:
+            layout.addWidget(_label("暂无逐轮记录"))
+            d.show()
+            return
+        if len(rows) == 1 and _decision(rows[0]) == "基准":
+            layout.addWidget(_label("仅有原始记录，未记录优化步骤。"))
+        summary = _label("每行对应一个步骤。面积单位为 nm²，名义错印变化为本步减上一步，"
+                         "主图新增和移除均相对原始版图。")
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        layout.addWidget(_history_table(rows), 1)
+        note = _label("规则排除不计入测试数。辅助区显影或峰比超过 0.9 计为超限。峰比为辅助条及邻域的有效剂量与阈值之比。\n"
+                      "无收益表示平滑损失降幅不超过 1e−12，或目标区、全图的名义或最坏错印增加。\n"
+                      "方法和指标对应本步结束时保留的方案。— 表示未记录或不适用。", _MUTED)
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        d.resize(min(1420, self.screen().availableGeometry().width()-24), 460)
+        d.show()
 
     def _enlarge(self, column):
         if self.dialog is not None:
@@ -451,10 +530,22 @@ class Comparison(QWidget):
         roi = {"H": np.s_[:, :n//2], "V": np.s_[:, n//2:]}.get(target, np.s_[:, :])
         region = {"H": "水平线区 H", "V": "竖线区 V"}.get(target, "全图")
         extent = f"视场 ±{size/2:g} nm，向右 +X，向上 +Y"
-        before = source.samples(c)
+        initial = opt_result.get("initial_source_points")
+        before = (source.samples(dict(source="custom", source_points=initial))
+                  if initial is not None and len(initial) else source.samples(c))
         points = opt_result.get("source_points")
         after = (source.samples(dict(source="custom", source_points=points))
                  if points is not None and len(points) else before)
+        before, after = pupil_view.directions(before), pupil_view.directions(after)
+        basis = pupil_view.candidate_basis(opt_result.get("source_basis"))
+        count = max(len(before), len(after))
+        candidates = ""
+        guide = "按实际坐标显示。"
+        if basis is not None:
+            candidates = f"候选 {len(basis)} · "
+            guide = f"候选 {len(basis)} 个，蓝灰底点为候选位置。"
+            if pupil_view.facet_subset(basis):
+                guide += "复眼参考环带 σ = 0.2–0.9。"
         weight = max(before[:, 2].max(), after[:, 2].max())
         peak = max(a.max() for a in intensity)
         errors = [_errors(goal, binary, roi, area) for binary in printed]
@@ -462,12 +553,23 @@ class Comparison(QWidget):
         first = opt_result.get("before") or (history[0] if history else {})
         last = opt_result.get("after") or (history[-1] if history else {})
         records = [errors[0] | first, errors[1] | last]
-        added = np.count_nonzero(mask & ~goal)*area
-        removed = np.count_nonzero(goal & ~mask)*area
+        bars = opt_result.get("sraf")
+        if bars is None:
+            bars = np.zeros_like(mask)
+        else:
+            bars = np.asarray(bars, dtype=bool)
+            if bars.shape != mask.shape:
+                raise ValueError("辅助条与掩模须为同尺寸方阵")
+        main = mask & ~bars
+        added = np.count_nonzero(main & ~goal)*area
+        removed = np.count_nonzero(goal & ~main)*area
+        assist = np.count_nonzero(bars)*area
         pairs = {
-            "mask": ("版图轮廓", [_mask(goal, a) for a in (goal, mask)],
-                     '<font color="#008e80">■ 新增</font>　<font color="#b66010">■ 移除</font>',
-                     f"{extent}。振幅 ≥ 0.5 为开口，亮边为实际轮廓。新增 {added:g} nm²，移除 {removed:g} nm²。"),
+            "mask": ("版图轮廓", [_mask(goal, goal), _mask(goal, main, bars)],
+                     f'<font color="#008578">■ 主图新增 {added:g} nm²</font><br>'
+                     f'<font color="#b66010">■ 主图移除 {removed:g} nm²</font><br>'
+                     f'<font color="#ae287c">■ 辅助条 {assist:g} nm²</font>',
+                     f"{extent}。振幅 ≥ 0.5 为开口，亮边为主图轮廓。粉色辅助条单独计入面积。"),
             "image": ("空间光强", [_heat(a, peak) for a in intensity],
                       f'0　<font color="#185789">■</font><font color="#0fabc1">■</font>'
                       f'<font color="#5ce2cf">■</font><font color="#eabe48">■</font>　{peak:.4g}',
@@ -479,9 +581,11 @@ class Comparison(QWidget):
                       f"{region}本次显影错印 {errors[0]['error_nm2']:g} → {errors[1]['error_nm2']:g} nm²。"),
             "response": ("显影响应", [_heat(a, 1.) for a in response],
                          "0  保留  →  1  开口", f"{extent}。显影响应越亮，开口程度越高。"),
-            "source": ("光源分布", [_pupil(a, weight) for a in (before, after)],
-                       f"峰值 {before[:, 2].max():.3%} → {after[:, 2].max():.3%}",
-                       f"单位瞳 σ = 1，向右 +X，向上 +Y。极点越大、越亮，权重越高。\n{_source_change(before, after)}。"),
+            "source": ("光源分布", [_pupil(a, weight, basis, count) for a in (before, after)],
+                       f"{pupil_view.legend(weight)}<br>{candidates}点亮 {len(before)} → {len(after)}"
+                       f"<br>峰值 {before[:, 2].max():.3%} → {after[:, 2].max():.3%}",
+                       f"单位瞳 σ = 1，向右 +X，向上 +Y。虚线圈 σ = 0.5。{guide}\n"
+                       f"颜色表示归一化权重，前后共用线性色标。{_source_change(before, after)}。"),
         }
         if self.dialog is not None:
             self.dialog.close()
@@ -490,8 +594,11 @@ class Comparison(QWidget):
                              f"剂量 {c.get('dose', 40):g} mJ/cm²")
         self.table_title.setText("优化指标" if first or last else "显影指标")
         self._summary(records)
-        self.curve.history = [{k: row[k] for k in (*_METRICS, "stage", "round", "accepted") if k in row}
-                              for row in history]
+        fields = {*_METRICS, *_DETAILS, "stage", "round", "accepted", "method"}
+        self.curve.history = [{k: row[k] for k in fields if k in row} for row in history]
+        stages = (("smo_on", "光源"), ("opc_on", "边缘"), ("sraf_on", "辅助图形"))
+        disabled = [name for key, name in stages if c.get(key) is not None and not c[key]]
+        self.stage_note = "未启用阶段　" + "、".join(disabled) if disabled else ""
         if history and not any(_number(row, self.curve.key) is not None for row in history):
             for i in range(self.metric_box.count()):
                 if any(_number(row, self.metric_box.itemData(i)) is not None for row in history):

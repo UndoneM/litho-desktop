@@ -1,4 +1,4 @@
-﻿"""Collect notices for the existing Windows onedir release, without building it."""
+"""Collect notices for the existing Windows onedir release, without building it."""
 import ast
 import json
 import re
@@ -8,10 +8,10 @@ from email.parser import BytesHeaderParser
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-APP = ROOT / "dist-v14" / "计算光刻工具"
+APP = ROOT / "dist-v15" / "计算光刻工具"
 INTERNAL = APP / "_internal"
 OUT = APP / "licenses"
-WORK = ROOT / "tmp/build/work/LithoDesktop"
+WORK = ROOT / "tmp/build-v15/work/LithoDesktop"
 PREFIX = Path(sys.prefix)
 SITE = PREFIX / "Lib/site-packages"
 DEPS = ROOT / ".deps"
@@ -65,6 +65,7 @@ def main():
         shutil.copyfile(src, dest)
         files.add(dest.relative_to(APP).as_posix())
 
+    copy(ROOT / "LICENSE", APP / "LICENSE")
     copy(ROOT / "THIRD_PARTY.md", APP / "THIRD_PARTY.md")
     packages = {}
     for folder in (INTERNAL, DEPS, SITE, BUILD):

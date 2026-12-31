@@ -1,7 +1,7 @@
 """栅格联合优化。所有长度为晶圆侧 nm，面积为 nm²。
 
 目标固定为输入振幅 >= 0.5。仅 HV 预设有明确的左右分组，其他图形
-整幅评分。SMO 默认试加暗点和新方向，smo_expand=False 仅重配亮点。
+整幅评分。自由照明在全瞳方格或参考环带上重分配能量。旧接口兼容扩展和仅调权。
 自定义源全暗时按给定方向等权起步，空列表用默认圆盘。
 OPC 试移边、锤头和角点补偿，SRAF 试加独立平行条和轮廓段。启发式搜索不保证全局最优或满足掩模制造规则。默认只检查
 标称工况，opt_df (nm)、opt_de (相对剂量半幅，0~1 不含1) 可扩展
@@ -18,6 +18,9 @@ import optics
 import resist
 import source
 import mask_rules
+import assist_rules
+import segment_opc
+import illumination_solve as illum
 from fractions import Fraction
 
 
@@ -291,7 +294,18 @@ def run(c, mask, progress, cancel):
         if not np.array_equal(main,goal) or not mask_rules.valid(main,bars,width,gap,bar):
             raise ValueError("输入版图不满足所选的二值掩模宽度或间距要求，请检查版图、缩小倍率及网格采样。")
     expand = bool(rounds and c.get("smo_on") and c.get("smo_expand", True))
-    points, dark = _initial_source(c, expand)
+    # API callers without a search mode retain V1.4 semantics.
+    mode=c.get("smo_mode","legacy")
+    if mode not in ("grid","annulus","legacy","locked"):raise ValueError("未知 SMO 模式")
+    pool=None
+    if rounds and c.get("smo_on") and mode in ("grid","annulus"):
+        pool=illum.basis(mode)
+        points=illum.start(c,pool)
+        report(0.,f"自由照明 · {len(pool)} 个可用方向 · 起始正权 {len(points)} 个")
+    else:
+        expand=expand and mode=="legacy"
+        points,dark=_initial_source(c,expand)
+    initial=points.tolist()
     kwargs = {"cancel": cancel} if "cancel" in inspect.signature(optics.Optics).parameters else {}
     cfg = dict(c, stochastic_on=False)
 
@@ -345,6 +359,7 @@ def run(c, mask, progress, cancel):
     history = [dict(round=0, stage="原始", **current)]
     report(.04, "原始 · " + summary(current))
     total = rounds*len(stages)
+    early=None
     unchanged = 0
     for step in range(total):
         i, j = divmod(step, len(stages))
@@ -357,6 +372,10 @@ def run(c, mask, progress, cancel):
         def proposals():
             if name == "光源":
                 combined = np.maximum(main, bars)
+                if pool is not None:
+                    def info(t):report(.05+.94*step/total,label+" · "+t)
+                    yield from illum.proposals(cfg,pool,points,combined,goal,roi,make,focuses,doses,check,info)
+                    return
                 for p in _source_trial(points, combined, residual, make, focus, check):
                     yield "调权", p
                 if expand and residual.any() and np.ptp(combined):
@@ -364,18 +383,22 @@ def run(c, mask, progress, cancel):
                         yield "扩展光源", p
             elif name == "边缘":
                 if constrained:
+                    if rule=="regular":
+                        yield from segment_opc.proposals(main,goal,residual,roi,px,scale,width,gap,bar,bars)
                     yield from mask_rules.structured(main,goal,residual,roi,px,scale,rule,width,gap,bar,bars)
                     return
                 for a in _edge_trials(main, residual, px, scale):
                     yield "移边", a
                 yield from _end_trials(main, goal, residual, px, scale)
             else:
+                if constrained:
+                    yield from assist_rules.proposals(main,goal,bars,residual,roi,px,scale,i,width,gap,bar)
                 for b in _assist_trials(main, goal, bars, residual, px, scale, i, bar if constrained else 1):
                     if constrained:b=mask_rules.straight_bars(b,bars,roi,bar,gap,main,width)
                     yield "辅助条", b
 
         best = None
-        tested = rejected = 0
+        tested = rejected = unsafe = dominated = 0
         seen=set()
         for kind, trial in proposals():
             check()
@@ -409,28 +432,39 @@ def run(c, mask, progress, cancel):
             report(.05+.94*fraction, f"{label} · 候选 {tested}（{kind}）")
             candidate = evaluate(a, p, b)
             if candidate is None:
+                unsafe+=1
                 continue
             score, err = candidate
             keys = ("error_nm2", "worst_nm2", "full_error_nm2", "full_worst_nm2")
             if score["loss"] < current["loss"]-1e-12 and all(score[k] <= current[k] for k in keys):
                 if best is None or score["loss"] < best[0]["loss"]:
                     best = score, err, a, p, b, kind
+            else:
+                dominated+=1
         method = ""
         if best is not None:
             current, residual, main, points, bars, method = best
             changed = True
+        added=int(np.count_nonzero((main>=.5)&~goal))
+        removed=int(np.count_nonzero((main<.5)&goal))
         history.append(dict(round=i+1, stage=name, accepted=bool(best), method=method,
-                            tested=tested, rejected_geometry=rejected, **current))
+                            tested=tested, rejected_geometry=rejected, rejected_print=unsafe,
+                            no_gain=dominated, active_directions=len(points), added_nm2=added*area,
+                            removed_nm2=removed*area, sraf_nm2=int(bars.sum())*area, **current))
         decision = f"采纳{method}" if best else "保留原方案"
         report(.05+.94*(step+.98)/total,
-               f"{label} · 几何排除 {rejected} 个，测试 {tested} 个，{decision} · {summary(current)}")
+               f"{label} · 测试 {tested} 个，规则复核排除 {rejected} 个，辅助区超限 {unsafe} 个，无净改善 {dominated} 个，{decision} · {summary(current)}")
         if j == len(stages)-1:
             unchanged = 0 if changed else unchanged+1
             # 辅助条位置按奇偶轮交替，两个偏移都试过才能判定停滞。
             if unchanged >= (2 if "辅助图形" in stages else 1):
                 if i+1 < rounds:
-                    report(.99, f"连续 {unchanged} 轮无改善，提前结束")
+                    early=f"连续 {unchanged} 轮无改善，提前结束"
                 break
+    if stages:
+        report(.992,f"主图增加 {np.count_nonzero((main>=.5)&~goal)*area:g} nm²，移除 {np.count_nonzero((main<.5)&goal)*area:g} nm²，辅助条 {bars.sum()*area:g} nm² · 正权方向 {len(points)} 个")
+    if early:report(.997,early)
     report(1., "优化完成")
     return dict(mask=np.maximum(main, bars), source_points=points.tolist(), history=history,
+                initial_source_points=initial, source_basis=None if pool is None else pool.tolist(),
                 sraf=bars, before=history[0], after=history[-1])

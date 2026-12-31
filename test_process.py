@@ -198,7 +198,8 @@ class ProcessTest(unittest.TestCase):
 
     def test_custom_off_center_optimum(self):
         # 目标边缘在 ±8 nm，14 nm 剖面在该处的单位剂量响应为 0.375。
-        r = self.simulate([self.profile(14)], pattern="custom", dose_mode="auto",
+        field = self.profile(14) * self.mask.any(axis=1)[:, None]
+        r = self.simulate([field], pattern="custom", dose_mode="auto",
                           dose=32, tolerance=1e-12)
         self.assertAlmostEqual(r["dose"][r["best"][1]], 20/.375, places=9)
         self.assertLess(r["epe"][r["best"]], 1e-11)
@@ -262,7 +263,7 @@ class ProcessTest(unittest.TestCase):
     def test_custom_target_and_dot(self):
         c = dict(self.c, pattern="custom", dose_mode="auto", cd=30, tolerance=.02)
         with patch("process.Optics") as engine:
-            engine.return_value.image.return_value = self.profile(16)
+            engine.return_value.image.return_value = self.profile(16) * self.mask.any(axis=1)[:, None]
             # OPC 后的掩模用于成像，计量依旧使用原始 16 nm 目标。
             r = process.run(c, np.roll(self.mask, 5, axis=1), target_mask=self.mask)
         self.assertAlmostEqual(r["cd"][r["best"]], 16., places=5)
@@ -273,6 +274,94 @@ class ProcessTest(unittest.TestCase):
         v = process.evaluate(dot, m, 40, m)[1]
         self.assertTrue(v["passed"])
         self.assertTrue(np.isnan(v["ler"]) and np.isnan(v["lwr"]))
+
+    def test_custom_full_field_through_optics(self):
+        # 原目标外多出一整块。中心弦仍在 2 nm 容差内。
+        c = dict(n=256, size=256, pattern="custom", cd=20, tolerance=.1,
+                 source="point", polarization="scalar", mask3d_on=False,
+                 flare_on=False, oob_on=False, jitter_on=False, apo_on=False,
+                 resist_on=False, threshold=10, dose=40, focus_span=0)
+        goal = np.zeros((256, 256))
+        goal[108:148, 108:148] = 1
+        mask = goal.copy()
+        mask[30:70, 30:70] = 1
+        r = process.run(c, mask, target_mask=goal)
+        dev, v, groups = process.evaluate(c, r["images"][0], 40, goal)
+        self.assertEqual(dev["binary"][30:70, 30:70].sum(), 1374)
+        self.assertLess(max(groups[k]["epe"] for k in ("H", "V")), 2)
+        self.assertGreater(v["epe"], 80)
+        self.assertTrue(r["found"] and v["valid"])
+        self.assertFalse(v["passed"] or r["passed"].any())
+        self.assertEqual(r["epe"][0, 0], v["epe"])
+        self.assertIsNone(r["limits"])
+
+    def test_custom_limits_and_auto_overprint(self):
+        # 线端外多印 24 nm，不能用正确的主体 CD 掩盖。
+        r = self.simulate([self.profile(16)], pattern="custom", dose=40)
+        self.assertEqual(r["epe"][0, 0], 24)
+        self.assertFalse(r["passed"].any())
+        field = np.roll(self.mask, 1, axis=0)
+        for tol, limit, ok in [(.1, 0, True), (.1, 1, True), (.1, .9, False),
+                               (.05, 0, False), (.05, 2, False)]:
+            r = self.simulate([field], pattern="custom", dose=40, tolerance=tol,
+                              epe_limit=limit)
+            self.assertEqual(r["passed"][0, 0], ok)
+        # 标称剂量恰好会印出远处副峰，略降剂量可避免。
+        field = self.mask.copy()
+        field[5:10, 5:10] = .5
+        r = self.simulate([field], pattern="custom", dose_mode="auto", dose=40)
+        self.assertTrue(r["passed"][r["best"]])
+        self.assertLess(r["dose"][r["best"][1]], 40)
+
+    def test_epe_limit_direction_and_boundary(self):
+        field = self.profile(16, 4)
+        for limit, ok in [(0, True), (4, True), (np.nextafter(4., 0.), False)]:
+            c = dict(self.c, epe_limit=limit)
+            v = process.evaluate(c, field, 40, self.mask)[1]
+            self.assertEqual(v["cd"], 16)
+            self.assertEqual(v["epe"], 4)
+            self.assertEqual(v["passed"], ok)
+            self.assertEqual(v["error"] <= .1, ok)
+        h = dict(valid=True, cd=16, epe=1)
+        for epe in (5, np.nan):
+            with patch.object(resist, "measure", return_value=dict(H=h, V=dict(h, epe=epe))):
+                c = dict(self.c, pattern="HV", epe_limit=4)
+                self.assertTrue(process.metrics(dict(c, target="H"), None, None)[0]["passed"])
+                self.assertFalse(process.metrics(c, None, None)[0]["passed"])
+
+    def test_epe_disabled_compatibility_and_all_failed(self):
+        images = [self.profile(16, 5)] * 3
+        options = dict(focus_span=20, focus_steps=3, dose_mode="auto")
+        legacy = self.simulate(images, **options)
+        disabled = self.simulate(images, epe_limit=0, **options)
+        limited = self.simulate(images, epe_limit=4, **options)
+        self.assertEqual(set(legacy), set(limited))
+        for key in legacy:
+            np.testing.assert_equal(legacy[key], disabled[key], err_msg=key)
+        self.assertTrue(legacy["passed"][legacy["best"]])
+        self.assertTrue(limited["found"])
+        self.assertFalse(limited["passed"].any())
+        self.assertIsNone(limited["limits_interp"])
+        self.assertEqual(limited["dof"], 0)
+        self.assertEqual(limited["dof_interp"], 0)
+
+    def test_epe_window_and_auto(self):
+        r = self.simulate([self.profile(16, s) for s in (6, 2, 6)],
+                          focus_span=20, focus_steps=3, dose_mode="range",
+                          dose_min=39, dose_max=41, dose_steps=3, epe_limit=4)
+        self.assertEqual(r["best"], (1, 1))
+        self.assertEqual(r["limits"], (0., 0.))
+        np.testing.assert_allclose(r["limits_interp"], [-10, 10])
+        # 局部窄颈使最优平均 CD 对应的 EPE 超限。可行剂量区间很窄。
+        field = self.profile(16)
+        field[64] = self.profile(12)[64]
+        opts = dict(dose_mode="auto", dose=40, tolerance=.15)
+        original = self.simulate([field], **opts)
+        self.assertGreater(original["epe"][original["best"]], 1.9)
+        r = self.simulate([field], epe_limit=1.00001, **opts)
+        self.assertTrue(r["passed"][r["best"]])
+        self.assertAlmostEqual(r["epe"][r["best"]], 1.)
+        self.assertAlmostEqual(r["dose"][r["best"][1]], 20/.375)
 
     def test_dof_interp_two_crossings(self):
         # CD 容差 2 nm。左侧在 -16 与 -6 的中点，右侧在 14 到 24 的 1/3 处。
@@ -372,7 +461,8 @@ class ProcessTest(unittest.TestCase):
         for opts in (dict(n=2048, focus_steps=200, focus_span=10),
                      dict(dose_mode="range", dose_max=25), dict(dose_mode="unknown"),
                      dict(dose_mode="auto", dose_steps=0), dict(focus_span=-1),
-                     dict(tolerance=np.inf), dict(cd=0), dict(target="X"), dict(dose=-1)):
+                     dict(tolerance=np.inf), dict(cd=0), dict(target="X"), dict(dose=-1),
+                     dict(epe_limit=-1), dict(epe_limit=np.nan), dict(epe_limit=np.inf)):
             with self.subTest(**opts), self.assertRaises(ValueError):
                 process.run(dict(self.c, **opts), self.mask)
 

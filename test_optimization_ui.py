@@ -8,10 +8,12 @@ import numpy as np
 from PySide6.QtCore import QPoint, QSize, Qt
 from PySide6.QtGui import QFontDatabase
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QTableWidget
 
 import optimization_ui as ui
 import resist
+import source
+import pupil_view
 
 
 class ComparisonTests(unittest.TestCase):
@@ -67,6 +69,52 @@ class ComparisonTests(unittest.TestCase):
         self.assertIn("75.000%", p.legends[3].text())
         self.assertIn("权重变化最大", p.tiles[3][0].toolTip())
 
+    def test_solver_start_sparse_basis_and_common_colors(self):
+        points = source.facets()
+        basis = points[:, :2].tolist()
+        self.result.update(initial_source_points=points.tolist(), source_basis=basis,
+                           source_points=points[[0, 90]].tolist())
+        self.show_result()
+        _, (before, after), legend, detail = self.panel.pairs["source"]
+        self.assertIn("点亮 253 → 2", legend)
+        self.assertIn("0.395% → 50.000%", legend)
+        self.assertIn("0.2–0.9", detail)
+        self.assertEqual(before.size(), after.size())
+        for i in (0, 1, 90):
+            x, y = basis[i]
+            pos = round(384+318*x), round(384-318*y)
+            self.assertEqual(before.pixelColor(*pos), pupil_view.color(2/253))
+            self.assertEqual(after.pixelColor(*pos), pupil_view.color(int(i != 1)))
+        self.assertEqual(self.result["initial_source_points"][0][2], 1.)
+
+    def test_legacy_coordinates_and_equal_diameters(self):
+        self.result["source_points"] = [[.31, .43, 1], [.31, -.43, 2], [.31, -.43, 1]]
+        self.show_result()
+        _, (_, image), legend, detail = self.panel.pairs["source"]
+        self.assertIn("点亮 1 → 2", legend)
+        self.assertNotIn("候选", detail)
+        for y, weight in ((.43, .25), (-.43, .75)):
+            row = round(384-318*y)
+            for dx in (0, 10):
+                self.assertEqual(image.pixelColor(round(384+318*.31)+dx, row), pupil_view.color(weight))
+            self.assertEqual(image.pixelColor(500, row).name(), "#0a2032")
+
+    def test_assist_area_is_separate_from_main_changes(self):
+        bars = np.zeros_like(self.goal, dtype=bool)
+        bars[:2, :3] = True
+        bars.setflags(write=False)
+        self.result["sraf"] = bars
+        self.show_result()
+        _, (before, after), legend, _ = self.panel.pairs["mask"]
+        self.assertEqual(before.pixelIndex(1, 127), 0)
+        self.assertEqual(after.pixelIndex(1, 127), 6)
+        self.assertEqual(after.pixelIndex(80, 117), 4)
+        for label in ("主图新增 80 nm²", "主图移除 128 nm²", "辅助条 24 nm²"):
+            self.assertIn(label, legend)
+        self.result["sraf"] = bars[:-1]
+        with self.assertRaisesRegex(ValueError, "辅助条"):
+            self.show_result()
+
     def test_original_target_and_area(self):
         # 每像素 4 nm²。优化后掩模有变，但显影精确还原原始目标。
         for target, over in (("H", 24), ("V", 80), ("both", 104)):
@@ -103,6 +151,66 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(len(p.curve.history), 1)
         self.assertFalse(p.grab().isNull())
         self.assertIn("保持不变", p.tiles[3][1].toolTip())
+
+    def open_details(self):
+        self.panel.details.click()
+        self.app.processEvents()
+        dialog = self.panel.dialog
+        self.assertTrue(dialog.isVisible())
+        return dialog.findChild(QTableWidget), " ".join(w.text() for w in dialog.findChildren(QLabel))
+
+    def test_details_decisions_and_step_deltas(self):
+        self.c.update(smo_on=False, opc_on=True, sraf_on=True)
+        history = [
+            dict(round=0, stage="原始", error_nm2=100),
+            dict(round=1, stage="边缘", accepted=True, method="移边", tested=5,
+                 error_nm2=92, added_nm2=8, removed_nm2=4, sraf_nm2=0, sraf_peak=0),
+            dict(round=1, stage="辅助图形", accepted=False, method="", tested=8,
+                 rejected_geometry=2, rejected_print=3, no_gain=5, error_nm2=92,
+                 sraf_nm2=12, sraf_peak=.72, active_directions=253),
+            dict(round=2, stage="边缘", accepted=False, tested=0, rejected_geometry=0),
+        ]
+        self.result.update(history=history)
+        self.show_result()
+        history[1]["method"] = "已修改"
+        table, labels = self.open_details()
+        self.assertIn("未启用阶段　光源", labels)
+        self.assertEqual(table.rowCount(), 4)
+        self.assertEqual(table.editTriggers(), QTableWidget.NoEditTriggers)
+        def row(i):
+            return {table.horizontalHeaderItem(j).text().replace("\n", ""): table.item(i, j).text()
+                    for j in range(table.columnCount())}
+        self.assertEqual(row(0)["决策与原因"], "基准")
+        self.assertEqual(row(0)["较上步变化"], "—")
+        for key, expected in {"方法": "移边", "较上步变化": "-8", "主图新增": "8",
+                              "主图移除": "4", "辅助区峰比": "—"}.items():
+            self.assertEqual(row(1)[key], expected)
+        for key, expected in {"测试数": "8", "规则排除": "2", "辅助区超限": "3", "无收益": "5",
+                              "名义错印": "92", "较上步变化": "0", "光源正权点": "253",
+                              "辅助面积": "12", "辅助区峰比": "0.72"}.items():
+            self.assertEqual(row(2)[key], expected)
+        for reason in ("未采纳", "规则排除", "辅助区超限", "无收益"):
+            self.assertIn(reason, row(2)["决策与原因"])
+        self.assertIn("无候选进入测试", row(3)["决策与原因"])
+
+    def test_details_missing_history_and_legacy_values(self):
+        self.show_result()
+        table, labels = self.open_details()
+        self.assertIsNone(table)
+        self.assertIn("暂无逐轮记录", labels)
+        self.result.update(history=[dict(round=0, stage="原始", error_nm2=0)])
+        self.show_result()
+        self.assertIsNone(self.panel.dialog)
+        self.assertIn("仅有原始记录", self.open_details()[1])
+        self.result["history"].extend([dict(accepted=False, error_nm2=2, method=None),
+                                       dict(error_nm2=None, loss=float("nan")), dict(error_nm2=5)])
+        self.show_result()
+        table, labels = self.open_details()
+        self.assertNotIn("未启用阶段", labels)
+        self.assertIn("原因未记录", table.item(1, 2).text())
+        self.assertEqual(table.item(1, 3).text(), "—")
+        delta = next(j for j in range(table.columnCount()) if "变化" in table.horizontalHeaderItem(j).text())
+        self.assertEqual([table.item(i, delta).text() for i in range(4)], ["—", "+2", "—", "—"])
 
     def test_optimizer_records_and_displayed_print_are_distinct(self):
         self.result.update(before=dict(error_nm2=160), after=dict(error_nm2=4))

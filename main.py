@@ -70,25 +70,31 @@ def dump(obj):
     return json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False,default=lambda a:a.tolist())
 def calculate(c,kind,notify,stop):
     started=time.perf_counter()
-    goal=layout.raster(c)
-    if not np.any(goal):raise ValueError('空版图。请先在 CAD 中绘制，或选择标准图案。')
-    actual=goal
-    opt=None
+    actual=layout.raster(c)
     cfg=copy.deepcopy(c)
+    goal,bars=layout.reference(c,actual)
+    if c.get('mask_reference'):
+        if kind=='opt':
+            raise ValueError('当前是固定目标复测。请用曝光成像复算，或先选择「改用当前图为目标」再优化。')
+        cfg['pattern']=c['mask_reference']['pattern']
+        notify(0.,'按原设计计量 · 使用回编后的实际掩模')
+    if not np.any(actual):raise ValueError('实际掩模没有反射区域。')
+    if not np.any(goal):raise ValueError('空版图。请先在 CAD 中绘制，或选择标准图案。')
+    opt=None
     if kind=='opt':
         if not any(c[k] for k in ('smo_on','opc_on','sraf_on')):raise ValueError('请在联合优化中至少选中一个算法。')
         opt=optimize.run(c,goal,lambda f,t:notify(.68*f,t),stop)
-        actual=opt['mask']
+        actual=opt['mask'];bars=opt['sraf']
         cfg.update(source='custom',source_points=opt['source_points'])
         if stop():raise InterruptedError()
-        opt['baseline']=optics.Optics(c,goal,cancel=stop).image(c['focus'])
+        opt['baseline']=optics.Optics(dict(c,source='custom',source_points=opt['initial_source_points']),goal,cancel=stop).image(c['focus'])
         opt['after_image']=optics.Optics(cfg,actual,cancel=stop).image(c['focus'])
     if kind=='single':
         cfg.update(focus_span=0.,focus_steps=1,dose_mode='fixed')
     offset=.68 if opt is not None else 0
-    result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal)
+    result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal,assist_mask=bars)
     if stop():raise InterruptedError()
-    return dict(original=c,c=cfg,result=result,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
+    return dict(original=c,c=cfg,result=result,sraf=bars,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
 
 class Worker(C.QThread):
     tick=C.Signal(float,str)
@@ -126,6 +132,14 @@ class Settings(W.QScrollArea):
             v.addWidget(fold)
             panel=W.QWidget();form=W.QFormLayout(panel);form.setContentsMargins(4,1,4,3);form.setVerticalSpacing(5)
             form.setFieldGrowthPolicy(W.QFormLayout.AllNonFixedFieldsGrow)
+            if j==6:
+                presets=W.QHBoxLayout()
+                for text,old,desc in [('V1.0 对照',True,'原模式扩展 + 自由探索，不检查掩模尺寸。'),
+                                      ('默认规则',False,'全瞳均匀起步 + 规则锤头。')]:
+                    b=button(text,lambda use_old=old:self.optimization_preset(use_old))
+                    b.setToolTip(desc+'保留版图、剂量、焦面、轮数、算法开关与尺寸输入。')
+                    presets.addWidget(b)
+                form.addRow(presets)
             for key,desc,d,*p in fields:
                 if isinstance(d,bool):
                     w=W.QCheckBox(desc);w.toggled.connect(self.touch)
@@ -147,6 +161,18 @@ class Settings(W.QScrollArea):
                         w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
                     w.setMinimumWidth(110);form.addRow(desc,w)
                 self.items[key]=w;w.setObjectName(key)
+                if key=='smo_steps':
+                    self.smo_hint=label('','muted');self.smo_hint.setWordWrap(True)
+                    self.smo_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    form.addRow(self.smo_hint)
+                if key=='opt_de':
+                    check=W.QHBoxLayout()
+                    for title,span,delta in [('仅标称',0.,0.),('九工况复核',15.,.04)]:
+                        b=button(title,lambda f=span,d=delta:self.load(dict(self.get(),opt_df=f,opt_de=d)))
+                        b.setToolTip('标称点及离焦 ±15 nm、剂量 ±4% 的所有组合。会增加用时。' if span else '仅在指定焦面和剂量优化。运行后仍会复算工艺窗口。')
+                        check.addWidget(b)
+                    form.addRow(check)
+                if key=='epe_limit':w.setToolTip('0 关闭额外的 EPE 限值。自定义图形仍检查全图 EPE。')
                 if key=='mask_min_bar':
                     self.rule_preview=label('','maskRulePreview')
                     self.rule_preview.setWordWrap(True)
@@ -169,6 +195,11 @@ class Settings(W.QScrollArea):
     def touch(self,*args):
         if self.filling:return
         self.sync();self.changed.emit()
+    def optimization_preset(self,legacy):
+        c=self.get()
+        c.update(smo_mode='legacy' if legacy else 'grid',smo_expand=True,
+                 mask_rule='free' if legacy else 'regular',smo_seed='preset' if legacy else 'uniform')
+        self.load(c)
     def sync_rules(self,c):
         free=c['mask_rule']=='free'
         # 按输入的十进制值换算，避免整格边界因二进制浮点误差多取一格。
@@ -187,7 +218,16 @@ class Settings(W.QScrollArea):
     def sync(self):
         current=self.get()
         self.sync_rules(current)
-        for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'smo_on':['smo_expand'],'stochastic_on':['seed','absorption']}.items():
+        active=current['smo_on']
+        mode=current['smo_mode']
+        pooled=active and mode in ('grid','annulus')
+        self.items['smo_mode'].setEnabled(active)
+        for k in ('smo_seed','smo_steps'):self.items[k].setEnabled(pooled)
+        hint={'grid':'全瞳 253 点，σ ≤ 1。','annulus':'参考环带 253 点，σ 在 0.20 到 0.90 之间。','locked':'只改变已点亮方向的能量占比。','legacy':'从所选照明出发，试加少量方向。'}[mode]
+        if pooled:hint+=('均匀起步，忽略前面的照明模式。' if current['smo_seed']=='uniform' else '按最近方向映射当前照明，暗点仍可点亮。')
+        self.smo_hint.setText(hint if active else '关闭 SMO，沿用当前照明。')
+        self.items['pattern'].setEnabled(not current.get('mask_reference'))
+        for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'stochastic_on':['seed','absorption']}.items():
             for item in items:self.items[item].setEnabled(current[k])
         for item in ['dose_min','dose_max']:self.items[item].setEnabled(current['dose_mode']=='range')
         self.items['dose_steps'].setEnabled(current['dose_mode']!='fixed')
@@ -208,16 +248,17 @@ class Settings(W.QScrollArea):
         c=dict(self.params)
         for k,w in self.items.items():
             c[k]=w.currentData() if isinstance(w,Combo) else w.isChecked() if isinstance(w,W.QCheckBox) else w.value()
+        c['smo_expand']=c['smo_mode']!='locked'
         return c
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.4');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.5');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         top=W.QFrame();top.setObjectName('bar');bar=line(top,11)
         icon=label('');icon.setPixmap(self.windowIcon().pixmap(32,32));bar.addWidget(icon);bar.addWidget(label('计算光刻工具','brand'))
-        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.4'));bar.addStretch()
+        bar.addSpacing(10);bar.addWidget(label('成像与扫描曝光    /    V1.5'));bar.addStretch()
         for t,f in [('载入配置',self.open),('保存配置',self.save),('导出结果',self.export),('使用说明',self.help)]:
             bar.addWidget(button(t,f))
         outer.addWidget(top)
@@ -245,6 +286,9 @@ class Window(W.QMainWindow):
         self.editables=[]
         for t,f in [('整版导航',lambda:self.editor('reticle')),('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
             btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
+        self.unlock=button('改用当前图为目标',self.unfreeze)
+        self.unlock.setToolTip('解除原目标锁定，把当前辅助图形也作为需要印出的设计。')
+        quick.addWidget(self.unlock);self.editables.append(self.unlock)
         quick.addStretch()
         self.gridlabel=label('','muted');quick.addWidget(self.gridlabel)
         panel.addLayout(quick)
@@ -266,12 +310,15 @@ class Window(W.QMainWindow):
             b.addWidget(label(title))
             slider=W.QSlider(Qt.Horizontal);slider.valueChanged.connect(self.draw);self.sliders.append(slider)
             b.addWidget(slider,1)
-        b.addWidget(button('返回最优点',self.best));b.addWidget(button('采用当前点',self.apply_point))
+        self.return_best=button('返回最优点',self.best);b.addWidget(self.return_best);b.addWidget(button('采用当前点',self.apply_point))
         self.browse.setEnabled(False);panel.addWidget(self.browse)
         tools=W.QHBoxLayout();panel.addLayout(tools)
         for t,cb in [('衍射级次',self.orders),('光子统计',self.stats),('收敛检查',lambda:self.editor('fidelity')),('编辑优化版图',self.edit_result)]:
             btn=button(t,cb);tools.addWidget(btn);self.editables.append(btn)
-        self.use=btn;btn.setEnabled(False);tools.addStretch()
+        self.use=btn;btn.setEnabled(False)
+        self.light_only=button('只采用优化光源',self.adopt_source)
+        self.light_only.setToolTip('保留当前版图与计量目标，把优化后的照明用于曝光。')
+        tools.addWidget(self.light_only);tools.addStretch()
         self.opt=button('运行联合优化',lambda:self.start('opt'),'primary')
         run=W.QFrame();run.setObjectName('panel');runrow=line(run,8)
         v=W.QVBoxLayout();self.status=label('就绪');self.status.setWordWrap(True);v.addWidget(self.status)
@@ -284,9 +331,13 @@ class Window(W.QMainWindow):
         self.empty=label('','caption');self.empty.setAlignment(Qt.AlignCenter);self.empty.setWordWrap(True)
         panel.insertWidget(panel.indexOf(self.tabs),self.empty,1)
         self.stats_box=stats
+        self.tabs.currentChanged.connect(self.comparison_mode)
         self.nav.currentChanged.connect(self.switch)
         self.scanTabs.currentChanged.connect(self.sync_scan)
         self.switch(0);self.mark()
+    def comparison_mode(self,index):
+        for w in (self.browse,self.stats_box,self.summary):
+            w.setVisible(index!=2 and self.record is not None)
     def diagnose(self):
         W.QMessageBox.information(self,'采样与资源检查','\n\n'.join(sampling.diagnostics(self.settings.get())) or '当前配置未发现明显的采样风险。仍需进行收敛检查。')
     def log(self,t):
@@ -332,7 +383,7 @@ class Window(W.QMainWindow):
             self.sync_scan(1);self.pages.setCurrentIndex(1)
             return
         self.pages.setCurrentIndex(0)
-        for w in (self.opt,self.use,self.settings.sections[6][0]):w.setVisible(i==1)
+        for w in (self.opt,self.use,self.light_only,self.settings.sections[6][0]):w.setVisible(i==1)
         self.settings.sections[6][0].setChecked(i==1)
         self.settings.verticalScrollBar().setValue(0)
         for w in (self.once,self.run):w.setVisible(i==0)
@@ -341,7 +392,7 @@ class Window(W.QMainWindow):
         self.display(bool(self.record));self.enable(True)
         if self.record:
             self.present(self.record)
-            pos,tab=self.positions[i];self.pick(*pos);self.tabs.setCurrentIndex(tab)
+            pos,tab=self.positions[i];self.pick(*pos);self.tabs.setCurrentIndex(tab);self.comparison_mode(tab)
             if old:
                 self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
         else:
@@ -353,10 +404,14 @@ class Window(W.QMainWindow):
     def mark(self):
         for k,(rec,_) in self.results.items():self.results[k]=(rec,True)
         c=self.settings.get()
+        self.unlock.setVisible(bool(c.get('mask_reference')))
         self.gridlabel.setText(f"{c['n']}²   ·   {c['size']/c['n']:.3g} nm/px")
         if self.plan and self.mode!=2:self.plan.changed()
         if self.record is not None:
             self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
+    def unfreeze(self):
+        c=self.settings.get();c.pop('mask_reference',None)
+        self.settings.load(c)
     def example(self):self.settings.load(config.defaults());self.reset_scan()
     def ideal(self):
         c=self.settings.get()
@@ -373,7 +428,8 @@ class Window(W.QMainWindow):
         if f:
             try:
                 if Path(f).stat().st_size>256*1024**2:raise ValueError('配置超过 256 MB，请分开导入数据')
-                self.settings.load(json.loads(Path(f).read_text('utf-8-sig')))
+                from project_io import load_config
+                self.settings.load(load_config(Path(f),self.settings.get()))
                 self.reset_scan()
             except Exception as e:self.error(e)
     def reset_scan(self):
@@ -392,13 +448,22 @@ class Window(W.QMainWindow):
         try:
             obj=importlib.import_module(module)
             out=obj.edit(self,copy.deepcopy(config_in or self.settings.get()))
-            if isinstance(out,dict):self.settings.load(out)
+            if isinstance(out,dict):
+                self.settings.load(out)
+                return True
         except Exception:self.error(traceback.format_exc())
+    def adopt_source(self):
+        if not self.record or not self.record['opt']:return
+        c=self.settings.get()
+        c.update(source='custom',source_points=copy.deepcopy(self.record['opt']['source_points']))
+        self.settings.load(c);self.nav.setCurrentIndex(0)
+        self.status.setText('已采用优化光源，保留当前版图。请运行曝光复核。')
     def edit_result(self):
         r=self.record
         if r is None or not r['opt']:return
-        c=dict(r['c'],layout={'ink':layout.pack_ink(r['mask']>=.5,r['c']['size'])},pattern='custom')
-        self.editor('cad_ui',c)
+        if self.editor('cad_ui',layout.replay(r)):
+            self.nav.setCurrentIndex(0)
+            self.status.setText('已锁定原目标。单点曝光或扫焦只复算成像与显影。')
     def stats(self):
         if not self.record:return self.error('请先运行一次曝光。')
         import metrology_ui
@@ -417,7 +482,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('模型与计量','HANDBOOK.md'),('参考资料','references.md')]:
+        for name,file in [('使用说明','README.md'),('模型与计量','HANDBOOK.md'),('桌面与网页对照','AUDIT.md'),('参考资料','references.md')]:
             view=W.QTextBrowser();view.setOpenExternalLinks(True);view.document().setDocumentMargin(22)
             view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
         dlg.exec();dlg.deleteLater()
@@ -426,15 +491,25 @@ class Window(W.QMainWindow):
         self.nav.setEnabled(on);self.stop.setEnabled(not on)
         self.browse.setEnabled(on and self.record is not None)
         self.use.setEnabled(bool(on and self.record and self.record['opt']))
+        self.light_only.setEnabled(self.use.isEnabled())
     def start(self,kind):
         if self.worker:return
         try:c=config.validate(self.settings.get())
         except Exception as e:return self.error(e)
         self.log_start=self.logs.document().blockCount()
         self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
-        self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {c['source']}")
+        source_desc='独立候选池' if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus') else c['source']
+        self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {source_desc}")
         self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
-        for note in sampling.diagnostics(c):self.log(note)
+        diag=c
+        if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus'):
+            import illumination_solve as illum
+            self.log(self.settings.smo_hint.text())
+            try:
+                points=illum.start(c,illum.basis(c['smo_mode']))
+                diag=dict(c,source='custom',source_points=points.tolist())
+            except ValueError as e:return self.error(e)
+        for note in sampling.diagnostics(diag):self.log(note)
         self.enable(False);self.progress.setValue(0);self.status.setText('准备曝光计算…')
         w=self.worker=Worker(c,kind,self)
         w.tick.connect(self.progress_update);w.finished.connect(self.complete);w.start()
@@ -468,8 +543,11 @@ class Window(W.QMainWindow):
             self.comparison.set_result(record['original'],record['goal'],opt,base,after,a,b)
             self.tabs.setCurrentIndex(2)
         else:self.tabs.setCurrentIndex(0)
+        self.comparison_mode(self.tabs.currentIndex())
         self.progress.setValue(1000)
-        state='已完成' if r['found'] else '无可测轮廓，请检查阈值或版图'
+        self.return_best.setEnabled(bool(r['found']))
+        self.return_best.setText('返回最优点' if r['passed'].any() else '返回候选点')
+        state=('已完成' if r['passed'].any() else '已完成，未找到合格工况') if r['found'] else '无可测轮廓，请检查阈值或版图'
         self.status.setText(f"{state}   ·   {record['seconds']:.2f} s    |    {len(r['focus'])} 焦面 × {len(r['dose'])} 剂量")
         self.enable(True)
     def pick(self,i,j):
@@ -484,6 +562,8 @@ class Window(W.QMainWindow):
         self.current_img=im=r['images'][i];self.current_dose=d=float(r['dose'][j]);self.current_focus=f=float(r['focus'][i])
         dev,v,by=process.evaluate(c,im,d,rec['goal'],stochastic=c['stochastic_on'])
         self.dev=dev
+        peak=r.get('sraf_peak')
+        if peak is not None and peak[i,j]>.9:v['passed']=False
         self.view.update_data(c,rec['mask'],rec['goal'],im,dev,by)
         def num(x):return f'{x:.3f}' if x is not None and np.isfinite(x) else '—'
         dof=('≥ ' if r['clipped'] else '')+num(r['dof']) if len(r['focus'])>1 and r['limits'] else '—'
@@ -491,8 +571,14 @@ class Window(W.QMainWindow):
         self.values[-1].setStyleSheet('color:'+('#00776e' if v['passed'] else '#ba490c'))
         a,b=r['best']
         msg=(f"最佳采样点   {r['focus'][a]:+.2f} nm   /   {r['dose'][b]:.3f} mJ/cm²" if r['found'] else '无可测点') if rec['kind']!='single' else '单点曝光'
+        if r['found'] and not r['passed'].any():msg=msg.replace('最佳采样点','无合格点，最接近的候选')
         if r.get('limits_interp') and not r['clipped']:
             msg+=f"   ·   插值 DOF ≈ {r['dof_interp']:.2f} nm"
+        if peak is not None:msg+=f'   ·   辅助区峰值 / 阈值 {peak[i,j]:.1%}（限 90%）'
+        epe_limit=c.get('epe_limit',0)
+        if c['pattern']=='custom':epe_limit=min(epe_limit or float('inf'),c['cd']*c['tolerance'])
+        if epe_limit:msg+=f"   ·   EPE ≤ {epe_limit:g} nm"
+        if c.get('mask_reference'):msg+='   ·   固定原目标'
         self.summary.setText(msg+'    ·    '+('单次随机显示，窗口按无噪声计算' if c['stochastic_on'] else 'DOF 取最佳剂量下的连续合格区间')+'    ·    '+('自绘按 EPE 判定' if c['pattern']=='custom' else f"CD 公差 ±{100*c['tolerance']:.1f}%"))
     def closeEvent(self,event):
         if self.scan_busy():
@@ -512,18 +598,24 @@ class Window(W.QMainWindow):
             import hashlib
             (p/'run.log').write_text(a.get('log',''),'utf8')
             fingerprint=hashlib.sha256(dump(a['original']).encode()).hexdigest()
-            (p/'summary.json').write_text(dump(dict(version='1.4',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
+            (p/'summary.json').write_text(dump(dict(version='1.5',mode=a['kind'],settings_sha256=fingerprint,seconds=a['seconds'],selected_focus_nm=self.current_focus,selected_dose=self.current_dose,best_indices=[int(x) for x in r['best']] if r['found'] else None,limits_nm=r['limits'],interpolated_nm=r.get('limits_interp'),clipped=bool(r['clipped']))),'utf8')
             (p/'settings.json').write_text(dump(a['original']),'utf8')
-            (p/'exposure.json').write_text(dump(a['c']),'utf8')
-            np.savez_compressed(p/'arrays.npz',mask=a['mask'],goal=a['goal'],images=r['images'],focus_nm=r['focus'],dose=r['dose'],selected_nm=self.current_focus,selected_dose=self.current_dose,**self.dev)
+            exposure=layout.replay(a) if a['opt'] else dict(a['c'])
+            if exposure.get('mask_reference'):exposure['pattern']='custom'
+            (p/'exposure.json').write_text(dump(exposure),'utf8')
+            np.savez_compressed(p/'arrays.npz',mask=a['mask'],goal=a['goal'],sraf=a['sraf'],images=r['images'],focus_nm=r['focus'],dose=r['dose'],selected_nm=self.current_focus,selected_dose=self.current_dose,**self.dev)
             with (p/'window.csv').open('w',newline='',encoding='utf-8-sig') as file:
                 writer=csv.writer(file);names=('cd','ler','lwr','epe','passed')
-                writer.writerow(['focus_nm','dose_mJ_cm2',*names,'best'])
+                writer.writerow(['focus_nm','dose_mJ_cm2',*names,'best','sraf_peak_ratio'])
                 for i,f in enumerate(r['focus']):
-                    for j,d in enumerate(r['dose']):writer.writerow([f,d,*[r[k][i,j] for k in names],(i,j)==r['best']])
+                    for j,d in enumerate(r['dose']):writer.writerow([f,d,*[r[k][i,j] for k in names],(i,j)==r['best'],r['sraf_peak'][i,j] if 'sraf_peak' in r else ''])
             if a['opt']:
+                with (p/'illumination.csv').open('w',newline='',encoding='utf-8-sig') as file:
+                    table=csv.writer(file);table.writerow(['stage','sigma_x','sigma_y','weight'])
+                    for k in ('initial_source_points','source_points'):
+                        table.writerows([k,*row] for row in a['opt'][k])
                 (p/'optimization.json').write_text(dump(a['opt']['history']),'utf8')
-                (p/'optimized_layout.json').write_text(dump(dict(a['c'],pattern='custom',layout={'ink':layout.pack_ink(a['mask']>.5,a['c']['size'])})),'utf8')
+                (p/'optimized_layout.json').write_text(dump(exposure),'utf8')
             self.grab().save(str(p/'overview.png'));self.status.setText('结果已保存到 '+str(p))
         except Exception as e:self.error(e)
 

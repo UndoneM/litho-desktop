@@ -86,6 +86,76 @@ class Window(unittest.TestCase):
             np.savetxt(path, p, delimiter=",", header="x,y,w", comments="")
             np.testing.assert_array_equal(source.read_csv(path), p)
 
+    def test_editor_pupil_reference_and_normalization(self):
+        import pupil_view
+        from source_ui import Editor
+        points = source.facets()[[2, 55]]
+        points[:, 2] = [3, 9]
+        editor = Editor(None, dict(source="custom", source_points=points.tolist()))
+        self.addCleanup(editor.close)
+        self.assertIn("复眼参考 253", editor.status.text())
+        self.assertIn("75.000%", editor.status.text())
+        np.testing.assert_array_equal(editor.points, points)
+        expected = pupil_view.pupil(source.samples(editor.config()), .75, source.facets()[:, :2])
+        self.assertEqual(editor.canvas.image, expected)
+        editor.replace(np.array([[.13, -.15, 1.]]))
+        self.assertNotIn("复眼", editor.status.text())
+        editor.clear()
+        self.assertFalse(editor.ok.isEnabled())
+        self.assertFalse(editor.canvas.image.isNull())
+
+    def test_grid_subset_and_center(self):
+        import illumination_solve
+        import pupil_view
+        from source_ui import Editor
+        xy = illumination_solve.basis("grid")
+        weights = np.zeros(len(xy))
+        weights[[0, 126, 191]] = [2, 1, 3]
+        points = illumination_solve.rows(xy, weights)
+        editor = Editor(None, dict(source="custom", source_points=points.tolist()))
+        self.addCleanup(editor.close)
+        self.assertIn("全瞳方格 253 点", editor.status.text())
+        self.assertIn("点亮 3 个方向", editor.status.text())
+        self.assertNotIn("0.2–0.9", editor.status.text())
+        np.testing.assert_array_equal(editor.points, points)
+        for (x, y), w in zip(xy, weights):
+            pos = round(384+318*x), round(384-318*y)
+            self.assertEqual(editor.canvas.image.pixelColor(*pos), pupil_view.color(w/3))
+        editor.replace(np.array([[0., 0., 1.]]))
+        self.assertNotIn("方格", editor.status.text())
+        self.assertNotEqual(editor.canvas.image.pixelColor(384, 702), pupil_view.color(0))
+        editor.replace(np.vstack((points, [.123, .4, 1.])))
+        self.assertNotIn("方格", editor.status.text())
+        editor.mode.setCurrentIndex(editor.mode.findData("point"))
+        self.assertNotIn("方格", editor.status.text())
+
+    def test_empty_source_preset_recovery_and_count_limits(self):
+        import config
+        import illumination_solve
+        from source_ui import Editor
+        for empty in ([], [[0, 0, 0]]):
+            editor = Editor(None, dict(source="custom", source_points=empty, source_count=65536))
+            self.addCleanup(editor.close)
+            count = editor.inputs["source_count"]
+            self.assertEqual((count.minimum(), count.maximum()), (1, 4096))
+            self.assertFalse(editor.ok.isEnabled())
+            editor.kind.setCurrentIndex(editor.kind.count()-1)
+            self.assertEqual(editor.kind.currentText(), "全瞳方格 253 点")
+            editor.preset()
+            self.assertTrue(editor.ok.isEnabled())
+            saved = config.validate(editor.config())
+            self.assertEqual(saved["source_count"], 4096)
+            points = source.samples(saved)
+            np.testing.assert_array_equal(points[:, :2], illumination_solve.basis("grid"))
+            np.testing.assert_allclose(points[:, 2], 1/253)
+            editor.undo()
+            self.assertFalse(editor.ok.isEnabled())
+            self.assertEqual(editor.config()["source_points"], empty)
+            editor.kind.setCurrentIndex(0)
+            editor.preset()
+            self.assertTrue(editor.ok.isEnabled())
+            self.assertIn("复眼参考 253", editor.status.text())
+
     def test_dialog(self):
         from source_ui import edit
         from PySide6.QtCore import Qt, QTimer, QPoint

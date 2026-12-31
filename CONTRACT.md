@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.4 · 接口约定
+# 计算光刻工具 V1.5 · 接口约定
 
 ## 共享配置与坐标
 
@@ -22,9 +22,13 @@
 
 ## 光源与掩模优化
 
-「优化配置」的 `mask_rule` 可取 `regular`（规则锤头，默认）、`strict`（严格矩形）或 `free`（自由探索）。前两种模式保留非矩形主图形，`free` 跳过三项尺寸检查。主图形最小线宽 `mask_min_width`、最小间距 `mask_min_gap`、辅助条最小宽度 `mask_min_bar` 均以掩模侧 nm 输入，默认分别为 40、32、20。按 `ceil(d / (mag * (size / n)))` 分别换算为像素数。`size` 及设计 CD 仍使用晶圆侧 nm。保存配置时保留原始尺寸，避免加载后重复折算。详见 [模型手册](HANDBOOK.md)。
+「优化配置」的 `mask_rule` 可取 `regular`（规则锤头，默认）、`strict`（严格矩形）或 `free`（自由探索）。严格矩形保留非矩形主图形，规则锤头可调整局部直边，`free` 跳过三项尺寸检查。主图形最小线宽 `mask_min_width`、最小间距 `mask_min_gap`、辅助条最小宽度 `mask_min_bar` 均以掩模侧 nm 输入，默认分别为 40、32、20。按 `ceil(d / (mag * (size / n)))` 分别换算为像素数。`size` 及设计 CD 仍使用晶圆侧 nm。保存配置时保留原始尺寸，避免加载后重复折算。详见 [模型手册](HANDBOOK.md)。
 
 **optimize.run**(c,mask,progress,cancel) -> dict {'mask':优化后二维振幅,'source_points':list,'history':list[dict],...}，progress(fraction 0..1,中文msg),cancel()返回bool，取消抛InterruptedError；开关smo_on,opc_on,sraf_on在桌面默认配置中均为 True,rounds=3,focus=0,dose=40,target='both'/'H'/'V'。最终成像由主程序重算。使用optics.Optics。
+
+桌面新配置以 `smo_mode=grid`、`smo_seed=uniform`、`smo_steps=60` 起步。可选 `annulus`、`locked`、`legacy` 和映射初值 `preset`。`initial_source_points` 为实际初始点，`source_basis` 保存自由搜索候选坐标。`history` 记录各轮采纳方法与相对目标的面积变化，`sraf` 为单独的辅助层。三种规则均保留被测的离散显影安全约束。
+
+`process.run` 可传 `target_mask` 与 `assist_mask`。存在辅助条时返回 `sraf_peak` 二维峰值比矩阵。新配置 `epe_limit=4` nm，零表示停用额外门槛。固定计量目标由 `layout.replay` 写入 `mask_reference`。导入范围及兼容性见 [工作流](AUDIT_WORKFLOW.md)。
 
 ## 扫描曝光
 

@@ -263,19 +263,31 @@ def _one(target, field, ref, threshold, dx, mask):
         residual = _residual(difference)
         ler = 3*np.sqrt(np.mean(residual**2))
         lwr = 3*np.sqrt(np.mean((residual[:, 1]-residual[:, 0])**2))
+    # 相对目标的向外位移。保留符号供自动曝光平衡多印与漏印。
+    displacement = edges * [-1, 1] - width*dx/2
     return dict(valid=True, reason="", samples=len(edges),
                 cd=float(np.mean(edges[:, 1]-edges[:, 0])),
-                epe=float(np.max(abs(edges - np.array([-1, 1])*width*dx/2))),
+                epe=float(np.max(abs(displacement))),
+                outward=float(displacement.max()), inward=float(-displacement.min()),
                 ler=float(ler), lwr=float(lwr))
 
 
-def measure(c, mask, developed):
+def _target_distances(mask):
+    """到最近异色目标像素中心的欧氏距离（像素）。仅依赖设计，可跨剂量复用。"""
+    goal = mask >= .5
+    distance = ndimage.distance_transform_edt(goal)
+    distance += ndimage.distance_transform_edt(~goal)
+    return goal, distance
+
+
+def measure(c, mask, developed, *, _bounds=None):
     """主体截面等权。EPE 为最大绝对边缘误差，LER/LWR 为去直线趋势的 3σ。
 
     cd 为所有截面的平均宽度，cd_min 和 cd_max 为各目标平均宽度的极值。
     标准版图按原设计关联，自绘按输入掩模 0.5 等值分割。H 横截面沿 Y，
     V 沿 X。圆点测中心直径，自绘非矩形测最长轴向弦，均不报线粗糙度。
-    仅检查测量窗内主体，不判定线端或窗外缺陷。任一目标失败则汇总无效。
+    自绘 all 的 EPE 另计全图栅格误差：多印点到目标亮区、漏印点到
+    目标暗区的最大像素中心距离。方向值仍是截面计量。任一目标失败则汇总无效。
     """
     mask, dx = _grid(c, mask)
     field, _ = _grid(c, developed["latent"])
@@ -295,7 +307,26 @@ def measure(c, mask, developed):
             items.append(_one(target, field, ref, threshold, dx, custom))
         except _Failure as error:
             items.append(_invalid(str(error)))
-    return {k: _pool(v) for k, v in dict(groups, all=groups["H"]+groups["V"]).items()}
+    result = {}
+    for k, items in dict(groups, all=groups["H"]+groups["V"]).items():
+        summary = result[k] = _pool(items)
+        if not summary["valid"]:
+            continue
+        if _bounds is None and not (custom is not None and k == "all"):
+            continue
+        outward = max(item["outward"] for item in items)
+        inward = max(item["inward"] for item in items)
+        if custom is not None and k == "all":
+            cached = c.get("_target_distances")
+            goal, distance = (cached[1] if cached is not None and cached[0] is mask
+                              else _target_distances(mask))
+            printed = field >= threshold
+            outward = max(outward, dx*distance[printed & ~goal].max(initial=0.))
+            inward = max(inward, dx*distance[goal & ~printed].max(initial=0.))
+            summary["epe"] = float(max(outward, inward))
+        if _bounds is not None:
+            _bounds[k] = outward, inward
+    return result
 
 
 def statistics(c, mask, image, dose=None, trials=8):

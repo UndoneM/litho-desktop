@@ -161,3 +161,22 @@ def raster(c):
     for row in rows:
         paint(out,axis,row)
     return out.astype(np.float64)
+
+
+def reference(c,actual):
+    """Keep an immutable measurement target separate from the editable mask."""
+    ref=c.get("mask_reference")
+    if not ref:
+        return actual,np.zeros_like(actual,dtype=bool)
+    axis,_=grid(c)
+    target=unpack_ink(ref["ink"],axis)
+    bars=unpack_ink(ref["sraf"],axis) & (actual>=.5)
+    if not target.any():raise ValueError("原目标超出复测窗口，请恢复原图幅。")
+    return target.astype(float),bars
+
+
+def replay(record):
+    c=record["c"]
+    size=c["size"]
+    ref=dict(ink=pack_ink(record["goal"]>=.5,size),sraf=pack_ink(record["sraf"],size),pattern=c["pattern"])
+    return dict(c,pattern="custom",layout={"ink":pack_ink(record["mask"]>=.5,size)},mask_reference=ref)
