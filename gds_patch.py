@@ -114,7 +114,14 @@ def iter_polys(index, specs, box, patches):
     if selected:
         x, y, u, v = query
         center = x/2 + u/2, y/2 + v/2
-        for poly in index.polygons(selected, center, max(u-x, v-y)):
+        width, height = u-x, v-y
+        rect = getattr(index, "polygons_rect", None)
+        if width != height and callable(rect):
+            candidates = rect(selected, center, width, height)
+        else:
+            # Navigation samples expose only the original square interface.
+            candidates = index.polygons(selected, center, max(width, height))
+        for poly in candidates:
             yield from _visible(poly, query, newer[poly.layer, poly.datatype])
 
 

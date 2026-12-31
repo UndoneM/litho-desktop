@@ -119,6 +119,52 @@ def standard(c):
     return rows
 
 
+def _paint_polygon(out, axis, vertices):
+    pts = np.asarray(vertices)
+    x,y = pts.T
+    u,v = np.roll(pts,-1,axis=0).T
+    lo,hi = axis.searchsorted([y.min(),y.max()])
+    if lo == hi:
+        return
+    if hi-lo == 1:
+        # 仅一行时直接配对，省去分块和交点计数。
+        a = axis[lo]
+        k = (y>a)!=(v>a)
+        cross = x[k]+(a-y[k])/(v[k]-y[k])*(u[k]-x[k])
+        for l,r in axis.searchsorted(np.sort(cross)).reshape(-1,2):
+            out[lo,l:r] = 1
+        return
+    # 分块限制行×边的临时数组，以及奇偶填充时的行×列缓冲区。
+    block = max(1, min(65536 // len(pts), 1048576 // len(axis)))
+    for start in range(lo,hi,block):
+        stop = min(start+block,hi)
+        a = axis[start:stop,None]
+        rows,k = np.nonzero((y>a)!=(v>a))
+        if not len(rows):
+            continue
+        # 只计算相交边。保留原始边方向和除、乘次序，避免采样点处舍入改变。
+        cross = x[k]+(axis[start+rows]-y[k])/(v[k]-y[k])*(u[k]-x[k])
+        cols = axis.searchsorted(cross)
+        if np.bincount(rows).max() == 2:
+            # 闭合轮廓每行交点数为偶数，非空行此时恰有一对。
+            i = start + rows[::2]
+            left,right = np.sort(cols.reshape(-1,2), axis=1).T
+            if (right-left).max() <= 1:
+                hit = left < right
+                out[i[hit],left[hit]] = 1
+            else:
+                for j,l,r in zip(i,left,right):
+                    out[j,l:r] = 1
+            continue
+        # 每个交点从其左插入列开始翻转奇偶性。同列的重复交点必须逐次翻转。
+        left,right = cols.min(),cols.max()
+        if left < right:
+            parity = np.zeros((stop-start,right-left+1), np.uint8)
+            np.bitwise_xor.at(parity, (rows,cols-left), 1)
+            np.bitwise_xor.accumulate(parity, axis=1, out=parity)
+            out[start:stop,left:right][parity[:,:-1].view(bool)] = 1
+
+
 def paint(out, axis, row):
     """矩形左闭右开、下闭上开；多边形采用奇偶填充。"""
     if isinstance(row,dict):
@@ -132,16 +178,7 @@ def paint(out, axis, row):
                 b,t = axis.searchsorted(sorted((y0,y2)))
                 out[b:t,l:r] = 1
                 return
-        pts = np.asarray(vertices)
-        x,y = pts.T
-        u,v = np.roll(pts,-1,axis=0).T
-        lo,hi = axis.searchsorted([y.min(),y.max()])
-        for i in range(lo,hi):
-            a = axis[i]
-            k = (y>a)!=(v>a)
-            cross = x[k]+(a-y[k])/(v[k]-y[k])*(u[k]-x[k])
-            for l,r in axis.searchsorted(np.sort(cross)).reshape(-1,2):
-                out[i,l:r] = 1
+        _paint_polygon(out, axis, vertices)
         return
     x,y,w,h,kind = row
     b,t = axis.searchsorted([y-h/2,y+h/2])

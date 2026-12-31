@@ -1,6 +1,10 @@
 """Pixel-scale occupancy of a WindowIndex. No polygon expansion or clipping."""
+from collections import OrderedDict
+from functools import lru_cache
 from math import ceil, floor, isfinite
 from operator import index as integer
+from threading import Lock
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -13,10 +17,22 @@ _FULL = _UNIT**2
 _RAMP = np.minimum(255, 64*np.log2(1 + np.arange(15*_FULL+1)/_FULL)).astype(np.uint8)
 _RAMP[1:] = np.maximum(_RAMP[1:], 12)
 
+# Per read-only WindowIndex: at most 16 MiB of uint8 pixels and 16 keys.
+# Weak keys let the images expire with the index. Never retain geometry.
+_CACHE_BYTES = 16 * 1024**2
+_CACHE_ENTRIES = 16
+_views = WeakKeyDictionary()
+_lock = Lock()
+
 
 def _visible(table, window):
     """Read contiguous chunks for full views, spatial blocks for small crops."""
     if not _overlap(table.bounds, window):
+        return
+    x, y, u, v = table.bounds
+    if window[0] <= x and window[1] <= y and u <= window[2] and v <= window[3]:
+        for start in range(0, len(table.boxes), 65536):
+            yield range(start, min(start+65536, len(table.boxes)))
         return
     if table.order is not None:
         blocks = _hits(table.blocks, window)
@@ -71,7 +87,34 @@ def _ranges(m, n, a, b, c, d, window):
         yield range(lo, hi)
 
 
+def _edges(start, end, low, high):
+    a = ((start-low)*_UNIT).astype(np.int64)
+    b = ((high-end)*_UNIT).astype(np.int64)
+    return ((low, _UNIT-a), (low+1, a), (high-1, -b), (high, b-_UNIT))
+
+
+def _axis_edges(lo, hi, indices, pitch, factor, scale, size, weighted):
+    """Sum the difference edges along one axis of a Cartesian array."""
+    # Match the order of operations in repeat.step even at pixel boundaries.
+    delta = np.arange(indices.start, indices.stop) * pitch * factor * scale
+    start, end = lo + delta, hi + delta
+    keep = (start < size) & (end > 0)
+    start, end = np.maximum(0, start[keep]), np.minimum(size, end[keep])
+    low, high = start.astype(np.intp), np.ceil(end).astype(np.intp)
+    if weighted:
+        diff = np.zeros(size+1, dtype=np.int64)
+        for edge, weight in _edges(start, end, low, high):
+            np.add.at(diff, edge, weight)
+    else:
+        diff = (np.bincount(low, minlength=size+1) -
+                np.bincount(high, minlength=size+1)) * _UNIT
+    ids = np.flatnonzero(diff)
+    return ids, diff[ids]
+
+
 class _Overview:
+    check = None
+
     def __init__(self, specs, box, w, h):
         self.specs, self.box, self.w, self.h = specs, box, w, h
         x, y, u, v = box
@@ -79,6 +122,8 @@ class _Overview:
         self.center = complex(x/2+u/2, y/2+v/2)
         self.half = max(u-x, v-y)/2
         self.selected = {}
+        # Per render, at most 128 pairs of 4097 int64 vectors (~8 MiB).
+        self.axis_edges = lru_cache(maxsize=128)(_axis_edges)
         self.diff = np.zeros((h+1, w+1), dtype=np.int64)
 
     def pixels(self, bounds):
@@ -106,13 +151,8 @@ class _Overview:
         if weighted:
             # Split each edge between adjacent pixels so narrow streets
             # between blocks modulate intensity even below pixel resolution.
-            def edges(start, end, low, high):
-                a = ((start-low)*_UNIT).astype(np.int64)
-                b = ((high-end)*_UNIT).astype(np.int64)
-                return ((low, _UNIT-a), (low+1, a), (high-1, -b), (high, b-_UNIT))
-
-            horizontal = edges(x, u, i, k)
-            vertical = edges(y, v, j, l)
+            horizontal = _edges(x, u, i, k)
+            vertical = _edges(y, v, j, l)
             for col, wx in horizontal:
                 for row, wy in vertical:
                     np.add.at(self.diff, (row, col), wx*wy)
@@ -247,6 +287,18 @@ class _Overview:
         # Do not give just the last, shorter batch a deeper level of detail.
         if count > 65536:
             visit = None
+        # When no further traversal is needed, the sum of all Cartesian
+        # corner updates factors into the outer product of two edge sums.
+        # Adjacent blocks reuse entire rows and columns, including gaps.
+        if (visit is None and 128 <= count <= 65536 and
+                b == c == t.factor.imag == 0 and max(self.w, self.h) <= 4096):
+            weighted = u-x >= 1 and v-y >= 1
+            factor = t.factor.real
+            ix, wx = self.axis_edges(x, u, cols, a, factor, self.sx, self.w, weighted)
+            iy, wy = self.axis_edges(y, v, rows, d, -factor if t.flip else factor,
+                                     self.sy, self.h, weighted)
+            self.diff[iy[:, None], ix] += wy[:, None] * wx
+            return
         for start in range(0, count, 65536):
             j, i = np.divmod(np.arange(start, min(start+65536, count)), len(cols))
             batch((i+cols.start)*z + (j+rows.start)*w)
@@ -265,9 +317,13 @@ class _Overview:
 
     def table(self, table, t, window, child, selected, budget):
         for ids in _visible(table, window):
+            if self.check is not None:
+                self.check()
             if not len(ids):
                 continue
-            x, y, u, v = self.pixels(_project(t, table.boxes[ids].T))
+            # A fully visible batch can project a view without a gather.
+            rows = slice(ids.start, ids.stop) if isinstance(ids, range) else ids
+            x, y, u, v = self.pixels(_project(t, table.boxes[rows].T))
             # Use the table directly unless selection changes the instance bounds.
             detail = (u-x > 2) | (v-y > 2)
             if child is not None and selected != child.bounds:
@@ -275,7 +331,9 @@ class _Overview:
             if not detail.any():
                 self.paint(x, y, u, v)
                 continue
-            self.paint(x[~detail], y[~detail], u[~detail], v[~detail])
+            if not detail.all():
+                small = ~detail
+                self.paint(x[small], y[small], u[small], v[small])
             large = np.flatnonzero(detail)
             share = budget//max(1, len(large))
             if child is None and len(large):
@@ -322,7 +380,7 @@ class _Overview:
                     self.paint(*rect)
 
 
-def overview(index, specs, box, width, height):
+def overview(index, specs, box, width, height, *, check=None):
     """Approximate selected occupancy in a flat nm box, with +Y at row zero.
 
     Intensities count overlapping projected boxes on a compressed scale.
@@ -336,8 +394,39 @@ def overview(index, specs, box, width, height):
     if w <= 0 or h <= 0 or not (0 < u-x and 0 < v-y and
                                isfinite(u-x) and isfinite(v-y)):
         raise ValueError("视窗宽高必须为正，边界坐标必须有限且有序")
-    view = _Overview(_specs(specs), (x, y, u, v), w, h)
+    specs = _specs(specs)
+    box = (x, y, u, v)
+    if w*h > _CACHE_BYTES or len(specs) > 256:
+        return _render(index, specs, box, w, h, check=check)
+
+    # Exact windows only: even subpixel shifts can change sparse occupancy.
+    key = specs, box, w, h
+    with _lock:
+        cache = _views.get(index)
+        image = cache.get(key) if cache is not None else None
+        if image is not None:
+            cache.move_to_end(key)
+    if image is not None:
+        return image.copy()
+
+    result = _render(index, specs, box, w, h, check=check)
+    saved = result.copy()
+    with _lock:
+        cache = _views.setdefault(index, OrderedDict())
+        cache[key] = saved
+        cache.move_to_end(key)
+        size = sum(a.nbytes for a in cache.values())
+        while len(cache) > _CACHE_ENTRIES or size > _CACHE_BYTES:
+            size -= cache.popitem(last=False)[1].nbytes
+    return result
+
+
+def _render(index, specs, box, w, h, check=None):
+    view = _Overview(specs, box, w, h)
+    view.check = check
     view.node(index._root, _Transform(), 4096)
+    if check is not None:
+        check()
     counts = view.diff
     counts.cumsum(axis=1, out=counts)
     counts.cumsum(axis=0, out=counts)

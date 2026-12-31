@@ -150,6 +150,7 @@ class Canvas(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.vertices = []
         self.image = QImage()
+        self._mask_paths = self._mask_boxes = None
         self.zoom = 1.
         self.offset = QPointF()
         self.reset()
@@ -160,7 +161,29 @@ class Canvas(QWidget):
         self.vertices.clear()
         self.update()
 
-    def refresh(self):
+    def visible_mask_indices(self, k, o):
+        # Cache in nm. Zoom, pan and resize only change the viewport.
+        if self._mask_paths is None:
+            self._mask_paths = [path(row) for row in self.d.rows]
+        count = len(self._mask_paths)
+        if not count:
+            return range(0)
+        # Include the antialiased outline and the wider selection pen.
+        left, right = (-o.x()-2)/k, (self.width()-o.x()+2)/k
+        bottom, top = (o.y()-self.height()-2)/k, (o.y()+2)/k
+        half = self.d.size/2
+        if left <= -half and bottom <= -half and right >= half and top >= half:
+            return range(count)
+        if self._mask_boxes is None:
+            self._mask_boxes = np.array([p.controlPointRect().getCoords()
+                                         for p in self._mask_paths]).T
+        x0,y0,x1,y1 = self._mask_boxes
+        return np.flatnonzero((x1 >= left) & (x0 <= right) &
+                              (y1 >= bottom) & (y0 <= top)).tolist()
+
+    def refresh(self, ink_only=False):
+        if not ink_only:
+            self._mask_paths = self._mask_boxes = None
         d = self.d
         a = d.ink.copy()
         if not d.mask:
@@ -238,8 +261,9 @@ class Canvas(QWidget):
                 p.setRenderHint(QPainter.Antialiasing)
                 p.setPen(QPen(QColor("#73e1d3"),0))
                 p.setBrush(QColor("#51dbc3"))
-                for r in d.rows:
-                    p.drawPath(path(r))
+                visible = self.visible_mask_indices(k,o)
+                for i in visible:
+                    p.drawPath(self._mask_paths[i])
                 p.setBrush(Qt.NoBrush)
                 p.setRenderHint(QPainter.Antialiasing,False)
             if d.mesh.isChecked():
@@ -255,9 +279,17 @@ class Canvas(QWidget):
                             p.drawLine(QPointF(-half,-a),QPointF(half,-a))
             p.setPen(QPen(QColor("#ffc45b"),2/k))
             p.setRenderHint(QPainter.Antialiasing)
-            rows = self.preview or d.chosen()
-            for row in rows:
-                p.drawPath(path(row))
+            if d.mask and not self.preview:
+                rect = d.selection_box
+                if d.selection:
+                    for i in visible:
+                        if i in d.selected_indices:
+                            p.drawPath(self._mask_paths[i])
+            else:
+                rows = self.preview or d.chosen()
+                for row in rows:
+                    p.drawPath(path(row))
+                rect = bounds(rows) if rows else None
             if self.vertices:
                 p.drawPolyline(QPolygonF([QPointF(*pt) for pt in self.vertices]))
                 for pt in self.vertices:
@@ -270,11 +302,10 @@ class Canvas(QWidget):
             if self.marquee is not None:
                 p.fillRect(self.marquee,QColor(56,200,245,45))
                 p.drawRect(self.marquee)
-            if rows:
-                rect = bounds(rows)
+            if rect is not None:
                 p.drawRect(rect)
             p.restore()
-            if rows or self.measure:
+            if rect is not None or self.measure:
                 if self.measure:
                     pt,end = self.measure
                     delta = end-pt
@@ -371,7 +402,7 @@ class Canvas(QWidget):
             j,i = [min(d.n-1,max(0,int(z/d.dx+d.n/2))) for z in (pt.x(),pt.y())]
             d.ink[i,j] = on
         self.start = q
-        self.refresh()
+        self.refresh(ink_only=True)
 
     def mouseMoveEvent(self,e):
         if self.pan is not None:
@@ -637,13 +668,15 @@ class Editor(QDialog):
         self.select([i-1] if i>0 else [])
 
     def select(self,indices):
-        self.selection = sorted(set(indices))
+        self.selected_indices = set(indices)
+        self.selection = sorted(self.selected_indices)
+        self.selection_box = None
         self.pick.blockSignals(True)
         self.pick.setItemText(0,f"已选 {len(self.selection)} 个图元" if len(self.selection)>1 else "选择矢量图元")
         self.pick.setCurrentIndex(self.index()+1 if len(self.selection)==1 else 0)
         self.pick.blockSignals(False)
         if self.selection:
-            box = bounds(self.chosen())
+            box = self.selection_box = bounds(self.chosen())
             for f,v in zip(self.fields,[box.center().x(),box.center().y(),box.width(),box.height()]):
                 f.setValue(v)
         self.canvas.update()

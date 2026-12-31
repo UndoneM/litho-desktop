@@ -1,10 +1,14 @@
-# 计算光刻工具 V1.81 · Windows
+# 计算光刻工具 V1.82 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单点曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
-## V1.81 快速导航
+## V1.82 大版图预览
+
+在「整版 GDS」打开 2 MiB 及以上的文件时，程序并行生成快速概览和完整空间索引。概览出现后就能平移、缩放。等索引完成后再选图层、编辑或框选曝光。点击「显示诊断」可查看本机的两段用时。详见[性能实测](AUDIT.md)。
+
+## 快速导航
 
 - **扫描曝光 → 轨迹规划与调焦调平**　计算扫描规划后，在「全片点阵」下拉选「三维 NCE」，在「扫描轨迹」下拉选「三维轨迹」。在「单点曝光」左图选点，右图可看几何 NCEz 时间曲线，或切到 XOZ、YOZ 查看当前指标沿一行或一列的变化。
 - **曝光成像 → 成像与计量**　XOZ、YOZ 显示空中像随离焦的变化。已有多焦面可直接查看，单焦面点「计算轴向截面」。[焦面范围与采样](HANDBOOK.md#空中像轴向截面)
@@ -130,6 +134,8 @@ $env:TMPDIR = $env:TMP
 python -B main.py
 ```
 
+从源码运行时，可先执行 `.\build-preview.ps1` 编译快速概览程序。缺少该程序时仍可通过完整读取器打开版图。安装版和免安装版已含快速概览程序。
+
 离屏联测可将最后一行换为 `python -B main.py --smoke-test`。
 
 ## 许可
@@ -146,4 +152,4 @@ python -B main.py
 
 ## 复核与构建
 
-导出曝光和优化结果后，summary.json 记录所选焦面、剂量、最佳索引、焦深边界及 settings.json 的 SHA256，run.log 保存本次日志。重新载入 settings.json 可复算。使用 Python 3.13 和依赖清单，在项目根目录用 pip 将 requirements.txt 安装到 .deps，然后依次运行 build.ps1、python package_release.py --zip 和 build-installer.ps1 生成 Windows 安装程序。许可说明见 THIRD_PARTY.md。
+导出曝光和优化结果后，summary.json 记录所选焦面、剂量、最佳索引、焦深边界及 settings.json 的 SHA256，run.log 保存本次日志。重新载入 settings.json 可复算。使用 Python 3.13 和依赖清单，在项目根目录用 pip 将 requirements.txt 安装到 .deps。完整构建还需要带 x64 C++ 工具和 Windows SDK 的 Visual Studio Build Tools。依次运行 build.ps1、python package_release.py --zip 和 build-installer.ps1 生成 Windows 安装程序。许可说明见 THIRD_PARTY.md。

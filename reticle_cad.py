@@ -1,5 +1,7 @@
 """GDS 整版浏览和局部编辑。所有几何运算使用掩模侧 nm。"""
 from pathlib import Path
+from time import perf_counter
+from gds_preview_ui import QuickView, Frames
 from copy import deepcopy
 import math
 import multiprocessing
@@ -11,7 +13,7 @@ from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
 
-TITLE = "计算光刻工具 V1.81  ·  GDS 整版 CAD"
+TITLE = "计算光刻工具 V1.82  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 
@@ -78,7 +80,7 @@ class Canvas(W.QWidget):
 
     def changed(self):
         self.update()
-        self.doc.schedule()
+        self.doc.schedule(view_only=True)
 
     def resizeEvent(self, event):
         if self.doc.bounds:
@@ -150,8 +152,17 @@ class Canvas(W.QWidget):
                 return
             if self.image:
                 dest = self.rect_of(self.image_box)
-                if .04 < dest.width()/self.width() < 25:
-                    p.drawImage(dest, self.image)
+                # Crop in source coordinates to avoid the raster engine's coordinate
+                # limit after a deep wheel zoom. Keep very thin reticles visible.
+                if dest.width()>0 and dest.height()>0:
+                    dest.setWidth(max(1., dest.width()))
+                    dest.setHeight(max(1., dest.height()))
+                    clip = dest.intersected(C.QRectF(self.rect()))
+                    if not clip.isEmpty():
+                        sx,sy = self.image.width()/dest.width(), self.image.height()/dest.height()
+                        src = C.QRectF((clip.left()-dest.left())*sx,(clip.top()-dest.top())*sy,
+                                       clip.width()*sx,clip.height()*sy)
+                        p.drawImage(clip,self.image,src)
             def mark(box, color, dashed=False):
                 rect = self.rect_of(box)
                 if rect.width()<3 and rect.height()<3:
@@ -175,11 +186,12 @@ class Canvas(W.QWidget):
                 if patch["spec"] in self.doc.visible_specs:
                     mark(patch["box"],"#e986ff",True)
             center = self.doc.center()
-            mark(square(center, self.doc.side.value()),"#ffb744")
-            mark(self.doc.roi_box(),"#faffff",True)
+            if not self.doc.preview_name:
+                mark(square(center, self.doc.side.value()),"#ffb744")
+                mark(self.doc.roi_box(),"#faffff",True)
             cursor = self.pixel(*center)
             p.setPen(G.QPen(G.QColor("#ffb744"),1))
-            if self.rect().contains(cursor.toPoint()):
+            if not self.doc.preview_name and self.rect().contains(cursor.toPoint()):
                 p.drawLine(cursor-C.QPointF(8,0),cursor+C.QPointF(8,0))
                 p.drawLine(cursor-C.QPointF(0,8),cursor+C.QPointF(0,8))
             if self.drag is not None and self.frame:
@@ -201,7 +213,7 @@ class Canvas(W.QWidget):
             p.setPen(G.QColor("#e9f5ff"))
             caption = ("正在刷新预览…" if self.doc.pending or self.doc.busy=="frame" else self.caption)
             p.drawText(12,20,p.fontMetrics().elidedText(caption,Qt.ElideRight,self.width()-110))
-            if not self.doc.ink_pixels and not self.doc.pending and self.doc.busy!="frame":
+            if not self.doc.preview_name and not self.doc.ink_pixels and not self.doc.pending and self.doc.busy!="frame":
                 area = self.rect().adjusted(28,40,-28,-48)
                 p.drawText(area, Qt.AlignCenter | Qt.TextWordWrap, self.doc.hint())
             p.drawText(self.width()-88,20,"+X →  +Y ↑")
@@ -230,10 +242,22 @@ class Editor(W.QDialog):
         self.dbu = 1.
         self.pending = False
         self.revision = 0
+        self.generation = None
+        self.quick = QuickView(self)
+        self.quick.ready.connect(self._quick_ready)
+        self.frames = Frames()
+        self.preview_name = None
+        self.started = self.first_preview = self.first_frame = None
+        self._last_tick = 0.
+        self._first_cell = False
+        self._visible_dirty = True
+        self._preserve_preview = False
+        self._frame_key = None
         self.failed_edit = None
-        self.timer = C.QTimer(self, interval=18)
+        self.timer = C.QTimer(self, interval=10)
         self.timer.timeout.connect(self.poll)
-        self.delay = C.QTimer(self, singleShot=True, interval=80)
+        self.delay = C.QTimer(self, singleShot=True, interval=52)
+        self.delay.setTimerType(Qt.PreciseTimer)
         self.delay.timeout.connect(self.render)
         self.setStyleSheet("""
             QDialog {background:#eef4f8}
@@ -387,6 +411,12 @@ class Editor(W.QDialog):
             self.sync()
 
     def shutdown(self):
+        self.quick.cancel()
+        self.frames.clear()
+        self.preview_name = None
+        self._first_cell = False
+        self._frame_key = None
+        self.generation = None
         self.timer.stop()
         self.delay.stop()
         if self.pipe:
@@ -405,6 +435,7 @@ class Editor(W.QDialog):
         self.shutdown()
         self.name = self.path = None
         self.message = message
+        self.started = self.first_preview = self.first_frame = None
         self.notice = ""
         self.warning.hide()
         self.top_count = self.ink_pixels = 0
@@ -416,6 +447,8 @@ class Editor(W.QDialog):
         self.draw_roi.setChecked(False)
         self.cells.clear()
         self.layers.clear()
+        self.edit.setText("编辑当前层")
+        self.locate((0.,0.))
         self.names = []
         self.result_config = self.failed_edit = None
         self.history, self.redo_stack, self.saved = [], [], ()
@@ -432,7 +465,8 @@ class Editor(W.QDialog):
 
     def sync(self):
         idle = not self.busy
-        enabled = self.bounds is not None and self.pipe is not None
+        ready = self.bounds is not None and self.pipe is not None
+        enabled = ready and not self.preview_name
         writable = idle and enabled and not self.notice
         self.load.setEnabled(idle)
         self.save.setEnabled(writable)
@@ -448,13 +482,14 @@ class Editor(W.QDialog):
         self.focus_roi.setEnabled(enabled)
         self.draw_roi.setEnabled(enabled and not self.notice)
         self.extract.setEnabled(writable and self.roi_valid and bool(self.visible_specs))
-        self.cancel.setVisible(self.busy in ("open","inspect","edit","extract","feature","bounds")
+        loading = self.busy in ("open","inspect","edit","extract","feature","bounds")
+        self.cancel.setVisible((loading or (self.busy=="frame" and self.first_frame is None))
                                and not self.history)
         self.diagnose.setEnabled(bool(self.name) and idle)
         for btn in (self.layer_fit,self.feature):
             btn.setEnabled(enabled and idle and bool(self.visible_specs))
         for btn in (self.fit, self.zoom_in, self.zoom_out, self.canvas):
-            btn.setEnabled(enabled and self.busy in (None,"frame"))
+            btn.setEnabled(ready and (bool(self.preview_name) or self.busy in (None,"frame")))
 
     def hint(self):
         if not self.visible_specs:
@@ -484,6 +519,9 @@ class Editor(W.QDialog):
                 lines.append(self.hint())
         else:
             lines.append(self.message)
+        if self.first_frame is not None:
+            early = f"快速概览 {self.first_preview:.2f} 秒，" if self.first_preview is not None else ""
+            lines.append(f"从打开文件算起，{early}首个完整视图 {self.first_frame:.2f} 秒。")
         if self.notice:
             lines.append(self.notice)
         lines.append("整版预览用最小标记或密度示意显示微小结构。请放大检查轮廓。诊断仅在本机显示。")
@@ -542,7 +580,7 @@ class Editor(W.QDialog):
         self.roi_info.setText(msg)
         self.roi_info.setStyleSheet("color:#306675" if self.roi_valid else "color:#a14a11")
         self.extract.setEnabled(self.roi_valid and bool(self.bounds) and not self.busy
-                                and not self.notice and bool(self.visible_specs))
+                                and not self.notice and not self.preview_name and bool(self.visible_specs))
         self.canvas.update()
 
     def home(self):
@@ -582,14 +620,20 @@ class Editor(W.QDialog):
         if i < 0 or self.history or self.busy:
             return
         self.name = self.names[i]
+        self.frames.clear()
+        self._frame_key = None
+        self._visible_dirty = True
+        if not self._first_cell or self.preview_name != self.name:
+            self.canvas.image = self.bounds = self.preview_name = None
         self.meta.setText("正在建立单元索引…")
-        self.canvas.image = self.bounds = None
         self.pending = False
         self.delay.stop()
         self.status.setText("正在建立单元索引…")
         self.ink_pixels = 0
+        self.visible_specs = {}
         self.actual_specs.clear()
-        self.canvas.caption = ""
+        if not self.preview_name:
+            self.canvas.caption = ""
         self.message = "正在建立单元索引…"
         self.canvas.update()
         self.request("inspect",self.name)
@@ -599,17 +643,38 @@ class Editor(W.QDialog):
         if path and self.discard():
             self.load_file(path)
 
+    def _quick_ready(self, name, bounds, image):
+        if self.busy not in ("open","inspect") or not self._first_cell:
+            return
+        if self.name and name != self.name:
+            return
+        self.first_preview = perf_counter()-self.started
+        self.preview_name = name
+        self.bounds = self.canvas.image_box = bounds
+        x,y,u,v = bounds
+        self.locate(((x+u)/2,(y+v)/2))
+        self.status.setText(f"快速概览已显示，用时 {self.first_preview:.2f} 秒。后台仍在读取源图形。")
+        self.canvas.image = image
+        self.canvas.beacons = []
+        self.canvas.caption = "快速概览 · 仅示意图形分布，可平移和缩放。完成索引后自动显示细节。"
+        self.canvas.fit(bounds)
+        self.sync()
+
     def load_file(self, path):
         self.clear_document("正在读取完整 GDS 库…")
         self.path = Path(path).resolve()
+        self.started = perf_counter()
+        self._first_cell = True
         self.busy = "open"
+        self.quick.start(self.path)
         self.status.setText("正在读取完整 GDS 库…")
         self.meta.setText("正在打开文件…")
         self.sync()
         ctx = multiprocessing.get_context("spawn")
         self.pipe, child = ctx.Pipe()
         try:
-            self.process = ctx.Process(target=serve, args=(child, str(self.path)), daemon=True)
+            self.generation = ctx.RawValue("I",0)
+            self.process = ctx.Process(target=serve, args=(child, str(self.path), self.generation), daemon=True)
             self.process.start()
             self.timer.start()
         except Exception as exc:
@@ -631,6 +696,15 @@ class Editor(W.QDialog):
         self.clear_document(message)
 
     def poll(self):
+        if self.started is not None and self.busy in ("open","inspect"):
+            now = perf_counter()
+            if now - self._last_tick > .2:
+                stage = "正在读取 GDS 图形" if self.busy=="open" else "正在建立空间索引"
+                self._last_tick = now
+                if self._first_cell:
+                    self.meta.setText(f"{stage}   ·   {now-self.started:.1f} 秒")
+                    if self.preview_name:
+                        self.status.setText(f"已在 {self.first_preview:.2f} 秒显示快速概览。完整数据就绪后可编辑和提取曝光。")
         try:
             if not self.pipe or not self.pipe.poll():
                 if self.process and not self.process.is_alive():
@@ -641,6 +715,8 @@ class Editor(W.QDialog):
             self.fail("读取进程已退出，请检查可用内存与文件。")
             return
         prev, self.busy = self.busy, None
+        if op=="error" and prev=="frame" and self.requested[0] != self.revision:
+            op = "superseded"
         if op=="fatal":
             self.fail(data)
             return
@@ -663,6 +739,9 @@ class Editor(W.QDialog):
                 self.canvas.image = None
                 self.ink_pixels = 0
                 if prev=="inspect":
+                    self._first_cell = False
+                    self.quick.cancel()
+                    self.preview_name = None
                     self.message = data
                     self.bounds = None
                     self.meta.setText("当前单元读取失败，请更换单元")
@@ -676,12 +755,14 @@ class Editor(W.QDialog):
             self.warning.setText(self.notice)
             self.warning.setVisible(bool(self.notice))
             with C.QSignalBlocker(self.cells):
+                labels = []
                 for k,name in enumerate(self.names):
                     count = self.counts.get(name,-1)
                     suffix = "  · 顶层" if k<self.top_count else ""
                     if count>=0:
                         suffix += f"  · 约 {count:,} 个图形" if count else "  · 空单元"
-                    self.cells.addItem(name+suffix)
+                    labels.append(name+suffix)
+                self.cells.addItems(labels)
             with C.QSignalBlocker(self.layers):
                 for k, spec in enumerate(specs):
                     item = W.QListWidgetItem(f"  {spec[0]} / {spec[1]}",self.layers)
@@ -693,7 +774,17 @@ class Editor(W.QDialog):
             self.layers.setCurrentRow(0)
             self.choose_cell(0)
         elif op=="inspect":
+            self.quick.cancel()
+            old_bounds = self.bounds
+            keep_view = self.preview_name == self.name
+            self._first_cell = False
+            self.preview_name = None
             self.bounds, specs = data
+            if keep_view:
+                keep_view = self.bounds is not None and np.allclose(self.bounds,old_bounds,rtol=1e-10,atol=1e-5)
+                if not keep_view:
+                    self.canvas.image = None
+            self._visible_dirty = True
             self.actual_specs = set(specs)
             if self.bounds is None:
                 self.message = "当前单元为空。请在右侧切换到有图形的单元。"
@@ -724,8 +815,14 @@ class Editor(W.QDialog):
                 self.status.setText("已切换至当前单元的有效图层。" if not enabled else
                     (f"库中有 {self.top_count} 个顶层，已按图形数量排序。请核对所选单元。" if self.top_count>1 else
                      "拖动平移，滚轮缩放，右键框选放大。找不到图形时点“定位实际图形”。"))
-                self.locate(((x+u)/2,(y+v)/2))
-                self.home()
+                if keep_view:
+                    self._preserve_preview = True
+                    self.schedule()
+                else:
+                    self.locate(((x+u)/2,(y+v)/2))
+                    self.home()
+                self.delay.stop()
+                self.render()
         elif op=="bounds":
             if data is None:
                 self.status.setText("勾选层中没有图形，请切换图层或单元。")
@@ -748,6 +845,9 @@ class Editor(W.QDialog):
                     caption = "青色圆圈标出微小图形，点“定位实际图形”放大  ·  " + caption
                 self.canvas.caption = caption
                 self.canvas.setToolTip(caption)
+                self.frames.put(self._frame_key,self.canvas.image,caption,ink,self.canvas.beacons)
+                if self.first_frame is None and self.started is not None:
+                    self.first_frame = perf_counter()-self.started
                 self.canvas.update()
         elif op=="feature":
             center, box, spec = data
@@ -759,6 +859,7 @@ class Editor(W.QDialog):
             self.busy = "editing"
             self.modify(*data)
         elif op=="commit":
+            self.frames.clear()
             self.failed_edit = None
             self.history.append(data)
             self.redo_stack.clear()
@@ -766,6 +867,7 @@ class Editor(W.QDialog):
             self.schedule()
             self.status.setText("已更新局部图形。紫框为改动位置，请另存整版以保留修改。")
         elif op=="history":
+            self.frames.clear()
             self.schedule()
             self.status.setText("已更新整版编辑记录。")
         elif op=="save":
@@ -778,29 +880,63 @@ class Editor(W.QDialog):
             self.accept()
             return
         self.sync()
-        if self.pending and not self.busy:
-            self.delay.start()
+        if self.pending and not self.busy and not self.delay.isActive():
+            self.render()
 
-    def schedule(self):
-        if not self.bounds:
+    def schedule(self, *args, view_only=False):
+        if not self.bounds or self.preview_name:
             return
-        self.revision += 1
+        self.revision = (self.revision+1) & 0xffffffff
+        if self.generation is not None:
+            self.generation.value = self.revision
         self.pending = True
-        self.visible_specs = {tuple(it.data(Qt.UserRole)): COLORS[i%len(COLORS)]
-                              for i in range(self.layers.count())
-                              if (it:=self.layers.item(i)).checkState()==Qt.Checked}
+        if not view_only or self._visible_dirty:
+            self._visible_dirty = False
+            selected = {tuple(it.data(Qt.UserRole)): COLORS[i%len(COLORS)]
+                        for i in range(self.layers.count())
+                        if (it:=self.layers.item(i)).checkState()==Qt.Checked}
+            if selected != self.visible_specs and not self._preserve_preview:
+                self.canvas.image = None
+                self.ink_pixels = 0
+                self.canvas.beacons = []
+            self._preserve_preview = False
+            self.visible_specs = selected
+            self.sync()
         self.canvas.update()
-        self.sync()
+        # Coalesce wheel and drag events, then consume the newest viewport.
+        # Returning to a cached view needs no IPC or debounce delay.
+        if not self.busy and self.frames.entries and self._reuse(self._key()):
+            return
         self.delay.start()
 
+    def _key(self):
+        return (self.canvas.limits(),min(self.canvas.width(),4096),min(self.canvas.height(),4096),
+                tuple(self.visible_specs.items()))
+
+    def _reuse(self, key):
+        cached = self.frames.get(key)
+        if cached is None:
+            return False
+        self.delay.stop()
+        self.pending = False
+        image, self.canvas.caption, self.ink_pixels, self.canvas.beacons = cached
+        self.canvas.image = G.QImage(image)
+        self.canvas.image_box = key[0]
+        self.canvas.setToolTip(self.canvas.caption)
+        self.canvas.update()
+        return True
+
     def render(self):
-        if self.busy or not self.bounds:
+        if self.busy or not self.bounds or self.preview_name:
+            return
+        key = self._key()
+        if self._reuse(key):
             return
         self.pending = False
-        box = self.canvas.limits()
-        w,h = min(self.canvas.width(), 4096), min(self.canvas.height(),4096)
-        self.requested = self.revision, box, w,h
-        self.request("frame", self.visible_specs, box,w,h)
+        self._frame_key = key
+        box,w,h,_ = key
+        self.requested = self.revision, box,w,h
+        self.request("frame", self.visible_specs, box,w,h,self.revision)
 
     def edit_region(self):
         if not self.bounds or not self.current_spec():

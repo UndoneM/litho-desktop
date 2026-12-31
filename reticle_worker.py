@@ -50,7 +50,7 @@ class EditedIndex:
                 yield from gds_patch._boolean(p,[roi],"and")
 
 
-def detailed(polygons, box, w, h, colors, *, with_stats=False):
+def detailed(polygons, box, w, h, colors, *, with_stats=False, check=None):
     """Rasterize in device coordinates. Visibility marks never enter the index."""
     display = G.QImage(w, h, G.QImage.Format_RGB32)
     display.fill(G.QColor(BACKGROUND))
@@ -60,7 +60,9 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False):
     viewport = gdstk.rectangle((0, 0), (w, h))
     marked = visible = 0
     with G.QPainter(display) as p:
-        for item in polygons:
+        for i,item in enumerate(polygons):
+            if check is not None and not (i & 127):
+                check()
             color = brush[item.layer, item.datatype]
             pts = item.points
             pts[:, 0] = (pts[:, 0]-x0)*sx
@@ -109,19 +111,21 @@ def detailed(polygons, box, w, h, colors, *, with_stats=False):
     return (pixels, visible, marked) if with_stats else pixels
 
 
-def render(index, colors, box, width, height, patches):
+def render(index, colors, box, width, height, patches, *, check=None):
     """Return mapped RGB32 pixels. Overview brightness is never used for exposure."""
     w, h = int(width), int(height)
     if not (0 < w <= 4096 and 0 < h <= 4096):
         raise ValueError("预览尺寸无效")
     shapes, points = [], 0
     for shape in gds_patch.iter_polys(index, colors, box, patches):
+        if check is not None and not (len(shapes) & 255):
+            check()
         points += shape.size
         if len(shapes) >= 4500 or points > 55000:
             break
         shapes.append(shape)
     else:
-        pixels, visible, marked = detailed(shapes, box, w, h, colors, with_stats=True)
+        pixels, visible, marked = detailed(shapes, box, w, h, colors, with_stats=True, check=check)
         if not colors:
             return pixels, "未选择显示图层"
         if not visible:
@@ -142,7 +146,9 @@ def render(index, colors, box, width, height, patches):
 
     # The hierarchy excludes edits. A zero overview despite candidates
     # must not be presented as an empty layer or a complete rendering.
-    occ = gds_lod.overview(index, set(colors), box, w, h)
+    occ = gds_lod.overview(index, set(colors), box, w, h, check=check)
+    if check is not None:
+        check()
     low, high = int(occ.min()), int(occ.max())
     if not high:
         # The first polygon alone may have exceeded the vertex budget.
@@ -217,7 +223,7 @@ class Document(Session):
         if boxes:
             return tuple(fn(b[k] for b in boxes) for k,fn in enumerate((min,min,max,max)))
 
-    def dispatch(self, op, args):
+    def dispatch(self, op, args, *, check=None):
         if self.notice and op in ("edit","commit","history","save","extract"):
             raise ValueError("兼容预览仅供查看，不能编辑、曝光或另存。")
         if op == "inspect":
@@ -239,7 +245,7 @@ class Document(Session):
         if op == "view":
             return render(self.index, *args, self.patches)
         if op == "frame":
-            raw, caption = render(self.index, *args, self.patches)
+            raw, caption = render(self.index, *args, self.patches, check=check)
             background = G.QColor(BACKGROUND).rgb()
             rgb = np.frombuffer(raw,np.uint32)
             return raw,caption,int(np.count_nonzero(rgb != background))
@@ -279,7 +285,11 @@ class Document(Session):
         raise ValueError("未知版图命令")
 
 
-def serve(pipe, path):
+class _Superseded(Exception):
+    """A newer viewport is available. Editing and extraction never use this path."""
+
+
+def serve(pipe, path, generation=None):
     try:
         try:
             doc = Document(path)
@@ -290,7 +300,18 @@ def serve(pipe, path):
         while True:
             op, args = pipe.recv()
             try:
-                result = doc.dispatch(op, args)
+                if op=="frame" and generation is not None and len(args)==5:
+                    expected = args[-1]
+                    def check():
+                        if generation.value != expected:
+                            raise _Superseded()
+                    check()
+                    result = doc.dispatch(op, args[:-1], check=check)
+                    check()
+                else:
+                    result = doc.dispatch(op, args)
+            except _Superseded:
+                pipe.send(("superseded", None))
             except Exception as ex:
                 pipe.send(("error", str(ex)))
             else:

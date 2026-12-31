@@ -10,10 +10,11 @@ modules = (
     "window_chrome", "layout", "source", "zernike", "optics", "resist", "optimize", "process",
     "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan", "scan_ui", "scan_track3d", "scan_nce3d",
     "wafer_ui", "wafer_imaging", "wafer_inputs", "fidelity", "metrology_ui",
-    "orders_ui", "optimization_ui", "gds_ui", "gds_window", "gds_worker",
+    "orders_ui", "optimization_ui", "gds_ui", "gds_window", "gds_worker", "gds_preview_ui",
     "gds_compat", "gds_navigation", "gds_lod", "gds_patch", "gds_save", "reticle_cad", "reticle_worker", "drc_ui",
 )
-required = [*resources, *(f"{module}.py" for module in modules)]
+preview = "tmp/native/gds_preview.exe"
+required = [preview, *resources, *(f"{module}.py" for module in modules)]
 missing = [file for file in required if not (root / file).is_file()]
 if missing:
     raise SystemExit("缺少发布文件 " + ", ".join(missing))
@@ -22,6 +23,7 @@ a = Analysis(
     [str(root / "main.py")],
     pathex=[str(root), str(root / ".deps")],
     # onedir 模式下 "." 对应运行时的 sys._MEIPASS。
+    binaries=[(str(root / preview), ".")],
     datas=[(str(root / file), ".") for file in resources],
     hiddenimports=[*modules, "gdstk", "pyqtgraph", "scipy.fft", "scipy.ndimage",
                    "scipy.special", "scipy.optimize"],
