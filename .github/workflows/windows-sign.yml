@@ -44,6 +44,12 @@ jobs:
           if ($LASTEXITCODE) { throw 'Application dependencies failed.' }
           ./build.ps1
           ./signing/stage.ps1 -Stage App
+      - name: Check the independent signature verifier before any approval
+        run: |
+          python -m pip install --only-binary=:all: lief==1.0.0
+          if ($LASTEXITCODE) { throw 'Failed to install the independent signature checker.' }
+          python -B ./signing/check_verifier.py
+          if ($LASTEXITCODE) { throw 'Failed to validate the signature checker.' }
       - name: Upload the two project executables for signing
         if: inputs.sign
         id: app
@@ -71,13 +77,17 @@ jobs:
         env:
           PIN: ${{ vars.SIGNPATH_CERT_SHA256 }}
         run: |
-          python -m pip install --only-binary=:all: lief==1.0.0
-          if ($LASTEXITCODE) { throw 'Failed to install the independent signature checker.' }
           ./signing/accept-signed.ps1 -Stage App -SignedDirectory tmp/signed-app -CertificateSha256 $env:PIN
       - name: Compile installer with the checked application
         run: |
           ./build-installer.ps1
           ./signing/stage.ps1 -Stage Setup
+      - name: Check unsigned portable ZIP without publishing it
+        if: ${{ !inputs.sign }}
+        run: |
+          python -B package_release.py --zip
+          if ($LASTEXITCODE) { throw 'Unsigned portable ZIP verification failed.' }
+          ./signing/stage.ps1 -Stage CheckZip
       - name: Upload installer for signing
         if: inputs.sign
         id: setup
