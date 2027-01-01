@@ -38,7 +38,7 @@ class DiscoveryTests(unittest.TestCase):
         self.bin.mkdir(parents=True)
         for name in rcwa_eig._DLLS[0]:
             (self.bin / name).touch()
-        exe = self.root / "dist-v223" / "计算光刻研究工具" / "计算光刻研究工具.exe"
+        exe = self.root / "dist-v224" / "计算光刻研究工具" / "计算光刻研究工具.exe"
         with patch.object(sys, "frozen", True, create=True), \
                 patch.object(sys, "executable", str(exe)), \
                 patch.object(sys, "_MEIPASS", str(self.root), create=True), \

@@ -24,7 +24,7 @@ class CommandUiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        root = TMP / "v223"
+        root = TMP / "v224"
         root.mkdir(parents=True, exist_ok=True)
         folder = TemporaryDirectory(dir=root)
         self.addCleanup(folder.cleanup)

@@ -20,7 +20,10 @@ import litho.imaging.layout as layout
 import litho.imaging.source as source
 import litho.imaging.zernike as zernike
 import litho.core.config as config
-from litho.core import precision
+from litho.core import precision, simulation_host
+from litho.core.compute_priority import compute_priority
+from litho.imaging.exposure import calculate, axial_stack, execute
+from litho.imaging import focus_drift
 from litho.imaging import compute_backend
 from litho.ui.model_bar import ModelBar
 import litho.imaging.process as process
@@ -106,75 +109,6 @@ def line(owner,margin=0,vertical=False):
     return row
 def dump(obj):
     return json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False,default=lambda a:a.tolist())
-def calculate(c,kind,notify,stop):
-    started=time.perf_counter()
-    backend = compute_backend.backend_status(c)
-    if not backend['available']:
-        raise RuntimeError("无法使用指定的 GPU。"+backend['reason'])
-    notify(0., 'FFT · ' + (backend['device'] or backend['active'].upper()) +
-           (' · ' + backend['reason'] if backend['reason'] else ''))
-    if c.get("em_on"):
-        h=c["rcwa_order"]
-        method=precision.RCWA_METHODS[c.get("rcwa_method","full")]
-        notify(0., f"RCWA · {method} · 单次最多 {(2*h+1)**2} 个二维谐波 · 两个正交入射态 · 复反射振幅")
-    # Check the final sweep budget before rasterization or the first optimization round.
-    if kind != "single":
-        process._axes(c)
-    actual=layout.raster(c)
-    cfg=config.snapshot(c)
-    goal,bars=layout.reference(c,actual)
-    if c.get('mask_reference'):
-        if kind=='opt':
-            raise ValueError('当前是固定目标复测。请用曝光成像复算，或先选择「改用当前图为目标」再优化。')
-        cfg['pattern']=c['mask_reference']['pattern']
-        notify(0.,'按原设计计量 · 使用回编后的实际掩模')
-    if not np.any(actual):raise ValueError('实际掩模没有反射区域。')
-    if not np.any(goal):raise ValueError('空版图。请先在 CAD 中绘制，或选择标准图案。')
-    opt=None
-    if kind=='opt':
-        if not any(c[k] for k in ('smo_on','opc_on','sraf_on')):raise ValueError('请在联合优化中至少选中一个算法。')
-        opt=optimize.run(c,goal,lambda f,t:notify(.68*f,t),stop)
-        actual=opt['mask'];bars=opt['sraf']
-        cfg.update(source='custom',source_points=opt['source_points'])
-        if stop():raise InterruptedError()
-        opt['baseline']=optics.Optics(dict(c,source='custom',source_points=opt['initial_source_points']),goal,cancel=stop).image(c['focus'])
-        opt['after_image']=optics.Optics(cfg,actual,cancel=stop).image(c['focus'])
-    if kind=='single':
-        cfg.update(focus_span=0.,focus_steps=1,dose_mode='fixed')
-    offset=.68 if opt is not None else 0
-    result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal,assist_mask=bars)
-    if stop():raise InterruptedError()
-    if c.get('em_on'):
-        cache=compute_backend.response_cache_info()
-        notify(1., f"电磁响应缓存（进程累计） · 命中 {cache['hits']} · 新算 {cache['misses']}")
-    actual_backend=compute_backend.backend_status(c)
-    if actual_backend['active']!=backend['active']:
-        notify(1., '自动切换至 CPU · '+actual_backend['reason'])
-    return dict(original=c,c=cfg,backend=actual_backend,result=result,sraf=bars,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
-
-def axial_stack(record, notify, stop):
-    """补算多个离焦面的光强，保留原单焦面曝光的掩模、光源、计量与剂量。"""
-    cfg, initial = record['c'], record['original']
-    span, nf = initial['focus_span'], initial['focus_steps']
-    if span <= 0 or nf < 2:
-        span, nf = 80., 9
-    cfg = dict(cfg, focus_span=span, focus_steps=nf+(nf%2==0), dose_mode='fixed')
-    n, focus, *_ = process._axes(cfg)
-    images = np.empty((len(focus), n, n))
-    engine = optics.Optics(cfg, record['mask'], cancel=stop)
-    for i, z in enumerate(focus):
-        if stop():
-            raise InterruptedError()
-        if i == len(focus)//2:
-            images[i] = record['result']['images'][0]
-        else:
-            images[i] = engine.image(float(z))
-        if not np.isfinite(images[i]).all():
-            raise ValueError('截面光强存在非有限值，请检查输入。')
-        notify((i+1)/len(focus), f"空中像截面   {i+1}/{len(focus)}   离焦 {z:+g} nm")
-    return focus, images
-
-
 class FileTask(C.QThread):
     tick=C.Signal(float,str)
     def __init__(self,parent,name,operation,args):
@@ -206,20 +140,40 @@ class Worker(C.QThread):
     tick=C.Signal(float,str)
     def __init__(self,c,kind,parent):
         super().__init__(parent);self.c=c;self.kind=kind;self.stop=threading.Event();self.error=None;self.output=None
+    def _solve(self):
+        cfg=self.c['c'] if self.kind=='section' else self.c
+        if (simulation_host.should_isolate(cfg) or self.kind=='opt'
+                or cfg.get('focus_steps',1)>=41):
+            self.tick.emit(0.,'后台计算进程 · 界面独立运行，可查看日志或取消')
+            payload=self.c
+            if self.kind=='section':
+                # 留下补算必需的数据，不发送已生成的 Qt 对照图、浏览缓存或导出记录。
+                payload={k:self.c[k] for k in ('c','original','mask')}
+                payload['result']={'images':self.c['result']['images']}
+            return simulation_host.run(execute,(payload,self.kind),self.tick.emit,self.stop.is_set)
+        if self.kind=='section':
+            return axial_stack(self.c,self.tick.emit,self.stop.is_set)
+        return calculate(self.c,self.kind,self.tick.emit,self.stop.is_set)
     def run(self):
+        with compute_priority():
+            self._compute()
+    def _compute(self):
         try:
             if self.stop.is_set():return
-            if self.kind=='orders':
+            if self.kind=='drift':
+                args=(self.c['c'],self.c['mask'],self.c['result']['focus'])
+                self.output=simulation_host.run(focus_drift.compare,args,self.tick.emit,self.stop.is_set)
+            elif self.kind=='orders':
                 from litho.ui.imaging.orders_ui import Spectrum
                 cfg,mask=self.c
                 self.tick.emit(0.,'准备掩模频谱…')
                 self.output=Spectrum(cfg,layout.raster(cfg) if mask is None else mask,
                                      self.tick.emit,self.stop.is_set)
             elif self.kind=='section':
-                self.output=axial_stack(self.c,self.tick.emit,self.stop.is_set)
+                self.output=self._solve()
             else:
                 started=time.perf_counter()
-                self.output=calculate(self.c,self.kind,self.tick.emit,self.stop.is_set)
+                self.output=self._solve()
                 if result_browser.large(self.output) and not self.stop.is_set():
                     self.tick.emit(1.,'准备大图浏览和首个工况的全分辨率显影…')
                     result_browser.prepare(self.output, self.stop.is_set)
@@ -406,7 +360,18 @@ class Settings(W.QScrollArea):
                 v.insertWidget(3,fold);v.insertWidget(4,panel)
         v.addStretch()
         self.sections[6][0].setToolTip(ui_terms.FIELD_TIPS['smo_on'].split('\n')[0])
+        # 计算时保留滚动、折叠和工具提示。只锁定编辑区及顶层的修改按钮。
+        self._locked=[]
+        self._inputs=[w for w in box.findChildren(W.QWidget, options=Qt.FindDirectChildrenOnly)
+                      if isinstance(w,(W.QCheckBox,W.QPushButton))]+[p for _,p in self.sections]
         self.load(config.defaults())
+    def set_busy(self,busy):
+        if busy and not self._locked:
+            self._locked=[w for w in self._inputs if w.isEnabled()]
+            for w in self._locked:w.setEnabled(False)
+        elif not busy:
+            for w in self._locked:w.setEnabled(True)
+            self._locked.clear()
     def expand(self,i):
         fold,panel=self.sections[i];fold.setChecked(True)
         self.scroll_target=panel
@@ -629,7 +594,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.23');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.24');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -730,7 +695,12 @@ class Window(W.QMainWindow):
         self.integration.setWordWrap(True)
         self.integration.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
         self.integration.setStyleSheet('background:#e0f1ef;color:#16605d;border-radius:4px;padding:3px 8px;')
-        panel.addWidget(self.integration)
+        self.drift_btn=button('穿焦漂移',self.inspect_drift)
+        self.drift_btn.setToolTip('查看空中像重心随离焦的变化，可与关闭六镜投影镀膜的结果对照。')
+        self.drift_btn.hide()
+        strip=W.QHBoxLayout()
+        strip.addWidget(self.integration,1);strip.addWidget(self.drift_btn)
+        panel.addLayout(strip)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
         # Reserve room for the panel headers, coordinate readouts and axes.
         # On short screens only the result scrolls, leaving the controls visible.
@@ -748,6 +718,7 @@ class Window(W.QMainWindow):
         self.comparison=Comparison();result_tab(self.comparison,'优化前后对照',390)
         self.tabs.setTabEnabled(2,False)
         self.summary=label('尚未计算','muted');self.summary.setWordWrap(True);panel.addWidget(self.summary)
+        self.summary.setMinimumHeight(2*self.summary.fontMetrics().lineSpacing()+2)
         self.sliders=[]
         self.browser=result_browser.Browser(self)
         self.browser.ready.connect(self._show_frame)
@@ -919,7 +890,8 @@ class Window(W.QMainWindow):
         if self._run_log is not None:self._run_log.extend(lines)
         self.logs.appendPlainText('\n'.join(lines[-10000:]))
         self.progress.setValue(round(f*1000))
-        self.status.setText(t)
+        if not (self.worker and self.worker.stop.is_set()):
+            self.status.setText(t)
     def save_log(self):
         self._flush_progress()
         f,_=W.QFileDialog.getSaveFileName(self,'保存计算日志','计算日志.txt','文本 (*.txt)')
@@ -1010,7 +982,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻研究工具 V2.23    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻研究工具 V2.24    ·    '+self.nav.tabText(i))
         self.chip_btn.setVisible(i==0)
         if i==2:
             self._open_scan()
@@ -1034,6 +1006,7 @@ class Window(W.QMainWindow):
             self.empty.setText('选择版图和照明后，点击右下角的「单焦面曝光」或「运行扫焦」。' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
     def display(self,ready):
         self.empty.setVisible(not ready)
+        if not ready:self.drift_btn.hide()
         for w in (self.tabs,self.stats_box,self.integration,self.summary,self.browse):w.setVisible(ready)
     def mark(self):
         self._revision+=1
@@ -1236,7 +1209,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('V2.23 研究功能','docs/RESEARCH_22.md'),
+        for name,file in [('使用说明','README.md'),('V2.24 研究功能','docs/RESEARCH_22.md'),
                           ('掩模缺陷','docs/MASK_PHYSICS.md'),('制造规则','docs/MRC.md'),
                           ('逆向光刻','docs/ILT.md'),('全芯片分块','docs/CHIP_BATCH.md'),
                           ('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),
@@ -1247,7 +1220,8 @@ class Window(W.QMainWindow):
             view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
         dlg.exec();dlg.deleteLater()
     def enable(self,on):
-        for w in [self.settings,self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
+        self.settings.set_busy(not on)
+        for w in [self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
         self.precision_bar.setEnabled(on)
         self.nav.setEnabled(on);self.stop.setEnabled(not on)
         self.tour_btn.setEnabled(on)
@@ -1259,13 +1233,28 @@ class Window(W.QMainWindow):
         self._selection_controls()
     def _selection_controls(self):
         ready=not self.refreshing and not self.refresh_failed and self.worker is None and self.mode!=2 and self.run.isEnabled()
+        self.browse.setEnabled(self.record is not None and (self.run.isEnabled() or self._browse_previous()))
         self.adopt.setEnabled(ready and self.record is not None)
         self.export_btn.setEnabled(ready and self.record is not None and self.file_task is None)
         self.file_actions[0].setEnabled(self.file_task is None and self.worker is None and self.run.isEnabled())
         self.file_actions[1].setEnabled(self.file_task is None)
         self.stats_btn.setEnabled(ready and self.record is not None)
+        self.drift_btn.setEnabled(ready and self.record is not None)
         self.view.compute.setEnabled(ready)
         self.view.setEnabled(not (self.refreshing or self.refresh_failed))
+    def _browse_previous(self):
+        return bool(self.worker and self.worker.kind in ('single','process','opt')
+                    and self.waiting_worker is None and self.record and not self.closing)
+    def inspect_drift(self):
+        if (not self.record or self.worker or self.closing or self.mode==2
+                or 'centroid_nm' not in self.record['result']):return
+        from litho.ui.imaging import drift_ui
+        if not drift_ui.show(self,self.record,self._point()[0]):return
+        self.enable(False);self.progress.setValue(0)
+        self.status.setText('仅关闭投影镀膜，重算同一组焦面…')
+        w=self.worker=Worker(self.record,'drift',self)
+        w.tick.connect(self.progress_update);w.finished.connect(self.complete)
+        w.start()
     def start_section(self):
         if self.refreshing or self.refresh_failed or self.worker or self.record is None or len(self.record['result']['focus'])!=1:
             return
@@ -1325,11 +1314,15 @@ class Window(W.QMainWindow):
             w.start()
         else:
             self.waiting_worker=w
+        self._selection_controls()
     def progress_update(self,f,t):
         self._progress_batch.append((f,t,self._log_line(f"{100*f:5.1f}%  {t}")))
         if not self._log_timer.isActive():self._log_timer.start(60)
     def interrupt(self):
-        if self.worker:self.worker.stop.set();self.status.setText('正在安全取消…')
+        if self.worker:
+            self.worker.stop.set()
+            self.stop.setEnabled(False)
+            self.status.setText('正在安全取消…')
     def complete(self):
         self._flush_progress()
         w=self.worker;self.worker=None
@@ -1337,6 +1330,13 @@ class Window(W.QMainWindow):
             if w.error:
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
+            elif w.kind=='drift':
+                result=self.record['result']
+                result.update(w.output)
+                msg='穿焦对照 · 关闭六镜投影镀膜 · '+focus_drift.describe(result['focus'],result['centroid_no_tmm_nm'])
+                self.record['log']=self.record.get('log','')+'\n'+msg
+                self.status.setText(msg);self.progress.setValue(1000)
+                if not self.closing:C.QTimer.singleShot(0,self.inspect_drift)
             elif w.kind=='orders':
                 import litho.ui.imaging.orders_ui as orders_ui
                 orders_ui.show_orders(self,*w.c,data=w.output,combined=True)
@@ -1368,6 +1368,7 @@ class Window(W.QMainWindow):
         self.displayed=None
         self.display(True);self.record=record;self.stale=False
         c=record['c'];r=record['result'];opt=record['opt']
+        self.drift_btn.setVisible('centroid_nm' in r)
         self.integration.setText('本次结果  ·  '+slit_profile.integration_summary(c))
         self.integration.setToolTip('按生成这组结果时的配置显示。修改左侧设置后需要重新计算。\n'+
                                     (slit_profile.sampling_text(c.get('scan_count',5),c.get('slit_width',2.5))
@@ -1404,7 +1405,7 @@ class Window(W.QMainWindow):
         self.status.setText(f"{state}   ·   {record['seconds']:.2f} s    |    {len(r['focus'])} 焦面 × {len(r['dose'])} 剂量")
         self.enable(True)
     def pick(self,i,j):
-        if self.worker or self.closing:return
+        if self.closing or (self.worker and not self._browse_previous()):return
         for w,v in zip(self.sliders,[i,j]):
             w.blockSignals(True);w.setValue(v);w.blockSignals(False)
         self.tabs.setCurrentIndex(0);self.draw()
@@ -1413,7 +1414,7 @@ class Window(W.QMainWindow):
     def _point(self):
         return tuple(w.value() for w in self.sliders)
     def draw(self,*args):
-        if not self.record or self.mode==2 or self.closing or self.worker:return
+        if not self.record or self.mode==2 or self.closing or (self.worker and not self._browse_previous()):return
         rec=self.record
         key=i,j=self._point()
         if rec['kind']!='single':
@@ -1493,6 +1494,12 @@ class Window(W.QMainWindow):
         self.preview_timer.stop()
         rec=self.record;c=rec['c'];r=rec['result'];i,j=key
         self.current_img=im=r['images'][i];self.current_dose=d=float(r['dose'][j]);self.current_focus=f=float(r['focus'][i])
+        if 'centroid_nm' in r:
+            ref=focus_drift.reference(r['focus'],c['focus'])
+            dy=r['centroid_nm'][i,1]-r['centroid_nm'][ref,1]
+            if abs(dy)<.005:dy=0.
+            self.drift_btn.setText(f'穿焦漂移 · ΔY {dy:+.2f} nm' if np.isfinite(dy) else '穿焦漂移 · 无信号')
+            self.drift_btn.setToolTip(f"相对离焦 {r['focus'][ref]:+g} nm 的全图空中像重心变化，不能代替单线位置。\n点此查看 Y 曲线、XY 读数和投影镀膜对照。")
         dev,v,by=frame
         self.dev=dev
         peak=r.get('sraf_peak')
@@ -1526,6 +1533,7 @@ class Window(W.QMainWindow):
         if self.waiting_worker is not None:
             w,self.waiting_worker=self.waiting_worker,None
             w.start()
+            self._selection_controls()
         elif self.closing:
             C.QTimer.singleShot(0,self.close)
     def _finish_close(self):
@@ -1657,6 +1665,18 @@ def smoke(q,w):
         assert np.isfinite(engine.image()).all()
         used = engine.electromagnetic._executed
         assert len(used) == 48 and set(used.values()) == set(range(1,21))
+        # 正式 EXE 的独立进程也必须可求解并复用 RCWA，排除子进程缺模块。
+        trial=dict(precision.engineering_example(),compute_backend="gpu",em_on=True,
+                   mask3d_on=False,focus_steps=3,dose_mode="fixed")
+        args=simulation_host.run(execute,(trial,"process"),lambda *_:None,lambda:False)
+        result=args['result']
+        ref=simulation_host.run(focus_drift.compare,(trial,args['mask'],result['focus']),
+                                lambda *_:None,lambda:False)
+        assert len(result['rcwa_reports'])==48
+        assert abs(np.diff(result['centroid_nm'][[0,-1],1])[0]+5.24953)<.01
+        assert np.max(abs(ref['centroid_no_tmm_nm'][:,1]))<1e-6
+        assert abs(np.diff(result['h_center_nm'][[0,-1]])[0]+7.82356)<.01
+        simulation_host.shutdown()
     assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
     assert scan.run(sample)['image_etc']['changed_fields'] == 1
     # A packaged calibration must survive a MAT round trip and reach ETC.

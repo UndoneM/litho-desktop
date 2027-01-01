@@ -169,6 +169,7 @@ class _Plot(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.data = None
+        self._background = None
         self.view = 0
         self.metric_key = "cd"
         self.setMinimumSize(680, 355)
@@ -182,9 +183,33 @@ class _Plot(QWidget):
 
     def paintEvent(self, event):
         with QPainter(self) as p:
-            self.draw(p, self.size())
+            size = self.size()
+            box = self.area(size)
+            d = self.data
+            # Dense windows can have 90,601 cells. Only cache the screen
+            # background when no cell labels move to make room for a marker.
+            if d is None or d.passed.size < 1024 or (not self.view and
+                    box.width() >= 47*len(d.focus) and box.height() >= 21*len(d.dose)):
+                self._background = None
+                self.draw(p, size)
+                return
+            ratio = self.devicePixelRatioF()
+            key = (size, ratio, self.font(), self.view, self.metric_key)
+            if self._background is None or self._background[0] != key:
+                image = QImage(size*ratio, QImage.Format_RGB32)
+                if image.isNull():
+                    self.draw(p, size)
+                    return
+                image.setDevicePixelRatio(ratio)
+                with QPainter(image) as layer:
+                    self.draw(layer, size, background=True)
+                self._background = key, image
+            p.drawImage(0, 0, self._background[1])
+            p.setRenderHint(QPainter.Antialiasing)
+            self._selection(p, box)
+            self._readout(p, size.width(), size.height())
 
-    def draw(self, p, size):
+    def draw(self, p, size, *, background=False):
         w, h = size.width(), size.height()
         p.fillRect(0, 0, w, h, Qt.white)
         p.setRenderHint(QPainter.Antialiasing)
@@ -200,10 +225,12 @@ class _Plot(QWidget):
         _text(p, QRectF(0, 7, w-17, 32), d.summary, 12, INK, True, Qt.AlignRight)
         _line(p, 16, 44, w-16, 44)
         if self.view:
-            self._curves(p, box)
+            self._curves(p, box, background)
         else:
-            self._heatmap(p, box)
-        self._readout(p, w, h)
+            self._heatmap(p, box, background)
+        if not background:
+            self._selection(p, box)
+            self._readout(p, w, h)
 
     def _readout(self, p, w, h):
         d = self.data
@@ -287,7 +314,23 @@ class _Plot(QWidget):
         _text(p, QRectF(-110, -13, 220, 26), yname, 13, INK, True)
         p.restore()
 
-    def _heatmap(self, p, box):
+    @staticmethod
+    def _dense_cells(p, box, a, stops, lo, hi):
+        # One screen pixel source per sample. Focus increases rightwards,
+        # dose upwards. Use the same linear colour ramp as labelled cells.
+        values = a.T[::-1]
+        valid = np.isfinite(values)
+        t = (values[valid]-lo)/(hi-lo) if hi > lo else .5
+        ramp = np.linspace(0., 1., len(stops))
+        colors = np.array([QColor(code).getRgb()[:3] for code in stops])
+        rgb = np.empty((*values.shape, 3), np.uint8)
+        rgb[~valid] = QColor(MISSING).getRgb()[:3]
+        for channel, levels in enumerate(colors.T):
+            rgb[..., channel][valid] = np.rint(np.interp(t, ramp, levels))
+        h, w = values.shape
+        p.drawImage(box, QImage(rgb.data, w, h, rgb.strides[0], QImage.Format_RGB888))
+
+    def _heatmap(self, p, box, background):
         d = self.data
         a = d.values[self.metric_key]
         valid = a[np.isfinite(a)]
@@ -318,24 +361,30 @@ class _Plot(QWidget):
             return QRectF(x0+i*dx, y0-(j+1)*dy, dx, dy)
 
         p.setRenderHint(QPainter.Antialiasing, False)
-        for (i, j), v in np.ndenumerate(a):
-            r = cell(i, j)
-            color = QColor(MISSING)
-            if np.isfinite(v):
-                color = _color(stops, (v-lo)/(hi-lo) if hi > lo else .5)
-            p.fillRect(r, color)
-            if min(dx, dy) > 5:
-                p.setPen(QPen(Qt.white, 1))
-                p.drawRect(r)
-            marked = (i, j) == d.current or (d.found and (i, j) == d.best)
-            if dx >= 47 and dy >= 21 and (not marked or dy > 55):
-                if marked:
-                    r.translate(0, 19)
-                _text(p, r, _num(v, 4), 11, INK if color.lightness() > 123 else "#ffffff")
+        if background and min(dx, dy) <= 5:
+            self._dense_cells(p, box, a, stops, lo, hi)
+        else:
+            for (i, j), v in np.ndenumerate(a):
+                r = cell(i, j)
+                color = QColor(MISSING)
+                if np.isfinite(v):
+                    color = _color(stops, (v-lo)/(hi-lo) if hi > lo else .5)
+                p.fillRect(r, color)
+                if min(dx, dy) > 5:
+                    p.setPen(QPen(Qt.white, 1))
+                    p.drawRect(r)
+                marked = (i, j) == d.current or (d.found and (i, j) == d.best)
+                if dx >= 47 and dy >= 21 and (not marked or dy > 55):
+                    if marked:
+                        r.translate(0, 19)
+                    _text(p, r, _num(v, 4), 11, INK if color.lightness() > 123 else "#ffffff")
 
         # 画实际合格格点集合的外轮廓，保持孔洞和不连续区域。
         p.setRenderHint(QPainter.Antialiasing)
-        for i, j in zip(*np.nonzero(d.passed)):
+        padded = np.pad(d.passed, 1)
+        interior = (padded[:-2, 1:-1] & padded[2:, 1:-1] &
+                    padded[1:-1, :-2] & padded[1:-1, 2:])
+        for i, j in zip(*np.nonzero(d.passed & ~interior)):
             r = cell(i, j)
             for u, v, start, end in (
                 (i-1, j, r.topLeft(), r.bottomLeft()), (i+1, j, r.topRight(), r.bottomRight()),
@@ -346,7 +395,24 @@ class _Plot(QWidget):
                     p.drawLine(start, end)
         if d.found:
             self._marker(p, cell(*d.best).center(), True)
-        self._marker(p, cell(*d.current).center(), False)
+
+    def _selection(self, p, box):
+        d = self.data
+        if not self.view:
+            i, j = d.current
+            x = box.left() + (i+.5)*box.width()/len(d.focus)
+            y = box.bottom() - (j+.5)*box.height()/len(d.dose)
+            self._marker(p, QPointF(x, y), False)
+            return
+        _, family, _, active = d.series(self.view)
+        xs, ys, *_ = self._coordinates(box)
+        self._series(p, family, xs, ys, [active], active)
+        for index, best in ((d.best, True), (d.current, False)):
+            if best and not d.found:
+                continue
+            k, m = index[::-1] if self.view == 1 else index
+            if np.isfinite(ys[k, m]):
+                self._marker(p, QPointF(xs[m], ys[k, m]), best)
 
     def _coordinates(self, box):
         """绘制与拾取共用物理坐标。单次曝光置于横轴中心。"""
@@ -366,7 +432,7 @@ class _Plot(QWidget):
 
         return xs, y(cd), lo, hi, y
 
-    def _curves(self, p, box):
+    def _curves(self, p, box, background):
         d = self.data
         x, family, cd, active = d.series(self.view)
         xs, ys, lo, hi, y = self._coordinates(box)
@@ -395,7 +461,12 @@ class _Plot(QWidget):
             return
 
         # 当前曲线最后绘制。无效点断线，孤立的有效点仍然可见、可选。
-        for k in [n for n in range(len(family)) if n != active] + [active]:
+        indices = (k for k in range(len(family)) if background or k != active)
+        self._series(p, family, xs, ys, indices)
+
+    @staticmethod
+    def _series(p, family, xs, ys, indices, active=None):
+        for k in indices:
             t = (family[k]-family[0])/(family[-1]-family[0]) if len(family) > 1 else .5
             color = _color(SERIES, t)
             chosen = k == active
@@ -411,13 +482,6 @@ class _Plot(QWidget):
                 for pt in points:
                     p.drawEllipse(pt, radius, radius)
             p.setBrush(Qt.NoBrush)
-
-        for index, best in ((d.best, True), (d.current, False)):
-            if best and not d.found:
-                continue
-            k, m = index[::-1] if self.view == 1 else index
-            if np.isfinite(ys[k, m]):
-                self._marker(p, QPointF(xs[m], ys[k, m]), best)
 
     def hit(self, pos):
         box = self.area(self.size())
@@ -564,6 +628,7 @@ class Analysis(QWidget):
         """传入目标掩模和工艺矩阵。result 为 None 时清空。"""
         data = _Window(c, mask, result) if result is not None else None
         self.plot.data = data
+        self.plot._background = None
         self.best_button.setText("最优点" if data is None or data.has_window else "候选点")
         self.best_button.setEnabled(data is not None and data.found)
         self.export_button.setEnabled(data is not None)

@@ -206,7 +206,7 @@ class Electromagnetic:
 
         def compute():
             from .source_pool import gpu_lane, reserve_source
-            with reserve_source(self._source_bytes, cancel):
+            with reserve_source(self._source_bytes, cancel, self.c):
                 m, info = _solve(self.c, self.mask, sx, sy, cancel)
             gpu = any(part.startswith("GPU 矩阵乘") for part in info["backend"].split(" / "))
             with self._execution_lock:

@@ -1,10 +1,111 @@
-"""通过 SciPy 的 Cython LAPACK 包装器释放 GIL，供多照明点并行求解。"""
+"""RCWA 复双精度稠密运算。长时间的原生运算须让出 GIL。"""
+from contextlib import contextmanager
 import ctypes as ct
 from functools import lru_cache
+from pathlib import Path
 import sys
+from threading import Lock
+import warnings
 
 import numpy as np
 from scipy import linalg
+
+
+def _numpy_blas():
+    """发行包里 NumPy 的 ILP64 OpenBLAS 与 rcwa._BLAS 是两个独立 DLL。"""
+    if sys.platform == "win32":
+        try:
+            get = ct.WinDLL("kernel32").GetModuleHandleW
+            get.argtypes = [ct.c_wchar_p]
+            get.restype = ct.c_void_p
+            folder = Path(np.__file__).parent.parent / "numpy.libs"
+            for dll in folder.glob("*openblas*.dll"):
+                # 只访问 NumPy 已加载的模块，不搜索或加载其他 BLAS。
+                handle = get(str(dll))
+                if handle:
+                    lib = ct.CDLL(dll.name, handle=handle)
+                    try:
+                        read = lib.scipy_openblas_get_num_threads64_
+                        write = lib.scipy_openblas_set_num_threads64_
+                    except AttributeError:
+                        continue
+                    read.argtypes = []
+                    write.argtypes = [ct.c_int]
+                    write.restype = None
+                    return read, write
+        except (AttributeError, OSError):
+            pass
+    return None
+
+
+_NUMPY_BLAS = _numpy_blas()
+_lock = Lock()
+_active = 0
+_previous = 1
+
+
+@contextmanager
+def numpy_single_thread():
+    """预取、单源和 Xgeev 残差检查可重叠，只在最后一次退出时恢复。"""
+    global _active, _previous
+    if _NUMPY_BLAS is None:
+        yield
+        return
+    get, set_threads = _NUMPY_BLAS
+    with _lock:
+        if not _active:
+            _previous = get()
+            if _previous != 1:
+                set_threads(1)
+        _active += 1
+    try:
+        yield
+    finally:
+        with _lock:
+            _active -= 1
+            if not _active and _previous != 1:
+                set_threads(_previous)
+
+
+def gemm(a, b):
+    # 发行包的 scipy.linalg.blas.zgemm 整次调用持有 GIL。NumPy matmul
+    # 在 BLAS 调用中释放 GIL，沿用列主序输出，避免下一步分解再转置。
+    a, b = np.asarray(a), np.asarray(b)
+    if (_NUMPY_BLAS is not None and a.ndim == b.ndim == 2
+            and a.dtype == b.dtype == np.complex128 and min(a.shape + b.shape) > 1):
+        with numpy_single_thread():
+            return np.matmul(a, b, order="F")
+    return linalg.blas.zgemm(1., a, b)
+
+
+def solve(a, b):
+    """与 SciPy 1.17 一般复矩阵求解相同的 LU 步骤，分开调用以释放 GIL。"""
+    a, b = np.asarray(a), np.asarray(b)
+    if not (a.ndim == b.ndim == 2 and a.dtype == b.dtype == np.complex128
+            and 1 < len(a) == a.shape[1] == len(b) and b.size):
+        return linalg.solve(a, b, assume_a="gen")
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        raise ValueError("array must not contain infs or NaNs")
+
+    # _batched_linalg._solve 和 zgesv 均长时间持有 GIL。zgetrf、zgetrs
+    # 和 zgecon 独立入口释放 GIL。只覆盖私有列主序副本，保留后端重试输入。
+    # 与发行版 SciPy 1.17 的一般矩阵分支保持相同的范数和病态警告阈值。
+    anorm = np.linalg.norm(a, ord=np.inf)
+    lu, piv, info = linalg.lapack.zgetrf(a.copy(order="F"), overwrite_a=True)
+    if info > 0:
+        raise np.linalg.LinAlgError("Matrix is singular.")
+    if info < 0:
+        raise ValueError(f"ZGETRF 参数 {-info} 无效")
+    x, info = linalg.lapack.zgetrs(lu, piv, b.copy(order="F"), overwrite_b=True)
+    if info:
+        raise ValueError(f"ZGETRS 参数 {-info} 无效")
+    rcond, info = linalg.lapack.zgecon(lu, anorm, norm="I")
+    if info < 0:
+        raise ValueError(f"ZGECON 参数 {-info} 无效")
+    if info or not np.isfinite(rcond) or rcond < np.finfo(float).eps:
+        warnings.warn(f"Ill-conditioned matrix (rcond={rcond}): result may not be accurate.",
+                      linalg.LinAlgWarning, stacklevel=2)
+    return x
 
 
 # 仅接受已验证的 SciPy LP64 Cython 接口。绝不直接调用 Fortran 导出符号

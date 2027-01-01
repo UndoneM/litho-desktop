@@ -1,6 +1,6 @@
 """Desktop-only browsing of completed, immutable process windows.
 
-The worker produces full-precision data only. Thumbnails never enter metrology,
+Only full-precision frames are published. Thumbnails never enter metrology,
 the result cache, exports, photon statistics, or the optimization objective.
 """
 from collections import OrderedDict
@@ -16,12 +16,33 @@ import litho.optimization.replay_resist as replay_resist
 
 def large(record):
     c = record['c']
-    return c['n'] >= 1024 or (c['pattern'] == 'custom' and c['n'] >= 512)
+    # Worker.run checks this before prepare(), Window.draw after bind().
+    # Keep synchronous picks for tiny standalone records presented directly
+    # without a worker. All desktop sweeps (including 128x128) get previews.
+    if c['n'] >= 1024 or (c['pattern'] == 'custom' and c['n'] >= 512):
+        return True
+    if c['n'] <= 128 and '_browser_id' in record and '_air_preview' not in record:
+        return False
+    return record['result']['passed'].size > 1
 
 
 def _immutable(array):
     # Only mark arrays owned by the completed simulation, not the input settings.
     array.flags.writeable = False
+    # Protocol 5 may reconstruct a view over the solver's private byte
+    # allocation via a writable memoryview. Bind the same bytes directly
+    # to a frozen ndarray owner so the viewer need not CRC every plane.
+    root = array
+    while isinstance(root.base, np.ndarray):
+        root = root.base
+    if isinstance(root.base, memoryview):
+        storage = root.base.obj
+        if (isinstance(storage, np.ndarray) and storage.flags.owndata
+                and storage.dtype == np.uint8 and storage.ndim == 1
+                and storage.nbytes == array.nbytes and array.flags.c_contiguous
+                and storage.ctypes.data == array.ctypes.data):
+            storage.flags.writeable = False
+            return storage.view(array.dtype).reshape(array.shape)
     return array
 
 
@@ -29,15 +50,29 @@ def thumbnails(record, stop):
     result = record['result']
     images = result['images']
     nf, n, _ = images.shape
-    width = process._preview_side(nf)
-    if not width or n < width or n % width:
+    width = min(n, process._preview_side(nf))
+    if not width or n % width:
         return
-    thumbs = np.empty((nf, width, width), np.float32)
+    # The small-grid sweep does not retain a latent preview. Diffuse once
+    # per focus here, never on the GUI thread or once per slider movement.
+    c = record['c']
+    need_field = n <= 512 and not c['stochastic_on'] and 'latent_preview' not in result
+    fields = np.empty((nf, width, width), np.float32) if need_field else None
+    thumbs = images if width == n else np.empty((nf, width, width), np.float32)
     for i, img in enumerate(images):
         if stop():
             raise InterruptedError()
-        process._store_preview(thumbs[i], img)
-    record['_air_preview'] = thumbs
+        if thumbs is not images:
+            process._store_preview(thumbs[i], img)
+        if fields is not None:
+            latent = resist.develop(c, img, 1.)['latent']
+            if width == n:
+                fields[i] = latent
+            else:
+                process._store_preview(fields[i], latent)
+    record['_air_preview'] = _immutable(thumbs)
+    if fields is not None:
+        record['_latent_preview'] = _immutable(fields)
 
 
 def preview(record, i, j):
@@ -45,16 +80,16 @@ def preview(record, i, j):
     result = record['result']
     c = record['c']
     optical = record.get('_air_preview')
-    field = result.get('latent_preview')
+    if optical is None and c['n'] <= 512:
+        optical = result.get('images')
+    field = result.get('latent_preview', record.get('_latent_preview'))
     air = None if optical is None else optical[i]
     if c['stochastic_on']:
         return air, None
-    if field is None:
-        if air is not None and c['n']==len(air):
-            return air, resist.develop(c,air,result['dose'][j])['resist']
-        return air, None
     if '_fixed_preview' in result:
         return air, result['_fixed_preview'][i]
+    if field is None:
+        return air, None
     contrast = result.get('_contrast_preview')
     if contrast is None:
         levels = field[i]
@@ -109,7 +144,7 @@ def full_frame(record, key, stop):
         if c['pattern'] == 'custom' and '_distance_map' in record:
             c = dict(c, _target_distances=record['_distance_map'])
         metrics = process.metrics(c, record['goal'], dev)
-    _immutable(dev['resist'])
+    dev['resist'] = _immutable(dev['resist'])
     return (dev, *metrics)
 
 
@@ -118,8 +153,10 @@ def prepare(record, stop):
     if not large(record):
         return
     result = record['result']
-    for array in (record['mask'], record['goal'], result['images']):
-        _immutable(array)
+    shared = record['goal'] is record['mask']
+    record['mask'] = _immutable(record['mask'])
+    record['goal'] = record['mask'] if shared else _immutable(record['goal'])
+    result['images'] = _immutable(result['images'])
     if max(result['passed'].shape) > 1:
         thumbnails(record, stop)
     if record['c']['pattern'] == 'custom' and record['c']['stochastic_on']:

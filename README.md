@@ -1,14 +1,20 @@
-# 计算光刻研究工具 V2.23 · Windows
+# 计算光刻研究工具 V2.24 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.23 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.24 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
 
-## V2.23 自定义 RCWA 光源并行数
+## V2.24 后台求解与穿焦漂移
+
+并行 RCWA、联合优化、大网格曝光和整片晶圆曝光使用独立计算进程。计算期间可以展开配置、查看日志、浏览上一次扫焦结果或取消。修改模型、采用工况和切换主界面需等任务完成或取消。
+
+在「曝光成像」运行扫焦，点结果栏的「穿焦漂移」。可以查看空中像重心随离焦的曲线。标准 H 或 H/V 线组还会列出最下方 H 线的显影中心。点「计算关闭六镜镀膜的对照」，程序保留 RCWA 掩模响应和照明，只关闭物镜镀膜。详见[穿焦对照与读数](docs/RESEARCH_22.md#离焦时线条为什么会移动)。
+
+## 自定义 RCWA 光源并行数
 
 在「模型设置 → RCWA 掩模 → 光源并行数」输入并行上限。**新工程默认 20**，可选 1～64，0 为自动。切换精度和读取工程保留明确设置的值。并行数控制同一批求解多少个照明点，所有有效光源仍按原权重参与积分。
 

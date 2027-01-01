@@ -288,9 +288,12 @@ class Editor(Q.QDialog):
                              "实测瞳优先于多层膜瞳。关闭 Jones 仍保留两张表。"))
         self.optical_note = _label("", "info")
         page.addWidget(self.optical_note)
-        _row(page, self._check("tmm_on", "多层膜传输矩阵（TMM）"), None,
+        _row(page, self._check("tmm_on", "六镜投影镀膜（TMM）"), None,
              "Si / Mo 周期对数", self._int("ml_pairs", 0, 500))
         page.addWidget(self._check("tuned_coatings", "按各镜的主光线入射角分别调谐参考膜厚"))
+        page.addWidget(_label("参考膜系未经机台标定。瞳面上下透过功率不等时，扫焦会看到 Y 向漂移。"
+                             "关闭此项可单独去掉六镜镀膜，保留 RCWA 掩模及其膜堆。"
+                             "扫焦后可在「穿焦漂移」中直接比较两种结果。", "info"))
         page.addWidget(_label("默认采用中心场零位的六镜入射角与 s、p 偏振。调谐只改变物镜的示例膜厚。"
                              "关闭调谐时六镜与掩模均用 Si 4.17 nm / Mo 2.78 nm。导入自定义层表后以层表为准。"
                              "光学常数取自 13.5 nm 示例。静态镀膜在 NA 超过 0.33 时沿用 0.33 的参考镀膜瞳。"

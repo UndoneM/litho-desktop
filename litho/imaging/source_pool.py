@@ -1,16 +1,18 @@
 """按源序消费的有界 RCWA 预取。光路、传播和进度回调始终在调用线程。"""
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes as ct
 from itertools import count, islice
 import os
+import sys
 from threading import Condition, Event, local
 
 import numpy as np
 
 from litho.core import precision
-from . import compute_backend, rcwa
+from litho.core.compute_priority import compute_priority, cpu_budget
+from . import compute_backend, rcwa, rcwa_cpu, rcwa_linalg
 
 # 进程内共享上限。按设备空闲量进一步收紧，至少保留一条原有串行路径。
 _WORK_BYTES = 12 << 30
@@ -18,6 +20,33 @@ MAX_GPU_LANES = precision.MAX_RCWA_WORKERS
 _worker = local()
 _condition = Condition()
 _reserved = 0
+_cpu_solving = 0
+_pools = 0
+_previous_interval = None
+_POOL_INTERVAL = .001
+
+
+@contextmanager
+def _pool_settings():
+    """短 Python 段也会争用 GIL。只在有并行预取时缩短默认时间片。"""
+    global _pools, _previous_interval
+    with _condition:
+        if not _pools:
+            current = sys.getswitchinterval()
+            if current > _POOL_INTERVAL:
+                _previous_interval = current
+                sys.setswitchinterval(_POOL_INTERVAL)
+        _pools += 1
+    try:
+        with rcwa._single_thread(), rcwa_cpu.numpy_single_thread():
+            yield
+    finally:
+        with _condition:
+            _pools -= 1
+            if not _pools and _previous_interval is not None:
+                if sys.getswitchinterval() == _POOL_INTERVAL:
+                    sys.setswitchinterval(_previous_interval)
+                _previous_interval = None
 
 
 def _host_available():
@@ -41,23 +70,38 @@ def _host_available():
     return 3 << 30
 
 
+def _max_dim(c):
+    return 2*(2*int(c.get("rcwa_order", 3))+1)**2
+
+
 @contextmanager
-def reserve_source(cost, cancel):
+def reserve_source(cost, cancel, config=None):
     """仅真正求解时取得预算。命中缓存或等待另一任务的相同响应时不占份额。"""
-    global _reserved
+    global _reserved, _cpu_solving
+    # 所有源共享内存预算。仅纯 CPU 任务占用 CPU 源名额，混合任务和自动回退
+    # 在具体 CPU 算子处限流，不能让等候 CUDA 的线程占住 CPU 名额。
+    cpu = config is None or not rcwa_linalg.uses_gpu(config, _max_dim(config))
+    limit = cpu_budget() if cpu else None
     charge = min(cost, _WORK_BYTES)
     while True:
         rcwa._check(cancel)
         with _condition:
-            if not _reserved or _reserved + charge <= _WORK_BYTES:
+            if (not cpu or _cpu_solving < limit) and _reserved + charge <= _WORK_BYTES:
+                if cpu:
+                    _cpu_solving += 1
                 _reserved += charge
                 break
             _condition.wait(.05)
     try:
         rcwa._check(cancel)
-        yield
+        # 串行模式直接从成像任务进入，预取线程已在调用 solve 前降优先级。
+        priority = nullcontext() if gpu_lane() else compute_priority()
+        with priority, rcwa_linalg.source_context(cancel):
+            yield
     finally:
         with _condition:
+            if cpu:
+                _cpu_solving -= 1
             _reserved -= charge
             _condition.notify_all()
 
@@ -94,12 +138,10 @@ def worker_plan(c, mask, beams):
     """返回本次并行数上限、单源预计工作区字节数和调度说明。"""
     choice = c.get("rcwa_workers", precision.DEFAULT_RCWA_WORKERS)
     requested = choice
-    gpu = c.get("compute_backend", "cpu") in ("gpu", "auto")
-    h = int(c.get("rcwa_order", 3))
-    dim = 2*(2*h+1)**2
-    use_eig = gpu and (c.get("rcwa_eig") == "gpu" or
-                       (c.get("rcwa_eig", "auto") == "auto" and dim >= 1024))
-    use_gpu = gpu and (c.get("compute_backend") == "gpu" or dim >= 512 or use_eig)
+    dim = _max_dim(c)
+    use_gpu = rcwa_linalg.uses_gpu(c, dim)
+    use_eig = use_gpu and (c.get("rcwa_eig") == "gpu" or
+                           (c.get("rcwa_eig", "auto") == "auto" and dim >= 1024))
     if not choice:
         requested = _automatic(c, mask, use_gpu, use_eig) if len(beams)>1 else 1
     # 二维最高阶复矩阵的保守预算。CPU 含卷积、分解临时量；GPU 另计页锁定区和句柄。
@@ -121,7 +163,12 @@ def worker_plan(c, mask, beams):
     text = f"请求 {choice}" if choice else f"自动选择 {requested}"
     if workers < requested:
         text += " · " + "、".join(name for name,n in limits if max(1,n)==workers) + "限制"
-    return workers, cost, f"{text} · 有效光源 {len(beams)} · 并行上限 {workers}"
+    text += f" · 有效光源 {len(beams)} · 并行上限 {workers}"
+    if not use_gpu:
+        budget = cpu_budget()
+        if workers > budget:
+            text += f" · CPU 预算限制同时求解至 {budget} 路"
+    return workers, cost, text
 
 
 def _automatic(c, mask, gpu, use_eig):
@@ -138,8 +185,10 @@ def _automatic(c, mask, gpu, use_eig):
             break
     else:
         return 1
-    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
-    return min(cpus, 8 if not gpu or use_eig else precision.DEFAULT_RCWA_WORKERS)
+    if gpu:
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        return min(cpus, 8 if use_eig else precision.DEFAULT_RCWA_WORKERS)
+    return min(cpu_budget(), 8)
 
 
 def worker_count(c, mask, beams):
@@ -157,8 +206,9 @@ def prefetch(indices, workers, solve, cancel):
 
     stopped = Event()
     pending = deque()
-    # 与 rcwa.solve 共享引用计数，避免不同线程分别恢复进程级 OpenBLAS 设置。
-    with rcwa._single_thread(), ThreadPoolExecutor(
+    solve = compute_priority()(solve)
+    # 必须等所有工作线程退出，才能恢复进程级 OpenBLAS 和 GIL 设置。
+    with _pool_settings(), ThreadPoolExecutor(
             max_workers=len(first), thread_name_prefix="rcwa-source",
             initializer=_init_worker, initargs=(count(),)) as pool:
         def submit(index):

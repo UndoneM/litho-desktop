@@ -16,7 +16,7 @@ class _ReadOnlyKey:
     owner: np.ndarray = field(compare=False, repr=False)
 
 
-def _content_key(a):
+def _readonly_key(a):
     # Window freezes published results. A new stack[i] view of the same
     # immutable plane is equivalent, but a writable base or foreign buffer
     # must still be checked for edits.
@@ -26,6 +26,14 @@ def _content_key(a):
         if owner.base is None:
             return _ReadOnlyKey((a.ctypes.data, a.shape, a.strides, a.dtype), owner)
         owner = owner.base
+    return None
+
+
+def _content_key(a):
+    a = np.asarray(a)
+    key = _readonly_key(a)
+    if key is not None:
+        return key
     buf = memoryview(np.ascontiguousarray(a)).cast('B')
     block = 1 << 20
     return a.shape, a.dtype, tuple(zlib.crc32(buf[i:i+block]) for i in range(0, len(buf), block))
@@ -181,6 +189,7 @@ class Panel(W.QFrame):
         a.addItem(self.contour)
         self._image_key = self._ref_key = None
         self._full_image = None
+        self._preview_key = None
         self._full_levels = {}
         self.x=pg.InfiniteLine(angle=90,movable=False,pen='#ffffff60')
         self.y=pg.InfiniteLine(angle=0,movable=False,pen='#ffffff60')
@@ -194,11 +203,26 @@ class Panel(W.QFrame):
         super().resizeEvent(event)
     def preview(self, img, size, fixed=None):
         """Temporarily replace only the displayed field, keeping the full result."""
-        high = fixed or max(float(np.max(img)), 1e-10)
-        self.im.setImage(np.asarray(img), levels=(0, high), autoLevels=False)
-        self.im.setRect(C.QRectF(-size/2, -size/2, size, size))
+        # A dose change reuses the same immutable aerial plane. Avoid
+        # hashing writable previews or re-uploading an unchanged plane.
+        a = np.asarray(img)
+        key = _readonly_key(a)
+        if key is not None:
+            if self._preview_key == (key, size, fixed):
+                return
+            if (self.im.image is self._full_image and self._image_key == (key, fixed)
+                    and self.size_nm == size):
+                return
+        self._preview_key = (key, size, fixed) if key is not None else None
+        high = fixed or max(float(np.max(a)), 1e-10)
+        self.im.setImage(a, levels=(0, high), autoLevels=False)
+        rect = C.QRectF(-size/2, -size/2, size, size)
+        self.im.setRect(rect)
+        if getattr(self, 'size_nm', None) != size:
+            self.view.setRange(rect, padding=.025)
 
     def set_data(self,img,size,ref=None,unit='',fixed=None):
+        self._preview_key = None
         old = getattr(self, 'size_nm', None)
         self.size_nm, self.data, self.ref, self.unit, self.fixed = size, img, ref, unit, fixed
         rect = C.QRectF(-size/2, -size/2, size, size)
@@ -332,7 +356,12 @@ class Viewer(W.QWidget):
         super().__init__()
         grid=W.QGridLayout(self);grid.setContentsMargins(0,6,0,0);grid.setSpacing(8)
         self.views=[Panel(x) for x in ['掩模振幅','归一化空中像','显影响应 · 金线为目标']]
+        # The wrapped preview message makes the scroll area ask for a
+        # height-for-width. Keep the grid's stretch and minimum sizes in
+        # charge, independent of plot/table hints and changing peak text.
         for i,v in enumerate(self.views):
+            v.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+            v.view.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Ignored)
             grid.addWidget(v,0,i);v.cursor.connect(self.locate);grid.setColumnStretch(i,1)
         grid.setRowStretch(0,3);grid.setRowStretch(1,2)
         bottom=W.QFrame();bottom.setObjectName('panel');box=W.QVBoxLayout(bottom);box.setContentsMargins(9,4,9,6)
@@ -391,6 +420,7 @@ class Viewer(W.QWidget):
         self.metrics.verticalHeader().setDefaultSectionSize(25)
         self.metrics.verticalHeader().hide()
         self.metrics.setMinimumSize(200,100)
+        self.metrics.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Ignored)
         self.metrics.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
         self.metrics.setAlternatingRowColors(True)
         grid.addWidget(self.metrics,1,2)

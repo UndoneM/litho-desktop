@@ -1,4 +1,4 @@
-"""V2.23 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
+"""V2.24 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
 
 函数在调用线程同步执行。progress(fraction, message) 和 stop() 也在该线程调用。
 保存成功时原子替换所选配置，导出始终新建目录。提交之后不再响应取消。
@@ -142,6 +142,17 @@ def _write_npz(path, arrays, progress, stop):
 
 
 def _write_tables(folder, r, opt, stop):
+    if "centroid_nm" in r:
+        with (folder / "focus_centroids.csv").open("w", newline="", encoding="utf-8-sig") as stream:
+            table = csv.writer(stream)
+            comparison = r.get("centroid_no_tmm_nm")
+            lines = [k for k in ("h_center_nm","h_no_tmm_nm") if k in r]
+            table.writerow(["focus_nm", "centroid_x_nm", "centroid_y_nm"] +
+                           (["no_projection_tmm_x_nm", "no_projection_tmm_y_nm"] if comparison is not None else []) + lines)
+            for i, (f, xy) in enumerate(zip(r["focus"], r["centroid_nm"], strict=True)):
+                _check(stop)
+                table.writerow([f, *xy] + (list(comparison[i]) if comparison is not None else [])
+                               + [r[k][i] if np.isfinite(r[k][i]) else "" for k in lines])
     with (folder / "window.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         table = csv.writer(stream)
         names = ("cd", "ler", "lwr", "epe", "passed")
@@ -176,7 +187,7 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         r, opt = record["result"], record["opt"]
         (stage / "run.log").write_text(record.get("log", ""), encoding="utf8")
         digest = _write_json(stage / "settings.json", record["original"], stop, fingerprint=True)
-        summary = dict(version="2.23", mode=record["kind"], settings_sha256=digest,
+        summary = dict(version="2.24", mode=record["kind"], settings_sha256=digest,
                        seconds=record["seconds"], selected_focus_nm=focus, selected_dose=dose,
                        best_indices=[int(x) for x in r["best"]] if r["found"] else None,
                        limits_nm=r["limits"], interpolated_nm=r.get("limits_interp"),

@@ -1,9 +1,10 @@
 """扫描规划与成像 ETC。结果只用于预览和导出，接受时仅写入参数。"""
 from copy import deepcopy
 from math import ceil
-from litho.core import precision
+from litho.core import precision, simulation_host
 from litho.core.config import snapshot
 import csv
+import pickle
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -300,6 +301,30 @@ def _plan(config, progress=None, cancel=None):
     return result, (x, y, z)
 
 
+def _image_plan(config, *, progress, cancel):
+    data = _plan(config, progress, cancel)
+    # 后端实际选择及回退原因只在执行成像的进程中有效。
+    return data, _backend_text(config)
+
+
+def _can_send(operation, args):
+    """只检查候选重任务。跳过协议 5 的数组缓冲区，避免复制大点阵。"""
+    try:
+        pickle.dumps((operation, args), protocol=5, buffer_callback=lambda buf: False)
+    except (pickle.PicklingError, TypeError, AttributeError, ValueError, RuntimeError):
+        # 旧规划可能持有任务回调。提交前退回原工作线程，不重试求解错误。
+        return False
+    return True
+
+
+def _protect_scatter(plan):
+    # cKDTree 反序列化后 data 和 indices 恢复为可写，公开属性只返回临时视图。
+    index = getattr(plan["model"], "_tree", None)
+    tree = getattr(index, "_ReadOnlyTree__tree", None)
+    if tree is not None:
+        tree.data.flags.writeable = tree.indices.flags.writeable = False
+
+
 class Job(QThread):
     progress = Signal(float, str)
 
@@ -320,10 +345,17 @@ class Job(QThread):
     def run(self):
         try:
             if not self.stop.is_set():
-                self.data = self.operation(*self.args, progress=self.report, cancel=self.stop.is_set)
-                if self.operation is _plan and not self.stop.is_set():
-                    if self.args[0].get("image_etc_on"):
+                image_plan = self.operation is _plan and self.args[0].get("image_etc_on")
+                if (image_plan and simulation_host.should_isolate(self.args[0], scanning=True)
+                        and _can_send(_image_plan, self.args)):
+                    self.data, self.backend = simulation_host.run(
+                        _image_plan, self.args, self.report, self.stop.is_set)
+                    _protect_scatter(self.data[0])
+                else:
+                    self.data = self.operation(*self.args, progress=self.report, cancel=self.stop.is_set)
+                    if image_plan and not self.stop.is_set():
                         self.backend = _backend_text(self.args[0])
+                if self.operation is _plan and not self.stop.is_set():
                     # Load the non-GUI renderer before result delivery. Qt and
                     # actual figure construction stay on the application thread.
                     self.progress.emit(1., "正在准备规划图…")

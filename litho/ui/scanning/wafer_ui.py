@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
 from time import monotonic
+from types import SimpleNamespace
 
 import numpy as np
 from PySide6 import QtWidgets as Q
@@ -13,9 +14,11 @@ from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QImage
 
 import litho.scanning.scan as scan
 
+from litho.core import simulation_host
 from litho.core.config import snapshot
 from litho.ui.scanning.scan_ui import (
-    _FOCUS, _backend_text, _etc_summary, _matrix_origin, _matches_plan, _precision_report, _precision_text,
+    _FOCUS, _backend_text, _can_send, _etc_summary, _matrix_origin, _matches_plan,
+    _precision_report, _precision_text, _protect_scatter,
 )
 
 
@@ -119,6 +122,62 @@ def _same_inputs(a, b):
         else v == b[k] for k, v in a.items())
 
 
+def _planning_inputs(planned):
+    if planned is None:
+        return None
+    # scan.run 在曝光网格重算 NCE、时刻及光学响应，复用规划只需静态五镜指令。
+    keys = ("grid", "_signature", "model", "reference", "fields", "curves", "trajectory",
+            "commands", "stage_commands", "image_etc")
+    inputs = {k: planned[k] for k in keys if k in planned}
+    if planned.get("etc") is not None:
+        inputs["etc"] = SimpleNamespace(static=planned["etc"].static)
+    return inputs
+
+
+def _expose(config, planned, solver, *, progress, cancel):
+    # 将实际选用的求解入口一并提交。进程内回调无法序列化时留在工作线程。
+    if planned is None:
+        data = solver(config, progress, cancel)
+    else:
+        data = solver(config, progress, cancel, planned=planned)
+    # 签名失配时 scan.run 会重算，只有确实复用才省去原规划和散点树的回传。
+    if planned is not None and data.plan["planning"] is planned:
+        data.plan["planning"] = data.plan["model"] = None
+    return data
+
+
+def _full_exposure(config, planned, progress, cancel):
+    if simulation_host.should_isolate(config, scanning=True):
+        args = (config, _planning_inputs(planned), calculate)
+        if _can_send(_expose, args):
+            data = simulation_host.run(_expose, args, progress, cancel)
+            plan = data.plan
+            if plan["planning"] is None:
+                plan["planning"] = planned
+                plan["model"] = planned["model"]
+                if "image_etc" in plan:
+                    plan["image_etc"] = planned["image_etc"]
+            else:
+                _protect_scatter(plan)
+            return data
+    if planned is None:
+        return calculate(config, progress, cancel)
+    return calculate(config, progress, cancel, planned=planned)
+
+
+def _local_exposure(config, point, progress, cancel):
+    import litho.scanning.wafer_imaging as wafer_imaging
+    if simulation_host.should_isolate(config):
+        plan, index = point
+        # 精算仅用曝光点阵和光学指令，不传规划点阵及面形树。
+        keys = ("grid", "_signature", "valid", "pos", "nce", "weights", "weights_by_x",
+                "etc", "commands", "time", "trajectory")
+        args = (config, {k: plan[k] for k in keys if k in plan}, index)
+        if _can_send(wafer_imaging.local, args):
+            return simulation_host.run(wafer_imaging.local, args, progress, cancel)
+    return wafer_imaging.local(config, *point, progress, cancel)
+
+
 class Exposure(QThread):
     progress = Signal(float, str)
 
@@ -147,15 +206,14 @@ class Exposure(QThread):
 
     def run(self):
         try:
+            if self.stop.is_set():
+                return
             if self.export_path:
                 self.data.export(self.export_path, self.stop.is_set, self.report)
             elif self.point:
-                import litho.scanning.wafer_imaging as wafer_imaging
-                self.data = wafer_imaging.local(self.config, *self.point, self.report, self.stop.is_set)
-            elif self.planned is None:
-                self.data = calculate(self.config, self.report, self.stop.is_set)
+                self.data = _local_exposure(self.config, self.point, self.report, self.stop.is_set)
             else:
-                self.data = calculate(self.config, self.report, self.stop.is_set, planned=self.planned)
+                self.data = _full_exposure(self.config, self.planned, self.report, self.stop.is_set)
         except InterruptedError:
             self.stop.set()
         except Exception as exc:

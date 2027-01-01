@@ -5,7 +5,7 @@ from compare_payload import lief
 
 
 def main() -> None:
-    inputs = Path(__file__).resolve().parents[1] / "tmp/v223/signing-input/App"
+    inputs = Path(__file__).resolve().parents[1] / "tmp/v224/signing-input/App"
     for relative in ("计算光刻研究工具.exe", "_internal/gds_preview.exe"):
         raw = (inputs / relative).read_bytes()
         image = lief.PE.parse(raw + b"\0" * (-len(raw) % 8))
