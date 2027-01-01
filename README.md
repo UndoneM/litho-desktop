@@ -6,7 +6,26 @@
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
-**仓库导航**　[应用源码](litho/) · [工具](tools/) · [测试](tests/) · [文档索引](#文档索引) · [复核与构建](#复核与构建)
+**使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
+
+## 按任务找文件
+
+从 [main.py](main.py) 启动程序。想跟踪一次计算，从 [litho 源码导航](litho/README.md) 开始。下面把软件里的操作和对应的代码放在一起。
+
+| 想做什么 | 打开哪里 | 在这里能找到什么 |
+| --- | --- | --- |
+| 查看参数默认值，读写工程或接入实测数据 | [litho/core](litho/core/) | 配置校验、机台数据的单位换算、工程 JSON 与结果导出。 |
+| 画掩模或从整版 GDS 选一块曝光 | [litho/cad](litho/cad/) | 局部绘图、整版索引、分层预览、框选和保存修改。 |
+| 从图案算出线宽和焦深 | [litho/imaging](litho/imaging/) | 版图采样、光源与波像差、衍射成像、显影、扫焦和剂量搜索。 |
+| 追踪一次优化改了什么 | [litho/optimization](litho/optimization/) | 照明权重（SMO）、主图形移边（OPC）、辅助图形（SRAF）和复算判据。 |
+| 从晶圆面形算到全片曝光结果 | [litho/scanning](litho/scanning/) | 散点面形、双台与镜组补偿、残余离焦和晶圆各点的成像。 |
+| 改参数窗口、结果图或示教 | [litho/ui](litho/ui/) | 从[成像](litho/ui/imaging/)、[优化](litho/ui/optimization/)、[扫描](litho/ui/scanning/)三个界面找到对应控件和绘图代码。 |
+| 查公式、接口和验证方法 | [docs](docs/) | 模型假设、数据格式、调用示例、实测结果与参考文献。 |
+| 检查改动或复现实验 | [tests](tests/) · [tools](tools/) | 前者按功能检查计算和交互，后者用独立算例核验精度、生成大版图并测量耗时。 |
+| 加快大版图首次显示 | [native](native/) · [scripts](scripts/) | 前者是 C++ 只读概览程序，后者是编译它的 PowerShell 脚本。 |
+| 制作并核对 Windows 发行包 | [构建步骤](#复核与构建) · [signing](signing/) · [.github/workflows](.github/workflows/) | 在根目录构建应用和安装包，在 `signing` 核对签名及包内文件。GitHub 的手动构建流程在 `.github/workflows`。 |
+
+## 运行第一个算例
 
 按[源码运行说明](#源码运行)配置环境后，在仓库根目录用 `python -B main.py` 启动桌面程序，用 `python -B -m unittest discover -v` 运行全部测试。下面的示例直接调用成像模块，用默认配置生成掩模。
 
