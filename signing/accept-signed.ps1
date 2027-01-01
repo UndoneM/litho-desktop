@@ -31,7 +31,7 @@ foreach ($name in $names) {
     if ($sig.SignerCertificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256) -ne $CertificateSha256) {
         throw "Unexpected publisher certificate: $name"
     }
-    if ($item.VersionInfo.ProductName.TrimEnd(' ') -cne $product -or $item.VersionInfo.ProductVersion.TrimEnd(' ') -cne $version) {
+    if (([string]$item.VersionInfo.ProductName).TrimEnd(' ') -cne $product -or ([string]$item.VersionInfo.ProductVersion).TrimEnd(' ') -cne $version) {
         throw "Unexpected product metadata: $name"
     }
     & python -B "$PSScriptRoot\compare_payload.py" $original $candidate

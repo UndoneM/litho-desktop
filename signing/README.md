@@ -1,12 +1,12 @@
 # Windows 代码签名与验收
 
-此目录提供待配置的 SignPath 工作流模板。当前 GitHub 的 V1.95 下载文件未签名。模板本身不代表项目已经获批，也不会修改现有 Release。
+[Windows Authenticode](https://github.com/UndoneM/litho-desktop/actions/workflows/windows-sign.yml) 已在 GitHub Actions 中启用。V1.95 的公开下载尚未签名。当前流程不会自动发布或替换下载文件。另见 [Code signing policy](../CODE_SIGNING.md)。
 
 ## 申请前
 
 - 仓库为 `UndoneM/litho-desktop`，许可证为 MIT。请项目维护者本人核实 [SignPath Foundation 的项目要求](https://signpath.org/terms) 并完成[申请](https://signpath.org/apply)。不要将私钥、令牌或身份证件提交到这个仓库。
 - 维护者需要核对构建工作流、依赖的许可证与来源，确认发布审批人和签名策略。使用受保护的发布分支，并按获批服务的要求配置 GitHub 集成。签名服务尚未批准时，不应宣布获得赞助或使用其证书。
-- `windows-sign.yml` 保存在本目录作为模板。由有工作流写入权限的维护者审查后复制至 `.github/workflows/windows-sign.yml`。它只接受在本仓库 main 分支上的手动运行。默认 `sign=false` 会构建并检查两个待签包，不发送签名请求。GitHub Actions 的构建输出可能包含项目的二进制文件。
+- [工作流源码](../.github/workflows/windows-sign.yml) 只接受本仓库 `main` 分支上的手动运行。选择 **Run workflow** 并保持签名选项关闭，可从源码构建主程序、GDS 预览助手和安装包，检查独立启动、产品元数据、验签工具和便携 ZIP 内两份程序的一致性。默认 `sign=false`，不会上传二进制文件、发送签名请求或生成公开下载。
 
 ## 获批后的设置
 

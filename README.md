@@ -2,6 +2,8 @@
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
+**V1.95 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 V1.95 的「单焦面曝光」固定一个焦面和一个剂量，仍可做多视场积分。结果区显示本次积分点数和非零权重点数。默认像方缝宽 2.5 mm，五点间距为 0.5 mm。可在「曝光成像」主面板直接编辑各积分点的相对光强。勾选「狭缝积分」，将「光强分布」设为「自定义」，再按 −Y 到 +Y 的顺序逐点输入。各值须非负且不能全为零，程序会自动归一化。「扫描曝光」的狭缝光强分布需在「轨迹规划与调焦调平 → 狭缝与 ETC」中单独设置。

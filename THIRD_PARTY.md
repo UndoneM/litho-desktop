@@ -25,6 +25,6 @@
 
 ## 维护者使用方法
 
-在构建该应用的 Python 环境中，从项目根目录执行 `python collect_licenses.py`。脚本只读取本地文件，将本说明及许可文件复制到已有的 `dist/计算光刻工具/`。无需联网，不调用打包程序。
+在构建该应用的 Python 环境中，从项目根目录执行 `python collect_licenses.py`。脚本只读取本地文件，将本说明及许可文件复制到已有的 `dist-v195/计算光刻工具/`。无需联网，不调用打包程序。
 
-请保留同一构建的 `tmp/build/work/LithoDesktop`、`.deps`、`.builddeps` 和 Python 安装环境。重复运行会更新同名文件和索引，保留其他已有文件。每次重新生成应用目录后需重新收集。
+请保留同一构建的 `tmp/build-v195/work/LithoDesktop`、`.deps`、`.builddeps` 和 Python 安装环境。重复运行会更新同名文件和索引，保留其他已有文件。每次重新生成应用目录后需重新收集。

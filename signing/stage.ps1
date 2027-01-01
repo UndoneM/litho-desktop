@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('App', 'Setup', 'Final')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('App', 'Setup', 'CheckZip', 'Final')][string]$Stage,
     [ValidatePattern('^[0-9a-fA-F]{64}$')][string]$CertificateSha256
 )
 $ErrorActionPreference = 'Stop'
@@ -16,14 +16,14 @@ $portable = 'LithoDesktop-Windows-x64.zip'
 $target = Join-Path $repo "tmp\signing-input\$Stage"
 if (Test-Path -LiteralPath $target) { throw "Use a clean signing workspace: $target" }
 $files = [ordered]@{}
-if ($Stage -in 'App', 'Final') {
+if ($Stage -in 'App', 'CheckZip', 'Final') {
     $files["$product.exe"] = Join-Path $app "$product.exe"
     $files['_internal\gds_preview.exe'] = Join-Path $app '_internal\gds_preview.exe'
 }
 if ($Stage -in 'Setup', 'Final') { $files[$setup] = Join-Path $output $setup }
 foreach ($file in $files.Values) {
     $v = (Get-Item -LiteralPath $file).VersionInfo
-    if ($v.ProductName.TrimEnd(' ') -cne $product -or $v.ProductVersion.TrimEnd(' ') -cne $version) { throw "Wrong product or version: $file" }
+    if (([string]$v.ProductName).TrimEnd(' ') -cne $product -or ([string]$v.ProductVersion).TrimEnd(' ') -cne $version) { throw "Wrong product or version: $file" }
     $sig = Get-AuthenticodeSignature -LiteralPath $file
     if ($Stage -eq 'Final') {
         if ($sig.Status -ne 'Valid' -or $sig.SignatureType -ne 'Authenticode' -or !$sig.TimeStamperCertificate -or
@@ -33,19 +33,25 @@ foreach ($file in $files.Values) {
     } elseif ($sig.Status -ne 'NotSigned') { throw "Expected clean signing input: $file" }
     Write-Host "Checked $file"
 }
-if ($Stage -eq 'Final') {
+if ($Stage -in 'CheckZip', 'Final') {
     $zipPath = Join-Path $output $portable
     $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
     try {
         foreach ($key in $files.Keys) {
             if ($key -eq $setup) { continue }
-            $entry = $zip.GetEntry("$product/" + $key.Replace('\', '/'))
-            if (!$entry) { throw "Missing archive member: $key" }
+            $member = "$product/" + $key.Replace('\', '/')
+            $entries = @($zip.Entries | Where-Object { $_.FullName.Replace('\', '/') -eq $member })
+            if ($entries.Count -ne 1 -or $entries[0].FullName -cne $member) { throw "Missing or ambiguous archive member: $key" }
+            $entry = $entries[0]
             $stream = $entry.Open()
             try { $hash = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash } finally { $stream.Dispose() }
             if ($hash -ne (Get-FileHash -LiteralPath $files[$key]).Hash) { throw "Unexpected archive member: $key" }
         }
     } finally { $zip.Dispose() }
+    if ($Stage -eq 'CheckZip') {
+        Write-Host 'Portable ZIP matches both unsigned application executables.'
+        return
+    }
     $files = [ordered]@{ $setup = (Join-Path $output $setup); $portable = $zipPath }
 }
 foreach ($key in $files.Keys) {
