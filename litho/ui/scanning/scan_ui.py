@@ -1196,6 +1196,7 @@ class Editor(Q.QDialog):
         row.addWidget(self.command_info, 1)
         tip = ("按固定频率导出 WS / RS 六轴离线指令，不改变规划或曝光。\n"
                "全程等周期采样，交界处的采样点归下一阶段。末时刻不在整拍上时不补点。\n"
+               "扫描标识计数器按场计数。稳定段保持本场扫描总拍数 n，扫描从 n 逐拍倒数到 1，转场为 0。\n"
                "离线指令不能作为控制系统的实测反馈。\n" + _COMMAND_TYPES)
         self.command_hz.setToolTip(f"输入 {self.command_hz.minimum()}～{self.command_hz.maximum()} Hz 的整数。\n" + tip)
         self.command_btn.setToolTip(tip)

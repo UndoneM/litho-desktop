@@ -1831,6 +1831,13 @@ def smoke(q,w):
         assert {row['类型'] for row in rows} == {'0','1','2','3'}
         assert all((row['类型'] == '3') == (row['phase'] == 'settle') for row in rows)
         assert all((row['类型'] == '0') == (row['phase'] == 'scan') for row in rows)
+        for field in ('1', '2'):
+            block = [row for row in rows if row['field_id']==field]
+            remaining = sum(row['phase']=='scan' for row in block)
+            for row in block:
+                assert int(row['扫描标识计数器']) == (0 if row['phase']=='transfer' else remaining)
+                remaining -= row['phase']=='scan'
+            assert remaining == 0
         assert {row['phase'] for row in rows} == {'scan','transfer','settle'}
         assert float(rows[-1]['time_ms']) == (count-1)*1000/7919
     w.close()

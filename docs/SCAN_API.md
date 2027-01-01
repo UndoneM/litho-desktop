@@ -210,11 +210,12 @@ assert written == n
 两函数的 hz 均可省略，缺省时读取规划快照中的 command_hz，旧工程取 10,000 Hz。可传 10～1,000,000 的整数。界面导出时使用当前输入值。write_commands 还接收 progress(fraction, text) 和 cancel() 回调。按块写入，取消抛出 InterruptedError，保留旧文件。高频全片导出前请查看预计行数，并确认磁盘空间充足。
 
 ```text
-sample_id,time_ms,field_id,phase,segment_id,tau,X_ws_mm,Y_ws_mm,z_ws_nm,P_ws_urad,R_ws_urad,Yaw_ws_urad,X_rs_mm,Y_rs_mm,z_rs_nm,P_rs_urad,R_rs_urad,Yaw_rs_urad,frequency_hz,类型
+sample_id,time_ms,field_id,phase,segment_id,tau,X_ws_mm,Y_ws_mm,z_ws_nm,P_ws_urad,R_ws_urad,Yaw_ws_urad,X_rs_mm,Y_rs_mm,z_rs_nm,P_rs_urad,R_rs_urad,Yaw_rs_urad,frequency_hz,扫描标识计数器,类型
 ```
 
 - 第 k 拍 t = 1000 k / hz 毫秒，k 从 0 至 floor(total_ms × hz / 1000)。首场从稳定段起点开始，零等待时从扫描入口开始。全程不重置时钟，结束时刻若落在两拍之间就不补点。采样频率低时，短阶段可能没有任何一拍。
 - 每个区间含起点、不含终点，恰好采到全程终点时保留最后一行。扫描段按系数表的 t_start_ms 和 t_end_ms 归一化求 τ，反扫同样从 0 走向 1。场号及段号从 1 起，转场归目标场。稳定和转场的 segment_id 与 tau 为空。扫描段直接求六次多项式，其他时刻按与 segments 相同的限幅和九次曲线求值。
+- 仅定频指令表增加倒数第二列 `扫描标识计数器`。本场从扫描入口到出口的实际采样行数记为 n，含匀速外拓，不含稳定和转场。令 a 是首个扫描拍号，b 是扫描区间之后的第一个拍号，则 n = b − a。转场为 0，稳定为 n。扫描第 k 拍（全局拍号）的值为 b − k，含当前拍，依次为 n、n−1、…、1。新场单独计算，反扫仍按时间递减，换分段不重置。若该场没有落在扫描区间的整拍，n 为 0。不要用时长乘频率四舍五入，末场终点和非整拍边界都会影响行数。
 - 指令和轨迹节点表的最后一列 `类型` 统一按 WS 的 Y 轴分类。匀速扫描（scan）为 0，扫描前匀速稳定（settle）为 3。转场时根据九次曲线的解析导数判断。vY · aY < 0 为 1（减速缓冲），vY · aY > 0 为 2（加速转场）。换向点和极值点取右侧状态，轨迹节点表保留的转场终点取左侧状态。不能按时间中点切分或按速度正负判别。
 - 默认 wait = 6 ms、10 kHz。首场第 0～59 拍为类型 3，第 60 拍进入类型 0。零等待时没有类型 3。类型 0 包含匀速外拓区间，不能直接用作光源开关。
 - 此表供离线参考输入，未加入伺服、采样保持或跟踪误差。它不包含物镜驱动命令，也不模拟整机起步和最终制动。

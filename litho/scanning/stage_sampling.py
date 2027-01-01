@@ -13,7 +13,7 @@ from . import scan, stage_path
 _HEADER = ("sample_id", "time_ms", "field_id", "phase", "segment_id", "tau",
            "X_ws_mm", "Y_ws_mm", "z_ws_nm", "P_ws_urad", "R_ws_urad", "Yaw_ws_urad",
            "X_rs_mm", "Y_rs_mm", "z_rs_nm", "P_rs_urad", "R_rs_urad", "Yaw_rs_urad",
-           "frequency_hz", "类型")
+           "frequency_hz", "扫描标识计数器", "类型")
 _BLOCK = 2048
 
 
@@ -88,6 +88,11 @@ def _blocks(result, hz, total, cancel):
     for i, f in enumerate(fields):
         scan._check(cancel)
         motion = stage_path._motion(result, i)
+        # 本场全部扫描采样行对应 [scan_first, scan_stop)。使用绝对时钟边界，
+        # 不把该场时长单独乘以频率取整，避免边缘场、跨场相位和末端点差一拍。
+        scan_first = ceil(_ticks(f.start, hz))
+        scan_stop = total if i+1 == len(fields) else ceil(_ticks(f.end, hz))
+        n = scan_stop - scan_first
         if i:
             prev = fields[i-1]
             a = stage_path._edge_controls(motion.left, f.transfer, motion.span, motion.limits)
@@ -98,29 +103,29 @@ def _blocks(result, hz, total, cancel):
                 t = np.arange(start, min(start+_BLOCK, stop)) * 1000. / hz
                 u = np.clip((t-prev.end) / f.transfer, 0., 1.)
                 values = stage_path._transfer_positions(motion.left, motion.right, u, a, b)
-                yield start, t, i+1, "transfer", None, None, values
+                yield start, t, i+1, "transfer", None, None, values, 0
             first = stop
         if wait:
-            stop = ceil(_ticks(f.start, hz))
+            stop = scan_first
             controls = stage_path._settle_controls(motion.entry, motion.settle_step)
             for start in range(first, stop, _BLOCK):
                 scan._check(cancel)
                 t = np.arange(start, min(start+_BLOCK, stop)) * 1000. / hz
                 elapsed = np.clip(f.start - t, 0., wait)
                 values = stage_path._settle_positions(motion.entry, motion.settle_step, controls, elapsed)
-                yield start, t, i+1, "settle", None, None, values
+                yield start, t, i+1, "settle", None, None, values, n
             first = stop
 
         c = motion.coefficients
         bounds = np.linspace(f.start, f.end, len(c)+1)
         cuts = np.array([ceil(_ticks(v, hz)) for v in bounds[1:-1]], dtype=np.int64)
-        stop = total if i+1 == len(fields) else ceil(_ticks(f.end, hz))
+        stop = scan_stop
         for start in range(first, stop, _BLOCK):
             scan._check(cancel)
             ticks = np.arange(start, min(start+_BLOCK, stop))
             t = ticks * 1000. / hz
             ids, tau, values = _scan_values(c, bounds, cuts, ticks, t)
-            yield start, t, i+1, "scan", ids, tau, values
+            yield start, t, i+1, "scan", ids, tau, values, scan_stop-start
         first = stop
 
 
@@ -129,6 +134,7 @@ def write_commands(path, result, hz=None, progress=None, cancel=None):
 
     从首场稳定段开始，每拍 t_ms = 1000 * sample_id / hz。无稳定时从扫描开始。
     转场归目标场。只有扫描阶段有段号和局部进度。Z 保留指令符号。
+    扫描标识计数器包含当前拍。转场为 0，稳定段为本场扫描总拍数，扫描从 n 倒数至 1。
     """
     hz = _frequency(result, hz)
     total = sample_count(result, hz)
@@ -150,15 +156,16 @@ def write_commands(path, result, hz=None, progress=None, cancel=None):
         with temp as stream:
             out = csv.writer(stream)
             out.writerow(_HEADER)
-            for start, times, field, phase, ids, tau, axes in _blocks(result, hz, total, cancel):
+            for start, times, field, phase, ids, tau, axes, count in _blocks(result, hz, total, cancel):
                 if start != done or not np.isfinite(axes).all():
                     raise ValueError(f"第 {field} 场出现时钟缺口或非有限指令")
                 codes = command_types(result, field-1, phase, times).tolist()
                 for j, (t, row) in enumerate(zip(times.tolist(), axes.tolist(), strict=True)):
                     if j % 256 == 0:
                         scan._check(cancel)
+                    remaining = count-j if phase == "scan" else count
                     out.writerow((start+j, t, field, phase, ids[j] if ids is not None else "",
-                                  tau[j] if tau is not None else "", *row, hz, codes[j]))
+                                  tau[j] if tau is not None else "", *row, hz, remaining, codes[j]))
                 done += len(times)
                 report(done)
             if done != total:

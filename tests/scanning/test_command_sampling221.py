@@ -17,7 +17,7 @@ from tests.scanning.test_stage_path import _plan, _power
 
 _HEADER = ("sample_id time_ms field_id phase segment_id tau "
            "X_ws_mm Y_ws_mm z_ws_nm P_ws_urad R_ws_urad Yaw_ws_urad "
-           "X_rs_mm Y_rs_mm z_rs_nm P_rs_urad R_rs_urad Yaw_rs_urad frequency_hz 类型").split()
+           "X_rs_mm Y_rs_mm z_rs_nm P_rs_urad R_rs_urad Yaw_rs_urad frequency_hz 扫描标识计数器 类型").split()
 
 
 class CommandSampling221(unittest.TestCase):

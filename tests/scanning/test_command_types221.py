@@ -57,9 +57,17 @@ class CommandTypes(unittest.TestCase):
                     self.assertEqual(int(d["frequency_hz"]), hz or 12000)
                     self.assertEqual(d["类型"] == "0", d["phase"] == "scan")
                     self.assertEqual(d["类型"] == "3", d["phase"] == "settle")
+                for i in range(len(plan["fields"])):
+                    block = [d for d in rows if int(d["field_id"]) == i+1]
+                    n = sum(d["phase"] == "scan" for d in block)
+                    for d in block:
+                        self.assertEqual(int(d["扫描标识计数器"]), 0 if d["phase"] == "transfer" else n)
+                        n -= d["phase"] == "scan"
+                    self.assertEqual(n, 0)
                 return rows
             low, high = load(None), load(24000)
             for a, b in zip(low, high[::2], strict=True):
                 for k in a:
-                    if k not in ("sample_id", "frequency_hz"):
+                    # 频率翻倍，剩余扫描拍数也随之变化。逐表核对计数，再比对同一时刻的物理指令。
+                    if k not in ("sample_id", "frequency_hz", "扫描标识计数器"):
                         self.assertEqual(a[k], b[k], k)
