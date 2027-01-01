@@ -175,8 +175,8 @@ class Electromagnetic:
             if not np.all((mask == 0) | (mask == 1)):
                 raise ValueError("RCWA 需要 0/1 二值掩模，请先将灰度图转为二值版图。")
             self.mask = np.ascontiguousarray(mask.real, dtype=np.uint8)
-            from .source_pool import worker_count
-            self.workers = worker_count(c, self.mask, beams)
+            from .source_pool import worker_plan
+            self.workers, self._source_bytes, self.schedule = worker_plan(c, self.mask, beams)
             self.key = _frozen({k: c[k] for k in _MASK_KEYS if k in c})
             self.mask_id = (self.mask.shape, blake2b(self.mask, digest_size=24).digest())
 
@@ -205,8 +205,9 @@ class Electromagnetic:
         key = ("pattern", self.key, self.mask_id, sx, sy)
 
         def compute():
-            m, info = _solve(self.c, self.mask, sx, sy, cancel)
-            from .source_pool import gpu_lane
+            from .source_pool import gpu_lane, reserve_source
+            with reserve_source(self._source_bytes, cancel):
+                m, info = _solve(self.c, self.mask, sx, sy, cancel)
             gpu = any(part.startswith("GPU 矩阵乘") for part in info["backend"].split(" / "))
             with self._execution_lock:
                 self._executed[int(index)] = gpu_lane() if gpu else None

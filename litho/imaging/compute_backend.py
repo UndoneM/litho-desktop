@@ -221,6 +221,22 @@ def backend_status(c):
                 reason=reason, available=active != "unavailable", gpu_available=available)
 
 
+def free_device_bytes():
+    """读取当前成像设备的剩余显存。无 CUDA 时不为预算估计初始化新设备。"""
+    with _gpu_lock:
+        if _gpu is None:
+            return None
+        size = ct.c_size_t
+        free, total = size(), size()
+        try:
+            query = _bind(_gpu.rt, "cudaMemGetInfo", ct.POINTER(size), ct.POINTER(size))
+            if _gpu.select(0) or query(ct.byref(free), ct.byref(total)):
+                return None
+        except (AttributeError, OSError, ct.ArgumentError):
+            return None
+        return free.value if total.value and free.value <= total.value else None
+
+
 def fft2(a, c, inverse=False):
     """末两轴的正/逆变换，逆变换除以平面面积，输入始终保留。"""
     mode = _mode(c)

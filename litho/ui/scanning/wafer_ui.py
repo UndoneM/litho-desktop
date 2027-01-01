@@ -60,7 +60,7 @@ def _exposure_inputs(c, p, step):
             keys.update(("pole", "radius"))
     inputs = {"focus_step": step}
     if c.get("em_on"):
-        inputs.update(scan.rcwa_settings(c))
+        inputs.update({k:v for k,v in scan.rcwa_settings(c).items() if k != "rcwa_workers"})
     for switch, fields in (
             ("aberration_on", "coeff field_coeff arc_delta"), ("mask3d_on", "mask_height angle mask_axis"),
             ("jitter_on", "jitter"), ("apo_on", "apo_edge"), ("pupil_on", "pupil_map"),

@@ -61,6 +61,7 @@ _BACKENDS = {
     "cpu": "当前不探测 GPU。",
     "gpu": "已强制使用 GPU 后端，不可用时报错。",
 }
+_WORKER_MODES = f"0 自动，1 串行，2–{precision.MAX_RCWA_WORKERS} 自选"
 
 
 def _label(text, style="muted", wrap=True):
@@ -72,14 +73,14 @@ def _label(text, style="muted", wrap=True):
 
 
 def _worker_hint(backend, eig):
-    modes = "0 自动，1 串行，2–16 手动设置多光源并行线程上限。"
+    modes = f"设置同时计算的光源数上限，默认 {precision.DEFAULT_RCWA_WORKERS} 个。{_WORKER_MODES}。"
     if backend == "cpu":
-        return modes + "CPU 实际并行数受光源数和工作内存限制。"
+        return modes + "CPU 实际并行数受光源数、内存预算和矩阵规模限制。"
     ops = "RCWA 稠密矩阵运算"
     if eig != "cpu":
         ops += "和满足条件的 Xgeev"
-    return (modes + f"选择「GPU」或「自动」时，{ops}可按光源使用独立 CUDA 流。"
-            "GPU 最多同时处理 4 个光源，实际并行数受内存和算子规模限制。")
+    return (modes + "实际并行数受光源数、内存和显存预算、矩阵规模限制。"
+            f"{ops}可按光源使用独立 CUDA 流。")
 
 
 def _button(text, action):
@@ -335,11 +336,24 @@ class Editor(Q.QDialog):
 
     def _rcwa(self):
         page = self._page("RCWA 掩模")
-        page.setSpacing(8)
+        page.setContentsMargins(8, 8, 8, 12)
+        page.setSpacing(6)
         method = self._combo("rcwa_method", precision.RCWA_METHODS)
         method.setAccessibleName("RCWA 求解方法")
         _row(page, self._check("em_on", "启用 RCWA"), method, None,
              self._check("mask3d_on", "几何阴影（关闭 RCWA 时生效）"))
+
+        workers = self._int("rcwa_workers", 0, precision.MAX_RCWA_WORKERS)
+        workers.setAccessibleName("光源并行数")
+        workers.setSuffix(" 个")
+        workers.setSpecialValueText("0 自动")
+        worker_label = _label(workers.accessibleName(), "caption", False)
+        worker_label.setBuddy(workers)
+        modes = _label(_WORKER_MODES, wrap=False)
+        eig = self._combo("rcwa_eig", {"auto": "自动", "cpu": "CPU", "gpu": "强制 GPU"})
+        eig.setAccessibleName("RCWA 一般特征分解")
+        eig.setToolTip(EIG_SCOPE)
+        _row(page, worker_label, workers, modes, None, "一般特征分解", eig).setSpacing(5)
 
         order = self._int("rcwa_order", 1, precision.MAX_ORDER)
         self.order_label = _label("", "caption", False)
@@ -351,6 +365,10 @@ class Editor(Q.QDialog):
         fraction = self._decimal("rcwa_fraction", "混合模式的严格求解块比例", .01, 1., .05)
         grid = Q.QGridLayout()
         page.addLayout(grid)
+        grid.setHorizontalSpacing(4)
+        # 大字号下允许局部求解参数框随可用宽度收窄，避免整页横向滚动。
+        for box in (tile, overlap, fraction):
+            box.setMinimumWidth(80)
         grid.setColumnStretch(2, 1)
         grid.setColumnStretch(5, 1)
         grid.addWidget(self.order_label, 0, 0)
@@ -362,13 +380,6 @@ class Editor(Q.QDialog):
             label.setBuddy(box)
             grid.addWidget(label, row, col)
             grid.addWidget(box, row, col+1)
-        workers = self._int("rcwa_workers", 0, 16)
-        workers.setAccessibleName("光源线程数")
-        workers.setSpecialValueText("自动")
-        eig = self._combo("rcwa_eig", {"auto": "自动", "cpu": "CPU", "gpu": "强制 GPU"})
-        eig.setAccessibleName("RCWA 一般特征分解")
-        eig.setToolTip(EIG_SCOPE)
-        _row(page, workers.accessibleName(), workers, None, "一般特征分解", eig, None)
 
         # 先排参数，再排可换行说明，避免字体和求解方法改变首屏控件的位置。
         self.method_note = _label("")

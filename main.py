@@ -629,7 +629,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.22');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.23');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -1010,7 +1010,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻研究工具 V2.22    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻研究工具 V2.23    ·    '+self.nav.tabText(i))
         self.chip_btn.setVisible(i==0)
         if i==2:
             self._open_scan()
@@ -1236,7 +1236,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('V2.22 研究功能','docs/RESEARCH_22.md'),
+        for name,file in [('使用说明','README.md'),('V2.23 研究功能','docs/RESEARCH_22.md'),
                           ('掩模缺陷','docs/MASK_PHYSICS.md'),('制造规则','docs/MRC.md'),
                           ('逆向光刻','docs/ILT.md'),('全芯片分块','docs/CHIP_BATCH.md'),
                           ('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),
@@ -1620,6 +1620,10 @@ def smoke(q,w):
     sample = precision.benchmark()
     panel = ModelEditor(None, sample)
     assert panel.config()['em_on']
+    assert panel.config()['rcwa_workers'] == 20
+    panel.controls['rcwa_workers'].setValue(64)
+    assert panel.config()['rcwa_workers'] == 64
+    assert sample['rcwa_workers'] == 20
     panel.close()
     sampled = calculate(sample, 'single', lambda *_: None, lambda: False)
     assert abs(sampled['result']['cd'][0,0]-31.37634) < .01
@@ -1645,6 +1649,14 @@ def smoke(q,w):
         checked = calculate(gpu_case, 'single', lambda *_: None, lambda: False)
         reports = checked['result']['rcwa_reports']
         assert len(reports)==2 and all('Xgeev' in row['backend'] for row in reports.values())
+    if '--smoke-streams' in sys.argv:
+        # 独立发布检查用。单点 benchmark 无法验证默认并行度。
+        check = dict(precision.preset(precision.engineering_example(),"high"),compute_backend="gpu")
+        engine = optics.Optics(check, layout.raster(check))
+        assert engine.electromagnetic.workers == 20
+        assert np.isfinite(engine.image()).all()
+        used = engine.electromagnetic._executed
+        assert len(used) == 48 and set(used.values()) == set(range(1,21))
     assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
     assert scan.run(sample)['image_etc']['changed_fields'] == 1
     # A packaged calibration must survive a MAT round trip and reach ETC.

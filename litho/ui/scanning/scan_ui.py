@@ -143,7 +143,7 @@ def _rcwa_details(c):
         f"混合严格块比例 {settings['rcwa_fraction']*100:g}%"
         + ("" if settings["rcwa_method"] == "hybrid" else "（未启用）"),
         f"FFT、RCWA 矩阵乘与线性方程设置 {str(c.get('compute_backend', 'cpu')).upper()} · "
-        f"特征分解 {str(c.get('rcwa_eig','auto')).upper()} · 光源线程 {c.get('rcwa_workers') or '自动'}",
+        f"特征分解 {str(c.get('rcwa_eig','auto')).upper()} · 光源并行数 {settings['rcwa_workers'] or '自动'}",
     ]
     try:
         if local:

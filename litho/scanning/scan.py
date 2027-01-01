@@ -601,7 +601,7 @@ def _signature(c,p):
                  "jones_on jones_map source_jones tmm_on tuned_coatings ml_pairs ml_layers ml_substrate").split()
     inputs = {k:c.get(k) for k in keys}
     if c.get("image_etc_on") and c.get("em_on"):
-        inputs.update(rcwa_settings(c))
+        inputs.update({k:v for k,v in rcwa_settings(c).items() if k != "rcwa_workers"})
     if c.get("image_etc_on"):
         inputs.update({k:c.get(k, v) for k,v in precision.defaults().items()
                        if k.startswith(("edge_", "defect_")) or k == "dynamic_coating"})

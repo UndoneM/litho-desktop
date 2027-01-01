@@ -2,18 +2,64 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+import ctypes as ct
 from itertools import count, islice
 import os
-from threading import Event, local
+from threading import Condition, Event, local
 
 import numpy as np
 
-from . import rcwa
+from litho.core import precision
+from . import compute_backend, rcwa
 
-# 每次成像并行工作区的估算上限，至少允许原有串行解。缓存仍使用原有预算。
-_WORK_BYTES = 1 << 30
-MAX_GPU_LANES = 4
+# 进程内共享上限。按设备空闲量进一步收紧，至少保留一条原有串行路径。
+_WORK_BYTES = 12 << 30
+MAX_GPU_LANES = precision.MAX_RCWA_WORKERS
 _worker = local()
+_condition = Condition()
+_reserved = 0
+
+
+def _host_available():
+    """Windows 物理可用量与可提交量取小值，取不到时保留旧预算。"""
+    if os.name == "nt":
+        class MemoryStatus(ct.Structure):
+            _fields_ = [("length", ct.c_uint32), ("load", ct.c_uint32)] + [
+                (k, ct.c_uint64) for k in ("phys", "free", "page", "commit", "virt", "address", "ext")]
+        state = MemoryStatus()
+        state.length = ct.sizeof(state)
+        try:
+            if ct.windll.kernel32.GlobalMemoryStatusEx(ct.byref(state)):
+                return min(state.free, state.commit)
+        except (OSError, AttributeError):
+            pass
+    elif hasattr(os, "sysconf"):
+        try:
+            return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        except (ValueError, OSError):
+            pass
+    return 3 << 30
+
+
+@contextmanager
+def reserve_source(cost, cancel):
+    """仅真正求解时取得预算。命中缓存或等待另一任务的相同响应时不占份额。"""
+    global _reserved
+    charge = min(cost, _WORK_BYTES)
+    while True:
+        rcwa._check(cancel)
+        with _condition:
+            if not _reserved or _reserved + charge <= _WORK_BYTES:
+                _reserved += charge
+                break
+            _condition.wait(.05)
+    try:
+        rcwa._check(cancel)
+        yield
+    finally:
+        with _condition:
+            _reserved -= charge
+            _condition.notify_all()
 
 
 def gpu_lane():
@@ -44,35 +90,60 @@ def _workspace(c, n, beams):
             + (64 << 20))
 
 
-def worker_count(c, mask, beams):
-    """precision.validate_rcwa 已检查配置。手动并发度仍受源数和内存限制。"""
-    requested = c.get("rcwa_workers", 0)
-    if len(beams) < 2 or requested == 1:
-        return 1
+def worker_plan(c, mask, beams):
+    """返回本次并行数上限、单源预计工作区字节数和调度说明。"""
+    choice = c.get("rcwa_workers", precision.DEFAULT_RCWA_WORKERS)
+    requested = choice
     gpu = c.get("compute_backend", "cpu") in ("gpu", "auto")
-    if not requested:
-        # 一维图形会消去不变轴。小规模求解以 Python 调度和膜系计算为主。
-        if c.get("rcwa_order", 3) < 5 and c.get("compute_backend") != "gpu":
-            return 1
-        # 分行判断，避免只为调度就创建 n×n 临时布尔图。
-        rows = max(1, (1 << 20)//len(mask))
-        invariant_x = invariant_y = True
-        for start in range(0, len(mask), rows):
-            block = mask[start:start+rows]
-            invariant_x = invariant_x and np.all(block == block[:, :1])
-            invariant_y = invariant_y and np.all(block == mask[:1])
-            if not (invariant_x or invariant_y):
-                break
-        else:
-            return 1
-        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
-        requested = min(8, cpus)
-        if gpu and c.get("rcwa_eig") == "gpu":
-            requested = min(requested, 2)
-    if gpu:
-        requested = min(requested, MAX_GPU_LANES)
-    limit = _WORK_BYTES // _workspace(c, len(mask), beams)
-    return max(1, min(int(requested), len(beams), limit))
+    h = int(c.get("rcwa_order", 3))
+    dim = 2*(2*h+1)**2
+    use_eig = gpu and (c.get("rcwa_eig") == "gpu" or
+                       (c.get("rcwa_eig", "auto") == "auto" and dim >= 1024))
+    use_gpu = gpu and (c.get("compute_backend") == "gpu" or dim >= 512 or use_eig)
+    if not choice:
+        requested = _automatic(c, mask, use_gpu, use_eig) if len(beams)>1 else 1
+    # 二维最高阶复矩阵的保守预算。CPU 含卷积、分解临时量；GPU 另计页锁定区和句柄。
+    cost = _workspace(c, len(mask), beams)
+    matrix = 16*dim**2
+    if use_gpu:
+        cost += min(96 << 20, 4*matrix) + (min(128 << 20, 3*matrix) if use_eig else 0)
+    host_budget = min(_WORK_BYTES, _host_available()//3)
+    limits = [("有效光源", len(beams)), ("内存预算", host_budget//cost)]
+    if use_gpu:
+        free = compute_backend.free_device_bytes()
+        device_budget = free*3//5 if free is not None else 1 << 30
+        device_cost = (64 << 20) + 6*matrix
+        if use_eig:
+            device_cost += (96 << 20) + 6*matrix
+        limits.append(("显存预算" if free is not None else "显存未知，保守预算",
+                       device_budget//device_cost))
+    workers = max(1, min(requested, *(n for _, n in limits)))
+    text = f"请求 {choice}" if choice else f"自动选择 {requested}"
+    if workers < requested:
+        text += " · " + "、".join(name for name,n in limits if max(1,n)==workers) + "限制"
+    return workers, cost, f"{text} · 有效光源 {len(beams)} · 并行上限 {workers}"
+
+
+def _automatic(c, mask, gpu, use_eig):
+    if c.get("rcwa_order", 3) < 5 and not gpu:
+        return 1
+    # 一维线栅或常量掩模的自动策略。手动模式仍允许用户指定并行数。
+    rows = max(1, (1 << 20)//len(mask))
+    invariant_x = invariant_y = True
+    for start in range(0, len(mask), rows):
+        block = mask[start:start+rows]
+        invariant_x = invariant_x and np.all(block == block[:, :1])
+        invariant_y = invariant_y and np.all(block == mask[:1])
+        if not (invariant_x or invariant_y):
+            break
+    else:
+        return 1
+    cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+    return min(cpus, 8 if not gpu or use_eig else precision.DEFAULT_RCWA_WORKERS)
+
+
+def worker_count(c, mask, beams):
+    return worker_plan(c, mask, beams)[0]
 
 
 @contextmanager

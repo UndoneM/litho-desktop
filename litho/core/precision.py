@@ -10,6 +10,8 @@ import numpy as np
 
 LABELS = {"fast": "快速", "engineering": "工程", "high": "高精度"}
 MAX_ORDER = 20
+DEFAULT_RCWA_WORKERS = 20
+MAX_RCWA_WORKERS = 64
 RCWA_PRESET = dict(rcwa_order=10, rcwa_adaptive=True)
 RCWA_METHODS = {"full": "全域", "tiles": "重叠分区近似", "hybrid": "混合近似"}
 
@@ -18,7 +20,7 @@ def defaults():
     return dict(precision_mode="engineering", compute_backend="cpu",
                 em_on=False, **RCWA_PRESET, absorber_n=.95, absorber_k=.03,
                 rcwa_method="full", rcwa_tol=.01,
-                rcwa_workers=0, rcwa_eig="auto", dynamic_coating=False,
+                rcwa_workers=DEFAULT_RCWA_WORKERS, rcwa_eig="auto", dynamic_coating=False,
                 edge_roughness_on=False, edge_rms_nm=1., edge_corr_nm=10., edge_seed=42,
                 defect_on=False, defect_x_nm=0., defect_y_nm=0., defect_radius_nm=12.,
                 defect_height_nm=.5, defect_depth=5,
@@ -137,9 +139,9 @@ def _table(data, tail, name):
 def validate_rcwa(c):
     if c.get("rcwa_eig", "auto") not in ("auto", "cpu", "gpu"):
         raise ValueError("rcwa_eig 须为 auto、cpu 或 gpu。")
-    workers = c.get("rcwa_workers", 0)
-    if type(workers) is not int or not 0 <= workers <= 16:
-        raise ValueError("rcwa_workers 需要 0 至 16 的整数。")
+    workers = c.get("rcwa_workers", DEFAULT_RCWA_WORKERS)
+    if type(workers) is not int or not 0 <= workers <= MAX_RCWA_WORKERS:
+        raise ValueError(f"rcwa_workers 需要 0 至 {MAX_RCWA_WORKERS} 的整数。")
     method = c.get("rcwa_method", "full")
     if not isinstance(method, str) or method not in RCWA_METHODS:
         raise ValueError("未知的 RCWA 求解方式。")

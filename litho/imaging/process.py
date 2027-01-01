@@ -484,7 +484,7 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     rcwa_reports = {}
     if cfg.get("em_on"):
         rcwa_reports = engine.electromagnetic.reports
-        report(0., f"RCWA 光源并行度上限 {engine.electromagnetic.workers} · 按光源原顺序积分")
+        report(0., f"RCWA 光源并行数 · {engine.electromagnetic.schedule} · 按光源原顺序积分")
         def on_source(index, count, info):
             if index == 0 or index+1 == count or (index+1) % max(1, count//10) == 0:
                 report(.55*(index+1)/(nf*count)*.45,

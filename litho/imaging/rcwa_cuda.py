@@ -262,7 +262,9 @@ class _StreamCuda(_Cuda):
         if nbytes <= capacity and old is not None:
             return old
         malloc, free = (self._host_alloc, self._host_free) if host else (self._malloc, self._free)
-        limit = (96 if host else 192) << 20
+        # 槽按需创建。h=10 的双精度矩阵约 12 MiB，足以复用三份矩阵，
+        # 更高阶的临时缓冲在当前操作结束释放，避免降档后大量常驻。
+        limit = (48 if host else 96) << 20
         reserved = sum(n for (kind, _), (_, n) in self._buffers.items() if kind == host)
         if old is not None:
             free(old)

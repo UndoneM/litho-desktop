@@ -130,9 +130,14 @@ class SourcePoolTests(unittest.TestCase):
             return source_pool.worker_count(dict(self.c, **options), self.mask, beams)
 
         self.assertEqual(workers(rcwa_workers=16), 16)
-        self.assertEqual(workers(rcwa_workers=16, compute_backend="gpu"), 4)
+        with patch.object(source_pool, "_host_available", return_value=32 << 30), \
+                patch.object(compute_backend, "free_device_bytes", return_value=16 << 30):
+            self.assertEqual(workers(rcwa_workers=16, compute_backend="gpu"), 16)
+            self.assertEqual(workers(rcwa_workers=20, compute_backend="gpu", rcwa_order=10), 20)
+            self.assertEqual(workers(rcwa_workers=64, compute_backend="gpu", rcwa_order=10), 32)
         self.assertEqual(workers(rcwa_workers=1, compute_backend="gpu"), 1)
-        self.assertEqual(workers(rcwa_workers=16, rcwa_order=20), 1)
+        with patch.object(source_pool, "_host_available", return_value=3 << 30):
+            self.assertEqual(workers(rcwa_workers=16, rcwa_order=20), 1)
         self.assertEqual(workers(rcwa_workers=0, rcwa_order=2), 1)
         with patch.object(source_pool.os, "process_cpu_count", return_value=8, create=True):
             self.assertGreater(workers(rcwa_workers=0, rcwa_order=6), 1)
@@ -142,9 +147,65 @@ class SourcePoolTests(unittest.TestCase):
                 self.assertEqual(source_pool.worker_count(c, mask, beams), 1)
         with patch.object(source_pool, "_WORK_BYTES", 1):
             self.assertEqual(workers(rcwa_workers=4, rcwa_method="tiles"), 1)
-        for value in (-1, 17, 1.5, True):
+        for value in (-1, 65, 1.5, True):
             with self.assertRaises(ValueError):
                 optics.Optics(dict(self.c, rcwa_workers=value), self.mask)
+
+    def test_default_manual_auto_and_resource_reports(self):
+        from litho.core import precision
+        cfg = precision.preset(precision.engineering_example(), "high")
+        self.assertEqual(cfg["rcwa_workers"], 20)
+        cfg["compute_backend"] = "gpu"
+        beams = np.zeros((48, 3))
+        mask = np.zeros((256, 256), np.uint8)
+        mask[12:32, 40:80] = 1
+
+        def planned(**opts):
+            return source_pool.worker_plan(dict(cfg, **opts), mask, beams)
+
+        with patch.object(source_pool, "_host_available", return_value=40 << 30), \
+                patch.object(compute_backend, "free_device_bytes", return_value=20 << 30):
+            self.assertEqual(planned()[0], 20)
+            self.assertEqual(planned(rcwa_workers=48)[0], 48)
+            self.assertEqual(planned(rcwa_workers=64)[0], 48)
+            self.assertIn("有效光源限制", planned(rcwa_workers=64)[2])
+            self.assertLess(planned(rcwa_order=20)[0], 20)
+            with patch.object(source_pool.os, "process_cpu_count", return_value=32, create=True):
+                self.assertEqual(planned(rcwa_workers=0)[0], 20)
+            with patch.object(compute_backend, "free_device_bytes", return_value=512 << 20):
+                workers, _, report = planned()
+                self.assertLess(workers, 20)
+                self.assertIn("显存预算限制", report)
+            with patch.object(source_pool, "_host_available", return_value=512 << 20):
+                self.assertEqual(planned()[0], 1)
+                self.assertIn("内存预算限制", planned()[2])
+            with patch.object(compute_backend, "free_device_bytes", side_effect=AssertionError):
+                self.assertEqual(planned(compute_backend="cpu")[0], 20)
+
+    def test_all_worker_slots_are_independent_and_return_in_source_order(self):
+        workers = 64
+        barrier = threading.Barrier(workers, timeout=15)
+        def solve(index, cancel):
+            barrier.wait()
+            return index, source_pool.gpu_lane()
+        with source_pool.prefetch(range(workers), workers, solve, None) as take:
+            pairs = [take(k) for k in range(workers)]
+        self.assertEqual([k for k, _ in pairs], list(range(workers)))
+        self.assertEqual({v for _, v in pairs}, set(range(1, workers+1)))
+        self.assertEqual(source_pool.gpu_lane(), 0)
+
+    def test_scheduling_budget_released_on_failure_and_cancel(self):
+        def nested():
+            with source_pool.reserve_source(1, lambda: True):
+                self.fail("cancelled")
+        with self.assertRaises(InterruptedError):
+            with source_pool.reserve_source(source_pool._WORK_BYTES, None):
+                nested()
+        self.assertEqual(source_pool._reserved, 0)
+        with self.assertRaisesRegex(RuntimeError, "solver"):
+            with source_pool.reserve_source(1, None):
+                raise RuntimeError("solver")
+        self.assertEqual(source_pool._reserved, 0)
 
     def test_cancel_during_wait_joins_workers(self):
         owner = threading.get_ident()

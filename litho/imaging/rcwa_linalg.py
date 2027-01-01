@@ -1,11 +1,15 @@
 """稠密模态求解后端。GPU 的一般复数特征求解单独探测与验证。"""
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import BoundedSemaphore
 
 from scipy import linalg
 
 # 仅记录本次求解实际运行的算子。任务并发、嵌套和取消时互不串用。
 _trace = ContextVar("rcwa_ops", default=None)
+# Windows 发行包中的 SciPy OpenBLAS 支持 24 个并发线程。独立照明点可有更多，
+# 只在进入 CPU 稠密运算时限流，给界面以外的其他数值任务保留余量。
+_blas_slots = BoundedSemaphore(20)
 
 
 @contextmanager
@@ -25,15 +29,18 @@ class _CPU:
     def eig(a):
         # PQ 含损耗，不能换成仅适用于 Hermitian 矩阵的 eigh。
         from .rcwa_cpu import eig
-        return eig(a)
+        with _blas_slots:
+            return eig(a)
 
     @staticmethod
     def solve(a, b):
-        return linalg.solve(a, b, assume_a="gen")
+        with _blas_slots:
+            return linalg.solve(a, b, assume_a="gen")
 
     @staticmethod
     def gemm(a, b):
-        return linalg.blas.zgemm(1., a, b)
+        with _blas_slots:
+            return linalg.blas.zgemm(1., a, b)
 
 
 class _Accelerated(_CPU):

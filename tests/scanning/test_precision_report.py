@@ -180,7 +180,17 @@ class PrecisionReport(unittest.TestCase):
                 new = wafer_ui._exposure_inputs(dict(c, **{k: v}), p, .1)
                 self.assertFalse(wafer_ui._same_inputs(old, new))
 
-    def test_all_rcwa_settings_invalidate_image_plans_and_maps(self):
+    def test_workers_do_not_invalidate_image_plans_or_maps(self):
+        c = config(em_on=True, image_etc_on=True, rcwa_workers=1)
+        p = scan.options(c)
+        before = scan._signature(c, p)
+        inputs = wafer_ui._exposure_inputs(c, p, .1)
+        for value in (0, 20, 48, 64):
+            changed = dict(c, rcwa_workers=value)
+            self.assertEqual(before, scan._signature(changed, p))
+            self.assertTrue(wafer_ui._same_inputs(inputs, wafer_ui._exposure_inputs(changed, p, .1)))
+
+    def test_physical_rcwa_settings_invalidate_image_plans_and_maps(self):
         c = config(em_on=True, image_etc_on=True)
         p = scan.options(c)
         before = scan._signature(c, p)

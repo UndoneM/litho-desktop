@@ -95,7 +95,7 @@ class ModelBar(W.QFrame):
         row.addWidget(self.backend)
         details=control('模型设置…','details')
         details.setObjectName('details')
-        details.setToolTip('设置 RCWA 截断阶数、自适应增阶、光源线程和 GPU 多流求解。\n编辑膜层、偏振、五镜位姿和成像质量权重。')
+        details.setToolTip('设置 RCWA 截断阶数、自适应增阶、光源并行数和 GPU 多流求解。\n编辑膜层、偏振、五镜位姿和成像质量权重。')
         self.case=control('小窗口算例','case')
         self.case.setToolTip('切换到独立的高精度曝光算例，可一键恢复切换前的配置。')
 

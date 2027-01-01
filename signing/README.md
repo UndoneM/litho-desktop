@@ -1,6 +1,6 @@
 # Windows 代码签名与验收
 
-[Windows Authenticode](https://github.com/UndoneM/litho-desktop/actions/workflows/windows-sign.yml) 已在 GitHub Actions 中启用。计算光刻研究工具 V2.22 的安装包、主程序和 GDS 预览助手尚未正式签名。当前流程不会自动发布或替换下载文件。另见 [Code signing policy](../CODE_SIGNING.md)。
+[Windows Authenticode](https://github.com/UndoneM/litho-desktop/actions/workflows/windows-sign.yml) 已在 GitHub Actions 中启用。计算光刻研究工具 V2.23 的安装包、主程序和 GDS 预览助手尚未正式签名。当前流程不会自动发布或替换下载文件。另见 [Code signing policy](../CODE_SIGNING.md)。
 
 ## 工作流中的脚本
 

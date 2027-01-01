@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtWidgets as Q
 from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QFont
 from PySide6.QtTest import QTest
 
 from litho.core import config, precision
@@ -41,7 +42,7 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertTrue(dialog.controls["rcwa_adaptive"].isChecked())
         self.assertTrue(dialog.controls["rcwa_tol"].isEnabled())
         self.assertEqual(dialog.controls["compute_backend"].currentData(), "cpu")
-        self.assertEqual(dialog.controls["rcwa_workers"].value(), 0)
+        self.assertEqual(dialog.controls["rcwa_workers"].value(), 20)
         self.assertEqual(dialog.controls["rcwa_eig"].currentData(), "auto")
         self.assertEqual(dialog.controls["polarization"].currentData(), legacy["polarization"])
         backend = dialog.controls["compute_backend"]
@@ -304,26 +305,43 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertIsNone(invalid.required)
         self.assertIn("无法评估", invalid.notice.text())
 
+    def test_rcwa_workers_preserved_on_open_and_preset_change(self):
+        for count in (0, 1, 37, 64):
+            with self.subTest(count=count):
+                dialog = self.editor(rcwa_workers=count)
+                workers = dialog.controls["rcwa_workers"]
+                self.assertEqual(workers.text(), "0 自动" if count == 0 else f"{count} 个")
+                for mode in ("high", "fast", "engineering"):
+                    dialog.mode_buttons[mode].click()
+                    self.assertTrue(workers.isEnabled())
+                    self.assertEqual(dialog.config()["rcwa_workers"], count)
+
     def test_rcwa_workers_and_eig_round_trip(self):
         dialog = self.editor(em_on=True, compute_backend="cpu", source="custom",
                              source_points=[[0, 0, 1], [0, .2, 1]])
         workers = dialog.controls["rcwa_workers"]
         eig = dialog.controls["rcwa_eig"]
-        self.assertEqual((workers.minimum(), workers.maximum()), (0, 16))
-        self.assertEqual(workers.accessibleName(), "光源线程数")
-        self.assertEqual(workers.specialValueText(), "自动")
-        for term in ("0 自动", "1 串行", "多光源并行", "2–16", "线程上限"):
+        self.assertEqual((workers.minimum(), workers.value(), workers.maximum()), (0, 20, 64))
+        self.assertEqual(workers.accessibleName(), "光源并行数")
+        self.assertEqual(workers.suffix(), " 个")
+        for term in ("0 自动", "1 串行", "2–64 自选", "光源数上限", "默认 20 个"):
             self.assertIn(term, workers.toolTip())
-        for count in (1, 2, 16, 0):
-            workers.setValue(count)
+        dialog.tabs.setCurrentIndex(2)
+        dialog.show()
+        self.app.processEvents()
+        for count in (0, 1, 2, 16, 20, 64):
+            workers.setFocus()
+            workers.selectAll()
+            QTest.keyClicks(workers, str(count))
+            QTest.keyClick(workers, Qt.Key_Tab)
+            self.assertEqual(workers.text(), "0 自动" if count == 0 else f"{count} 个")
             self.assertEqual(dialog.config()["rcwa_workers"], count)
         self.assertEqual([eig.itemData(i) for i in range(eig.count())], ["auto", "cpu", "gpu"])
-        workers.setValue(8)
         eig.setCurrentIndex(eig.findData("gpu"))
         for mode in ("fast", "engineering", "high"):
             dialog.mode_buttons[mode].click()
             out = dialog.config()
-            self.assertEqual((out["rcwa_workers"], out["rcwa_eig"]), (8, "gpu"))
+            self.assertEqual((out["rcwa_workers"], out["rcwa_eig"]), (64, "gpu"))
         self.assertEqual(self.editor(**out).config(), out)
 
     def test_rcwa_eig_follows_backend(self):
@@ -341,12 +359,14 @@ class PrecisionUiTests(unittest.TestCase):
                     hint = dialog.eig_note.text()
                     workers = dialog.worker_note.text()
                     self.assertEqual(dialog.controls["rcwa_workers"].toolTip(), workers)
+                    for term in ("实际并行数受光源数", "内存", "预算", "矩阵规模"):
+                        self.assertIn(term, workers)
                     if key == "cpu":
-                        self.assertIn("工作内存", workers)
                         self.assertNotIn("CUDA", workers)
                     else:
-                        for term in ("RCWA 稠密矩阵", "独立 CUDA 流", "最多同时处理 4 个光源", "内存", "算子规模"):
+                        for term in ("RCWA 稠密矩阵", "独立 CUDA 流", "显存预算"):
                             self.assertIn(term, workers)
+                        self.assertNotIn("最多同时处理 4 个光源", workers)
                         self.assertEqual("Xgeev" in workers, option != "cpu")
                     if key == "cpu":
                         self.assertIn("只用 CPU", hint)
@@ -405,6 +425,43 @@ class PrecisionUiTests(unittest.TestCase):
                 for label in (dialog.summary, dialog.backend_note, dialog.notice, dialog.method_note,
                               dialog.worker_note, dialog.eig_note, dialog.budget, dialog.convergence):
                     self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()), label.text())
+
+    def test_rcwa_worker_row_at_large_fonts(self):
+        self.addCleanup(self.app.setFont, self.app.font())
+        for pixels, count in ((16, 20), (18, 64), (20, 0)):
+            with self.subTest(pixels=pixels, count=count):
+                font = QFont("Microsoft YaHei UI")
+                font.setPixelSize(pixels)
+                self.app.setFont(font)
+                dialog = self.editor(size=512., rcwa_method="hybrid", compute_backend="gpu",
+                                     rcwa_workers=count, rcwa_eig="gpu")
+                dialog.mode_buttons["high"].click()
+                dialog.resize(680, 480)
+                dialog.tabs.setCurrentIndex(2)
+                dialog.show()
+                self.app.processEvents()
+                page = dialog.tabs.currentWidget()
+                workers = dialog.controls["rcwa_workers"]
+                self.assertEqual(workers.font().pixelSize(), pixels)
+                self.assertEqual((dialog.width(), dialog.height()), (680, 480))
+                self.assertEqual(page.horizontalScrollBar().maximum(), 0)
+                self.assertEqual(page.verticalScrollBar().value(), 0)
+                labels = page.widget().findChildren(Q.QLabel)
+                title = next(label for label in labels if label.buddy() is workers)
+                self.assertEqual(title.text(), "光源并行数")
+                modes = next(label for label in labels if "2–64 自选" in label.text() and not label.wordWrap())
+                for term in ("0 自动", "1 串行"):
+                    self.assertIn(term, modes.text())
+                for widget in (title, workers, modes, dialog.controls["rcwa_eig"]):
+                    self.assertTrue(page.viewport().rect().contains(widget.geometry()), widget.objectName())
+                    self.assertTrue(widget.isVisible())
+                for label in (title, modes):
+                    self.assertGreaterEqual(label.width(), label.sizeHint().width())
+                edit = workers.findChild(Q.QLineEdit)
+                self.assertGreaterEqual(edit.width(), edit.fontMetrics().horizontalAdvance(workers.text()))
+                self.assertGreaterEqual(dialog.worker_note.height(),
+                                        dialog.worker_note.heightForWidth(dialog.worker_note.width()))
+                dialog.close()
 
     def test_rcwa_scroll_does_not_change_controls(self):
         dialog = self.editor(em_on=True, rcwa_order=7, rcwa_workers=4, rcwa_eig="cpu")

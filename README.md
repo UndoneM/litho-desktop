@@ -1,16 +1,18 @@
-# 计算光刻研究工具 V2.22 · Windows
+# 计算光刻研究工具 V2.23 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.22 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.23 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
 
-## V2.22 多照明点 GPU 并行与双台指令
+## V2.23 自定义 RCWA 光源并行数
 
-新工程的 RCWA 默认开启自适应增阶，上限 h=10。工程模式仍按需开启电磁求解。若要试多流并行，选择高精度、GPU 和多个照明点，在「模型设置 → RCWA 掩模」把光源线程设为 0（自动）或 2～4。运行后看计算日志中的新求解源数、复用响应数和实际使用过的 CUDA 流数。详见[求解设置与实测](docs/RESEARCH_22.md#rcwa-加速怎样选)。
+在「模型设置 → RCWA 掩模 → 光源并行数」输入并行上限。**新工程默认 20**，可选 1～64，0 为自动。切换精度和读取工程保留明确设置的值。并行数控制同一批求解多少个照明点，所有有效光源仍按原权重参与积分。
+
+要试 GPU 多流，选择「高精度」、GPU 和多点照明。RCWA 默认开启自适应增阶，上限 h=10。工程模式可单独开启电磁求解。查看计算日志中的请求值、有效光源数、资源允许的并行上限、复用响应数和使用过的独立流数。[求解设置与实测](docs/RESEARCH_22.md#rcwa-加速怎样选)。
 
 在「扫描曝光 → 轨迹规划与调焦调平」完成规划，输入采样频率，点「导出指令 CSV」。默认 10,000 Hz，扫描、稳定和转场沿用同一时钟。每场扫描前的匀速稳定段默认为 6 ms。两份时序表的末列“类型”分为 0 匀速扫描、1 减速缓冲、2 加速转场、3 匀速稳定。定频指令表另有“扫描标识计数器”，按场统计，稳定段保持 n，扫描从 n 到 1，两种转场都为 0。[换算示例与 CSV 字段](docs/SCAN_API.md#双台六轴轨迹与系数-csv)
 

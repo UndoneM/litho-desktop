@@ -15,7 +15,7 @@ _COUNTDOWN = "扫描标识计数器"
 
 class ScanCountdown222(unittest.TestCase):
     def _check_csv(self, plan, hz):
-        root = TMP / "v222"
+        root = TMP / "v223"
         root.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=root) as temp:
             path = Path(temp) / "双台指令.csv"

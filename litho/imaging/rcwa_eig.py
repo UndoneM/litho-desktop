@@ -27,7 +27,7 @@ _DLLS = (("cudart64_13.dll", "cusolver64_12.dll"),
          ("cudart64_12.dll", "cusolver64_11.dll"))
 _CUDA_C_64F = 5
 _MEMORY_POOLS_SUPPORTED = 115  # cudaDevAttrMemoryPoolsSupported
-_CACHE_BYTES = 128 << 20  # 每槽分别限制常驻显存和页锁定内存。
+_CACHE_BYTES = 48 << 20  # 每槽分别限制常驻显存和页锁定内存。
 _PRIVATE_BIN = Path("13.4.1") / "bin" / "x64"
 # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
 _WINMODE = 0x00000100 | 0x00000800
@@ -189,8 +189,8 @@ class _Lane:
         malloc, free, args = ((self._malloc_host, self._free_host, ()) if host
                               else (self._malloc, self._free, self._alloc_args))
         if old is not None:
-            del self._buffers[key]
             free(old, *args)
+            del self._buffers[key]
         ptr = ct.c_void_p()
         malloc(ct.byref(ptr), nbytes, *args)
         reserved = sum(n for (kind, _), (_, n) in self._buffers.items() if kind == host)
