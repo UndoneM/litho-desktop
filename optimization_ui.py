@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 import source
 import pupil_view
 from pupil_view import pupil as _pupil
+from ui_terms import FIELD_TIPS
 
 
 _NAVY = "#143451"
@@ -121,6 +122,12 @@ def _number(record, key):
     return value if math.isfinite(value) else None
 
 
+_STAGE_TIPS = {
+    "光源": "光源与掩模联合优化（SMO）\n这一步调整照明方向的权重，保持掩模不变。",
+    "边缘": FIELD_TIPS["opc_on"],
+    "辅助图形": FIELD_TIPS["sraf_on"],
+}
+
 _DETAILS = {
     "tested": "测试数", "rejected_geometry": "规则排除", "rejected_print": "辅助区超限",
     "no_gain": "无收益", "error_nm2": "名义错印", "delta": "较上步变化",
@@ -171,6 +178,8 @@ def _history_table(rows):
         for j, text in enumerate(cells):
             item = QTableWidgetItem(str(text))
             item.setTextAlignment(Qt.AlignCenter)
+            if j == 1:
+                item.setToolTip(_STAGE_TIPS.get(item.text(), ""))
             if j == 2 and row.get("accepted") is not None:
                 item.setForeground(QColor(_TEAL if row["accepted"] else "#a94c20"))
             table.setItem(i, j, item)
@@ -415,11 +424,11 @@ def prepare_result(c, original_mask, opt_result, before_image, after_image, befo
                  f'<font color="#008578">■ 主图新增 {added:g} nm²</font><br>'
                  f'<font color="#b66010">■ 主图移除 {removed:g} nm²</font><br>'
                  f'<font color="#ae287c">■ 辅助条 {assist:g} nm²</font>',
-                 f"{extent}。振幅 ≥ 0.5 为开口，亮边为主图轮廓。粉色辅助条单独计入面积。"),
+                 f"{extent}。振幅 ≥ 0.5 为开口，亮边为主图轮廓。粉色为亚分辨率辅助图形（SRAF），面积单独统计。"),
         "image": ("空间光强", [_heat(a, peak) for a in intensity],
                   f'0　<font color="#185789">■</font><font color="#0fabc1">■</font>'
                   f'<font color="#5ce2cf">■</font><font color="#eabe48">■</font>　{peak:.4g}',
-                  f"{extent}。共用光强色标，峰值 {peaks[0]:.5g} → {peaks[1]:.5g}。"),
+                  f"{extent}。两幅空中像（Aerial Image）共用光强色标，峰值 {peaks[0]:.5g} → {peaks[1]:.5g}。"),
         "error": ("显影偏差", [_coded(goal, a, [_DARK, "#649fff", "#ff7767", "#478b97"])[0]
                              for a in printed],
                   '<font color="#cc493c">■ 多洗</font>　<font color="#316cc9">■ 少洗</font>',
@@ -527,7 +536,7 @@ class Comparison(QWidget):
                 cells.addWidget(label, i, j+1)
         table.setToolTip("目标区域误差优先使用优化记录，缺失时按本次显影统计。\n变化量为优化后减优化前。\n"
                          "错印面积 = 多洗 + 少洗。最坏错印取全部采样工况的最大值。\n"
-                         "平滑损失为各工况显影响应相对原始目标的平均平方误差。")
+                         "各工况分别计算显影响应与原始目标的均方误差（MSE），取平均作为平滑损失。")
 
         chart = _card()
         row.addWidget(chart, 5)

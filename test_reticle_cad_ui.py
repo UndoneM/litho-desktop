@@ -101,6 +101,12 @@ class ReticleCadUI(unittest.TestCase):
         d = self.d
         self.assertEqual(d.name, "TOP")
         self.assertEqual(d.cells.count(), 4)
+        self.assertIn("数据库单位（DBU）", d.diagnostic_text())
+        self.assertIn("像素步长", d.roi_info.text())
+        for i in range(d.layers.count()):
+            item = d.layers.item(i)
+            layer, datatype = item.data(Qt.UserRole)
+            self.assertIn(f"图层（Layer） {layer} / 数据类型（Datatype） {datatype}", item.toolTip())
         self.assertCountEqual(d.names[:d.top_count], ["TOP", "OTHER", "EMPTY"])
         self.assertEqual(d.names[d.top_count:], ["LEAF"])
         self.select_u()

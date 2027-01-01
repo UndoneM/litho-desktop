@@ -237,11 +237,20 @@ def _nm(value):
     return "—" if value is None else f"{value:.5g}"
 
 
+def _site_label(kind, *, full=False):
+    # 分析结果仍使用原来的“间距”分类键。
+    if kind == "间距":
+        return "净间距（Space）" if full else "净间距"
+    if kind == "线宽" and full:
+        return "线宽（CD）"
+    return kind
+
+
 class Dialog(QDialog):
     def __init__(self, parent, c):
         super().__init__(parent)
         self.config = c
-        self.setWindowTitle("计算光刻工具 · 版图几何计量与设计规则初筛")
+        self.setWindowTitle("计算光刻工具 · 版图几何计量与设计规则检查（DRC）初筛")
         self.resize(1060, 690)
         self.setStyleSheet("""
             QDialog { background:#f4f9fc; }
@@ -257,9 +266,17 @@ class Dialog(QDialog):
         main.setSpacing(12)
         rules = QHBoxLayout()
         self.inputs = []
-        for name, default in (("最小线宽", 10), ("最小间距", 10), ("孤岛面积", 100), ("边界净距", 5)):
-            rules.addWidget(QLabel(name))
+        for name, default, tip in (
+            ("最小线宽", 10, "最小线宽（CD）按亮区水平或垂直的最短连续像素长度检查。"),
+            ("最小净间距", 10, "最小净间距（Space）只检查两侧都有亮区的水平或垂直暗段。"),
+            ("孤岛面积", 100, "孤岛面积按四连通亮区计算，面积低于阈值时标记。"),
+            ("边界净距", 5, "边界净距从亮像素外沿量到最近的视场边界。触边始终标记。"),
+        ):
+            label = QLabel(name)
+            label.setToolTip(tip)
+            rules.addWidget(label)
             box = QDoubleSpinBox()
+            box.setToolTip(tip)
             box.setDecimals(3)
             box.setRange(0, 1e9)
             box.setValue(default)
@@ -275,6 +292,8 @@ class Dialog(QDialog):
         main.addLayout(rules)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setToolTip("像素步长为晶圆侧每个像素的边长。\n"
+                                "亮区面积占比为全视场内亮像素数与总像素数之比。")
         main.addWidget(self.summary)
         body = QHBoxLayout()
         self.view = Map()
@@ -302,7 +321,7 @@ class Dialog(QDialog):
         right.addWidget(self.detail)
         body.addLayout(right, 1)
         main.addLayout(body, 1)
-        hint = QLabel("仅作栅格近似初筛，非工业 DRC 规则，不能用于流片签核。线宽和间距取横纵连续像素长度，"
+        hint = QLabel("仅作栅格近似初筛，非工业 DRC 规则，不能用于流片签核。线宽和净间距取横纵连续像素长度，"
                       "斜边与圆角可能误报，斜向间隙和亚像素结构可能漏检。\n"
                       "亮区按四连通计面积，周长含孔洞及视场截边。低于阈值时提示，触边始终标记。"
                       "裁切按原始图元和位图亮区包围盒判断。每类最多列 100 处。")
@@ -326,21 +345,23 @@ class Dialog(QDialog):
         result = analyze(self.config, *(box.value() for box in self.inputs))
         self.view.load(result)
         self.summary.setText(
-            f"步长 {result['pitch']:.5g} nm　亮区 {result['components']} 个　"
-            f"面积 {result['area']:.7g} nm²　占空比 {result['mask'].mean():.2%}　"
+            f"像素步长 {result['pitch']:.5g} nm　亮区 {result['components']} 个　"
+            f"面积 {result['area']:.7g} nm²　亮区面积占比 {result['mask'].mean():.2%}　"
             f"周长 {result['perimeter']:.7g} nm\n"
-            f"最小线宽 {_nm(result['width'])} nm　最小间距 {_nm(result['gap'])} nm　"
+            f"最小线宽（CD） {_nm(result['width'])} nm　最小净间距（Space） {_nm(result['gap'])} nm　"
             f"边界净距 {_nm(result['margin'])} nm")
         counts = result["counts"]
-        alerts = "　".join(f"{key} {num}" for key, num in counts.items() if num)
+        alerts = "　".join(f"{_site_label(key)} {num}" for key, num in counts.items() if num)
         self.status.setText("热区分布　" + alerts if alerts else "当前阈值下未检出热区")
         self.table.setRowCount(0)
         self.table.setRowCount(len(self.view.sites))
         for i, site in enumerate(self.view.sites):
-            for j, text in enumerate((site.kind, _nm(site.x), _nm(site.y), _nm(site.value), site.unit)):
+            short = _site_label(site.kind)
+            term = _site_label(site.kind, full=True)
+            for j, text in enumerate((short, _nm(site.x), _nm(site.y), _nm(site.value), site.unit)):
                 cell = QTableWidgetItem(text)
                 cell.setTextAlignment(Qt.AlignCenter)
-                cell.setToolTip(site.detail)
+                cell.setToolTip(f"{term}\n{site.detail}")
                 if j == 0 and site.kind != "亮区":
                     cell.setForeground(QColor("#a34411"))
                 self.table.setItem(i, j, cell)
@@ -361,7 +382,8 @@ class Dialog(QDialog):
         if 0 <= row < len(self.view.sites):
             site = self.view.sites[row]
             self.view.focus_site(row)
-            self.detail.setText(f"{site.kind}　({_nm(site.x)}, {_nm(site.y)}) nm　{site.detail}")
+            term = _site_label(site.kind, full=True)
+            self.detail.setText(f"{term}　({_nm(site.x)}, {_nm(site.y)}) nm　{site.detail}")
 
 
 def show_drc(parent, c):

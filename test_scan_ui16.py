@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
 import scan
@@ -78,6 +79,42 @@ class ScanUiTests(unittest.TestCase):
         d.inputs["mode"].setCurrentIndex(1)
         self.assertFalse(d.inputs["x_limit"].isEnabled())
         self.assertEqual(d.config()["scan12c"]["mode"], "z")
+
+    def test_compact_terms_and_view_tips(self):
+        d = self.d
+        before = d.scan_params()
+        self.assertIn("曝光轨迹补偿（ETC）", d.settings.tabToolTip(1))
+        self.assertIn("双台", d.scheme.toolTip())
+        d.expand.setChecked(True)
+        for i in range(d.settings.count()):
+            d.settings.setCurrentIndex(i)
+            self.app.processEvents()
+            self.assertEqual(d.settings.currentWidget().horizontalScrollBar().maximum(), 0)
+        speed = d.inputs["speed"]
+        self.assertEqual(speed.parentWidget().layout().labelForField(speed).text(), "扫描速度 mm/s")
+        for key, term in (("jerk", "Jerk"), ("sag", "Sag"), ("dm_gain", "Deformable Mirror")):
+            w = d.inputs[key]
+            label = w.parentWidget().layout().labelForField(w)
+            self.assertIn(term, label.toolTip())
+            self.assertEqual(label.toolTip(), w.toolTip())
+        for box, key, term in ((d.metric_box, "ma", "Moving Average"),
+                               (d.metric_box, "focus_msd", "Z4"),
+                               (d.nce_box, "msd_field", "Moving Standard Deviation"),
+                               (d.track_box, "ws_field", "Wafer Stage"),
+                               (d.track_box, "rs", "Reticle Stage")):
+            box.setCurrentIndex(box.findData(key))
+            self.assertEqual(box.currentData(), key)
+            self.assertIn(term, box.toolTip())
+            self.assertEqual(box.toolTip(), box.currentData(Qt.ToolTipRole))
+        self.assertIn("Peak-to-Valley", d.track_box.toolTip())
+        self.assertIn("Z 向不可补偿误差（NCEz）", d.nce_box.toolTip())
+        self.assertIn("晶圆高度 − 基准高度 − 合成台面高度", d.nce_box.toolTip())
+        d.tabs.setCurrentIndex(1)
+        d.metric_box.setCurrentIndex(d.metric_box.findData("height"))
+        self.assertNotIn("MSD", d.metric_box.toolTip())
+        d.tabs.setCurrentIndex(0)
+        self.assertIn("Moving Standard Deviation", d.metric_box.toolTip())
+        self.assertEqual(before, d.scan_params())
 
     def test_legacy_off(self):
         c = {"scan12c": dict(mode="off", mesh=91)}

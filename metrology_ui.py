@@ -13,9 +13,13 @@ from PySide6.QtWidgets import (
 )
 
 import resist
+from ui_terms import METRIC_TIPS
 
-METRICS = {"cd": "关键尺寸 CD", "ler": "线边缘粗糙度 LER",
-           "lwr": "线宽粗糙度 LWR", "epe": "最大边缘误差 EPE"}
+METRICS = {"cd": "关键尺寸", "ler": "线边粗糙度", "lwr": "线宽粗糙度", "epe": "最大边缘位置误差"}
+_METRIC_TIPS = {
+    **METRIC_TIPS,
+    "cd": METRIC_TIPS["cd"] + "\n每次试验按所选目标的测量截面取平均，再汇总各次试验的读数。",
+}
 GROUPS = {"all": "全部目标", "H": "H 方向", "V": "V 方向"}
 
 # 双侧 95% Student t 临界值。大自由度使用下一档较小自由度，略保守。
@@ -182,7 +186,7 @@ class StatsDialog(QDialog):
         self.progress.setRange(0, self.count.value())
         self.progress.setValue(0)
         controls.addWidget(self.progress, 1)
-        self.status = QLabel("固定空中像与剂量，重复进行泊松光子采样。")
+        self.status = QLabel("固定空中像与剂量，重复进行泊松采样，模拟光子散粒噪声（Photon Shot Noise）。")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
         panel = QWidget()
@@ -205,7 +209,7 @@ class StatsDialog(QDialog):
         grid = QGridLayout()
         body.addLayout(grid)
         self.cells = []
-        for i in range(5):
+        for i, key in enumerate((None, *METRICS)):
             row = []
             for j, heading in enumerate(("指标 (nm)", "读数", "均值", "样本标准差",
                                           "均值 95% 置信区间", "合并 3σ")):
@@ -215,7 +219,8 @@ class StatsDialog(QDialog):
                     label.setStyleSheet("background:#e8f4f8;padding:5px;color:#365875")
                 grid.addWidget(label, i, j)
                 row.append(label)
-            if i:
+            if key:
+                row[0].setToolTip(_METRIC_TIPS[key])
                 self.cells.append(row)
         chart = QHBoxLayout()
         body.addLayout(chart)
@@ -223,6 +228,7 @@ class StatsDialog(QDialog):
         self.metric_box = QComboBox()
         for key, name in METRICS.items():
             self.metric_box.addItem(name, key)
+            self.metric_box.setItemData(self.metric_box.count()-1, _METRIC_TIPS[key], Qt.ToolTipRole)
         self.metric_box.currentIndexChanged.connect(self._refresh)
         chart.addWidget(self.metric_box)
         chart.addStretch()
@@ -307,6 +313,7 @@ class StatsDialog(QDialog):
         self._refresh()
 
     def _refresh(self):
+        self.metric_box.setToolTip(self.metric_box.currentData(Qt.ToolTipRole))
         group = self.group.currentData()
         records = [r[group] for _, r in self.rows]
         good = [r for r in records if r["valid"]]
@@ -326,7 +333,7 @@ class StatsDialog(QDialog):
             x = np.array([r[key] for r in good if np.isfinite(r[key])])
             mean, sd, lo, hi = _summary(x)
             rms = np.sqrt(np.mean(x*x)) if key in ("ler", "lwr") and len(x) else np.nan
-            values = (name, str(len(x)), f"{mean:.4f}" if len(x) else "—",
+            values = (f"{name}（{key.upper()}）", str(len(x)), f"{mean:.4f}" if len(x) else "—",
                       f"{sd:.4f}" if len(x)>1 else "—",
                       f"{lo:.4f} ～ {hi:.4f}" if len(x)>1 else "—",
                       f"{rms:.4f}" if np.isfinite(rms) else "—")

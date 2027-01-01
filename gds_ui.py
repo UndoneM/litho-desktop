@@ -161,10 +161,12 @@ class GdsDialog(QDialog):
         if hasattr(self.cell.view(), "setUniformItemSizes"):
             self.cell.view().setUniformItemSizes(True)
         self.cell.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        form.addRow("源单元", self.cell)
+        self.cell.setToolTip("从所选源单元（Cell）提取图形，列表中的顶层单元（Top Cell）排在前面。")
+        form.addRow("源单元（Cell）", self.cell)
         self.layers = QListWidget()
         self.layers.setFixedHeight(90)
         self.layers.setUniformItemSizes(True)
+        self.layers.setToolTip("每行按图层（Layer）/ 数据类型（Datatype）列出。勾选多项时，导入图形取并集。")
         form.addRow("图层 / 数据类型", self.layers)
         choose = QHBoxLayout()
         all_layers, selected = QPushButton("全选"), QPushButton("只选当前层")
@@ -189,7 +191,8 @@ class GdsDialog(QDialog):
         self.size.setDecimals(3)
         self.mag = _length(1, .000001, 1e6)
         form.addRow("晶圆裁窗边长 (nm)", self.size)
-        self.mag.setToolTip("原图为晶圆尺寸时填 1，四倍掩模填 4。只换算输入输出尺寸，不改变物镜设置。")
+        self.size.setToolTip("裁窗（ROI）在晶圆侧的边长。中心 X、Y 使用 GDS 源文件坐标。")
+        self.mag.setToolTip("倍率 = GDS 尺寸 ÷ 晶圆尺寸。晶圆侧文件填 1，四倍掩模填 4。只换算输入输出尺寸，不改变物镜设置。")
         form.addRow("倍率 GDS / 晶圆", self.mag)
         self.mode = QComboBox()
         self.mode.addItems(["矢量 · 逐个编辑", "栅格 · 按曝光网格采样"])
@@ -197,6 +200,7 @@ class GdsDialog(QDialog):
         form.addRow("导入方式", self.mode)
         self.extent = QLabel()
         self.extent.setWordWrap(True)
+        self.extent.setToolTip("像素步长为晶圆裁窗边长除以每边的采样点数。")
         form.addRow(self.extent)
         self.refresh = QPushButton("预览裁窗")
         self.refresh.clicked.connect(self._preview)
@@ -242,7 +246,7 @@ class GdsDialog(QDialog):
         bottom = QHBoxLayout()
         root.addLayout(bottom)
         self.layer, self.datatype = QSpinBox(), QSpinBox()
-        for label, box in (("输出图层", self.layer), ("数据类型", self.datatype)):
+        for label, box in (("输出图层（Layer）", self.layer), ("数据类型（Datatype）", self.datatype)):
             box.setRange(0, 65535)
             bottom.addWidget(QLabel(label))
             bottom.addWidget(box)
@@ -274,7 +278,7 @@ class GdsDialog(QDialog):
         ref = self.c.get("mask_reference")
         if self.keep_reference.isChecked() and ref:
             size = self.result_config["size"]
-            for key, label in (("ink", "原目标"), ("sraf", "SRAF 辅助层")):
+            for key, label in (("ink", "原目标"), ("sraf", "亚分辨率辅助图形（SRAF）层")):
                 layer = ref.get(key)
                 if layer is None:
                     continue
@@ -297,7 +301,7 @@ class GdsDialog(QDialog):
             self.n = int(self.c.get("n", 256))
         text = f"GDS 裁窗边长 {size*self.mag.value():.9g} nm"
         if self.n is not None:
-            text += f"   ·   晶圆网格 {self.n}²，{size/self.n:.4g} nm/格"
+            text += f"   ·   晶圆网格 {self.n}²，像素步长 {size/self.n:.4g} nm/格"
         self.extent.setText(text + ("\n" + hint if hint else ""))
         if self.library is not None:
             self.result_config = None
@@ -466,7 +470,7 @@ class GdsDialog(QDialog):
         image = QImage(bits.data, n, n, n, QImage.Format_Indexed8).copy()
         image.setColorTable([QColor("#11283e").rgb(), QColor("#51dbc3").rgb()])
         self.view.setPixmap(QPixmap.fromImage(image).scaled(self.view.size(), Qt.KeepAspectRatio))
-        text = f"{n} × {n}   ·   {cfg.get('size', 256):.9g} nm   ·   透光面积 {fraction:.2%}"
+        text = f"{n} × {n}   ·   {cfg.get('size', 256):.9g} nm   ·   亮区面积占比 {fraction:.2%}"
         if center is not None:
             data = cfg["layout"]
             label = "栅格墨迹" if "ink" in data else f"{len(data['shapes']):,} 个矢量图元"

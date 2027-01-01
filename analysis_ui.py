@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (
     QFileDialog, QMessageBox, QToolTip,
 )
 
+from ui_terms import METRIC_TIPS
+
 INK = "#153452"
 MUTED = "#4b6982"
 GRID = "#d8e5ee"
@@ -22,6 +24,16 @@ DOSE = "剂量 (mJ/cm²)"
 FOCUS = "离焦 (nm)"
 METRICS = ("cd", "epe", "ler", "lwr")
 TITLES = ("工艺窗口", "Bossung 曲线", "CD–剂量曲线")
+_TAB_TIPS = (
+    "工艺窗口（Process Window）由合格的离焦与剂量组合构成。\n"
+    "在最佳剂量下，包含最优点的连续合格焦段跨度即为焦深（DOF）。\n“触边”表示合格段延伸到了扫焦边界。",
+    "每条 Bossung 曲线固定一个剂量，显示关键尺寸（CD）随离焦量的变化。",
+    "每条曲线固定一个焦面，显示关键尺寸（CD）随剂量的变化。",
+)
+_METRIC_TIPS = {
+    **METRIC_TIPS,
+    "cd": METRIC_TIPS["cd"] + "\n标准图形取所选目标中偏离设计值最大的尺寸，自定义版图取截面平均宽度。",
+}
 DIVERGING = ("#225793", "#76badf", "#f5fbff", "#ffbe80", "#ad392f")
 SEQUENTIAL = ("#eff9fc", "#9de4e2", "#28b9c2", "#1677a5", "#203a79")
 SERIES = ("#3a4aa2", "#1679b5", "#00968c", "#ae7725", "#bd4665")
@@ -524,13 +536,16 @@ class Analysis(QWidget):
         self.tabs = QTabBar()
         self.tabs.setDrawBase(False)
         self.tabs.setUsesScrollButtons(False)
-        for title in TITLES:
-            self.tabs.addTab(title)
+        for title, tip in zip(TITLES, _TAB_TIPS):
+            self.tabs.setTabToolTip(self.tabs.addTab(title), tip)
         self.tabs.currentChanged.connect(self._change_view)
         bar.addWidget(self.tabs)
         self.metric_box = QComboBox()
         self.metric_box.setAccessibleName("热力图指标")
         self.metric_box.addItems([k.upper() for k in METRICS])
+        for i, key in enumerate(METRICS):
+            self.metric_box.setItemData(i, _METRIC_TIPS[key], Qt.ToolTipRole)
+        self.metric_box.setToolTip(self.metric_box.currentData(Qt.ToolTipRole))
         self.metric_box.setMinimumWidth(78)
         self.metric_box.currentTextChanged.connect(self._change_metric)
         bar.addWidget(self.metric_box)
@@ -570,6 +585,7 @@ class Analysis(QWidget):
 
     def _change_metric(self, text):
         self.plot.metric_key = text.lower()
+        self.metric_box.setToolTip(self.metric_box.currentData(Qt.ToolTipRole))
         self.plot.update()
 
     def export(self, path):

@@ -113,7 +113,9 @@ class WindowTests(unittest.TestCase):
             w.beam.setCurrentIndex(2)
             self.assertEqual(w.source, (-.7, 0))
             average = w.data.average.copy()
-            QTest.mouseClick(w.pupil, Qt.LeftButton, pos=w.pupil.rect().center())
+            # QRect.center() is one pixel short on each even-sized axis.
+            origin, _, _ = w.pupil.geometry_units()
+            QTest.mouseClick(w.pupil, Qt.LeftButton, pos=origin.toPoint())
             self.assertLess(np.hypot(*w.source), .03)
             self.assertEqual(w.beam.currentIndex(), 0)
             w.move_probe(2, 2)

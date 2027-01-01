@@ -10,7 +10,7 @@ from PySide6.QtCore import Qt
 import exact_orders
 import grid_orders
 import order_axes
-from all_orders_ui import DARK, ORDER_COLORS
+from all_orders_ui import DARK, ORDER_COLORS, PUPIL_TITLES, field
 from strict_plot import StrictPlot
 
 
@@ -40,14 +40,6 @@ def number(value, minimum=.001):
     box.setValue(value)
     box.setMinimumWidth(108)
     return box
-
-
-def field(row, label, widget):
-    title = Q.QLabel(label)
-    title.setBuddy(widget)
-    widget.setAccessibleName(label)
-    row.addWidget(title)
-    row.addWidget(widget)
 
 
 def card(row, stretch=1):
@@ -124,7 +116,6 @@ class _Panel(Q.QWidget):
         self.beam.setMinimumWidth(140)
         self.beam.addItem("全源加权", None)
         self.beam.addItems([f"#{i}  {w:.3%}" for i, w in enumerate(data.op.beams[:, 2], 1)])
-        self.beam.setToolTip("全源按原权重累加。单点沿用原方向，权重单独归一到 1。列表中显示其原始权重。")
         self.limit = Q.QSpinBox()
         self.limit.setRange(1, 8)
         self.limit.setPrefix("±")
@@ -137,10 +128,12 @@ class _Panel(Q.QWidget):
         self.limit.valueChanged.connect(self.change)
 
     def controls(self, *widgets):
-        field(self.row, "显示至", self.limit)
-        field(self.row, "照明", self.beam)
+        field(self.row, "级次范围", self.limit,
+              "最大衍射级次（Maximum Order）。±N 表示从 −N 到 +N，二维时同时用于 X 和 Y。")
+        field(self.row, "照明点（Source Point）", self.beam,
+              "全源按原权重累加。单点沿用原方向，权重单独归一到 1。列表中显示其原始权重。")
         self.row.addStretch()
-        self.row.addWidget(self.export)
+        self.row.addWidget(self.export, 0, Qt.AlignBottom)
         for w in widgets:
             signal = w.currentIndexChanged if isinstance(w, Q.QComboBox) else w.valueChanged
             signal.connect(self.change)
@@ -216,34 +209,43 @@ class StrictPanel(_Panel):
         self.axis = Q.QComboBox()
         self.axis.addItems(order_axes.LABELS)
         self.axis.setCurrentIndex(order_axes.default_axis(c))
-        self.axis.setToolTip(order_axes.HINT)
         self.cd = number(c.get("cd", 20.), 0.)
         self.pitch = number(c.get("cd", 20.)+c.get("gap", 24.))
-        field(self.row, "线条", self.axis)
-        field(self.row, "节距 / nm", self.pitch)
-        field(self.row, "亮线 CD / nm", self.cd)
+        field(self.row, "线条方向", self.axis,
+              "线条方向（Line Orientation）从 +X 逆时针量起，+Y 向上。\n"
+              "衍射沿线条法向展开，正级次方向为 V →、H ↑、+45° ↖、−45° ↗。")
+        field(self.row, "节距（Pitch）/ nm", self.pitch,
+              "节距（Pitch）是沿线条法向测得的相邻亮线中心距，等于亮线宽加净间距。节距越大，级间距越小。")
+        field(self.row, "亮线宽（CD）/ nm", self.cd,
+              "关键尺寸（CD，Critical Dimension）在这里指每个周期的透光宽度，范围为 0 到节距。")
         self.controls(self.axis, self.cd, self.pitch)
-        self.root.addWidget(note("理想无限周期线栅  ·  只用本页的节距和亮线宽度构造基准。沿用本次照明和物镜振幅，忽略有限线长、端部、掩模阴影和其他版图细节。", True))
+        self.root.addWidget(note("理想无限周期线栅沿用本次照明和物镜振幅，忽略有限线长、端部、掩模阴影和其他版图细节。", True))
         row = Q.QHBoxLayout()
         self.root.addLayout(row)
         self.outside = Q.QCheckBox("显示瞳外级次")
+        self.outside.setToolTip("显示圆瞳外被截止的衍射级次（Diffraction Orders），不改变表中功率。")
         self.outside.setChecked(True)
         row.addWidget(self.outside)
         self.filter = Q.QComboBox()
         self.filter.addItem("全部级次", None)
-        field(row, "查看", self.filter)
-        for name, duty in (("30% 开口", .3), ("50% 开口", .5)):
-            btn = Q.QPushButton(name)
+        field(row, "查看", self.filter, "筛选图中显示的级次。表格始终列出整个设定范围。", inline=True)
+        duty_label = Q.QLabel("占空比（Duty Cycle）")
+        duty_label.setToolTip("占空比（Duty Cycle）= 亮线宽（CD）÷ 节距（Pitch）。预设只调整亮线宽，节距保持不变。")
+        row.addWidget(duty_label)
+        for duty in (.3, .5):
+            btn = Q.QPushButton(f"{duty:.0%}")
+            btn.setAccessibleName(f"占空比 {duty:.0%}")
+            btn.setToolTip(f"将亮线宽（CD）设为当前节距（Pitch）的 {duty:.0%}。")
             btn.clicked.connect(lambda checked=False, d=duty: self.cd.setValue(d*self.pitch.value()))
             row.addWidget(btn)
         row.addStretch()
-        row.addWidget(Q.QLabel("● 瞳内有光　○ 入射振幅为零　× 截止　 +Y 向上"))
+        row.addWidget(Q.QLabel("● 瞳内有光　○ 零振幅　× 截止　+Y ↑"))
         self.filter.currentIndexChanged.connect(self.draw)
         self.outside.toggled.connect(self.draw)
         row = Q.QHBoxLayout()
         self.root.addLayout(row, 3)
         self.plots = []
-        for after, label in enumerate(("入瞳  ·  几何位置", "出瞳  ·  通过物镜后")):
+        for after, label in enumerate(PUPIL_TITLES):
             body = card(row)
             body.addWidget(Q.QLabel(label, objectName="heading"))
             view = StrictPlot(self, after=bool(after))
@@ -257,12 +259,17 @@ class StrictPanel(_Panel):
         self.root.addWidget(self.status)
         self.table = table()
         self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(25)
         self.table.setColumnCount(7)
         self.table.setHorizontalHeaderLabels(["级次 m", "振幅系数", "截止前功率", "瞳内入射", "出瞳功率", "瞳内方向数", "判读"])
+        for col, tip in enumerate(("衍射级次（Diffraction Order）", "振幅系数（Amplitude Coefficient），保留正负号。",
+                                   "截止前功率（Incident Power）", "瞳内入射功率（In-pupil Power）",
+                                   "出瞳功率（Exit Pupil Power）")):
+            self.table.horizontalHeaderItem(col).setToolTip(tip)
         self.table.setSelectionBehavior(Q.QTableWidget.SelectRows)
         self.table.cellClicked.connect(lambda row, col: self.pick(row-self.limit.value()))
         self.root.addWidget(self.table, 2)
-        self.root.addWidget(note("表中各级功率以照明总功率为 1。截止前为振幅系数的平方。瞳内入射仅含圆内方向，出瞳功率还计入物镜振幅。表格始终列出整个设定范围。"))
+        self.root.addWidget(note("照明总功率为 1。截止前功率为振幅系数的平方。瞳内入射只计圆瞳内的方向，出瞳功率还计入物镜振幅。"))
 
     def probe(self, text):
         self.readout.setText(text or self.hint)
@@ -332,7 +339,7 @@ class StrictPanel(_Panel):
         if m is not None:
             self.table.selectRow(m+limit)
         chosen = self.summary if m is None else [self.summary[m+limit]]
-        self.status.setText(f"开口 {cd/p:.2%}    ·    级间距 {shift:.5g} 个瞳半径    ·    "
+        self.status.setText(f"占空比 {cd/p:.2%}    ·    级间距 {shift:.5g} 个瞳半径    ·    "
                             f"{self.filter.currentText()}    ·    瞳内入射 {percent(sum(t[3] for t in chosen))}    ·    "
                             f"出瞳 {percent(sum(t[4] for t in chosen))}")
 
@@ -350,7 +357,7 @@ class CellPupil(Q.QWidget):
     def __init__(self, label):
         super().__init__()
         self.label = label
-        self.setMinimumSize(172, 175)
+        self.setMinimumSize(142, 175)
         self.setMouseTracking(True)
         self.setCursor(Qt.CrossCursor)
         self.display(None)
@@ -440,20 +447,21 @@ class GridPanel(_Panel):
         self.px, self.py = number(pitch), number(pitch)
         self.exact = Q.QComboBox()
         self.exact.addItems(["分区积分", "只取格心"])
-        self.exact.setToolTip("分区积分按两轴分别就近取整。只取格心要求两轴都对齐实际 FFT 采样点。")
-        field(self.row, "统计", self.exact)
-        field(self.row, "Px / nm", self.px)
-        field(self.row, "Py / nm", self.py)
-        for box in (self.px,self.py):
+        field(self.row, "统计方式", self.exact,
+              "分区积分按两轴分别就近取整。只取格心要求两轴都对齐实际 FFT 采样点。")
+        for axis, box in (("X", self.px), ("Y", self.py)):
+            symbol = "P" + axis.lower()
+            field(self.row, f"{axis} 节距（{symbol}）/ nm", box,
+                  f"{axis} 节距（{axis} Pitch）是晶圆侧沿 {axis} 轴的参考周期。相邻级次的中心频率相差 1/{symbol}，调整它不会改变版图。")
             box.valueChanged.connect(lambda value, b=box: setattr(b,"_period",None))
         self.controls(self.px,self.py,self.exact)
-        self.root.addWidget(note("当前有效版图的二维频谱  ·  晶圆侧矩形阵列沿 X、Y 分别编号。"
-                                 "列为 mx，行向上为 +my。任意版图也可按参考节距分区，编号只对所选周期有意义。",True))
+        self.root.addWidget(note("按参考节距对实际版图的二维频谱分区。列为 mx，行向上为 +my。级次编号取决于所选周期。",True))
         controls = Q.QHBoxLayout()
         self.root.addLayout(controls)
         self.plane = Q.QComboBox()
         self.plane.addItems(["出瞳功率","瞳内入射功率"])
-        field(controls,"色图",self.plane)
+        field(controls, "功率图", self.plane,
+              "选择瞳内入射功率（Incident Power）或通过物镜后的出瞳功率（Exit Power）。", inline=True)
         self.plane.currentIndexChanged.connect(self.fill)
         self.align_note = note()
         controls.addWidget(self.align_note,1)
@@ -463,7 +471,7 @@ class GridPanel(_Panel):
         controls.addWidget(self.align)
         cards = Q.QHBoxLayout()
         self.root.addLayout(cards,1)
-        left,right = card(cards,11),card(cards,10)
+        left,right = card(cards,7),card(cards,5)
         head = Q.QHBoxLayout()
         left.addLayout(head)
         head.addWidget(Q.QLabel("二维级次功率",objectName="heading"))
@@ -473,7 +481,6 @@ class GridPanel(_Panel):
         head.addWidget(self.reset)
         self.matrix = table()
         self.matrix.verticalHeader().setSectionResizeMode(Q.QHeaderView.Stretch)
-        self.matrix.horizontalHeader().setMinimumSectionSize(70)
         self.matrix.verticalHeader().setMinimumSectionSize(34)
         self.matrix.currentCellChanged.connect(self.cell_changed)
         left.addWidget(self.matrix,1)
@@ -486,10 +493,10 @@ class GridPanel(_Panel):
         views = Q.QHBoxLayout()
         right.addLayout(views,1)
         self.plots = []
-        for label in ("入瞳","出瞳"):
+        for label, title in zip(("入瞳", "出瞳"), PUPIL_TITLES):
             box = Q.QVBoxLayout()
             views.addLayout(box)
-            box.addWidget(Q.QLabel(label))
+            box.addWidget(Q.QLabel(title))
             view = CellPupil(label)
             self.plots.append(view)
             view.read.connect(self.probe)
@@ -587,6 +594,9 @@ class GridPanel(_Panel):
                 elif not valid:
                     cell.setBackground(G.QColor("#e6ebef"))
                 self.matrix.setItem(side-1-r,c,cell)
+            # Keep full percentages readable when the matrix needs horizontal scrolling.
+            width = max(self.matrix.sizeHintForColumn(c) for c in range(side))
+            self.matrix.horizontalHeader().setMinimumSectionSize(max(70, width))
             self.select(self.mx,self.my)
         total = values.sum()+result["rest_"+key]
         self.status.setText(f"{self.plane.currentText()}   ·   显示范围合计 {percent(values.sum())}    "

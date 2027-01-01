@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import zlib
 import numpy as np
 import pyqtgraph as pg
+from ui_terms import METRIC_TIPS
 Qt=C.Qt
 CM=pg.ColorMap(np.array([0,.22,.48,.7,.88,1]),np.array([[11,24,44],[21,58,103],[15,137,161],[62,203,180],[234,222,111],[255,251,223]]))
 
@@ -156,14 +157,18 @@ class Panel(W.QFrame):
         self.data=None
         self.title=title
         lay=W.QVBoxLayout(self);lay.setContentsMargins(9,6,9,6);lay.setSpacing(4)
-        top=W.QHBoxLayout()
+        self.heading=W.QBoxLayout(W.QBoxLayout.LeftToRight)
+        self.heading.setSpacing(2)
         self.header=W.QLabel(title);self.header.setObjectName('caption')
-        top.addWidget(self.header);top.addStretch()
+        self.header.setToolTip(title)
+        self.heading.addWidget(self.header)
+        top=W.QHBoxLayout();top.addStretch()
+        self.heading.addLayout(top)
         self.info=W.QLabel();self.info.setObjectName('muted');top.addWidget(self.info)
         for title,cb in [('复位',self.reset),('放大',self.enlarge)]:
             if big and title=='放大':continue
             btn=W.QPushButton(title);btn.setObjectName('textButton');btn.clicked.connect(cb);top.addWidget(btn)
-        lay.addLayout(top)
+        lay.addLayout(self.heading)
         self.view=a=plot();lay.addWidget(a,1)
         a.setBackground('#0b182c')
         for ax in ['bottom','left']:
@@ -182,6 +187,11 @@ class Panel(W.QFrame):
         a.addItem(self.x);a.addItem(self.y)
         a.scene().sigMouseClicked.connect(self.click)
         self.readout=W.QLabel('点击图像读取坐标与强度');self.readout.setObjectName('muted');lay.addWidget(self.readout)
+    def resizeEvent(self,event):
+        # Give all three panel titles a full row on small displays.
+        direction=W.QBoxLayout.TopToBottom if event.size().width()<310 else W.QBoxLayout.LeftToRight
+        if self.heading.direction()!=direction:self.heading.setDirection(direction)
+        super().resizeEvent(event)
     def preview(self, img, size, fixed=None):
         """Temporarily replace only the displayed field, keeping the full result."""
         high = fixed or max(float(np.max(img)), 1e-10)
@@ -368,7 +378,12 @@ class Viewer(W.QWidget):
         self.direction.currentIndexChanged.connect(lambda _:self.locate(*self.xy))
         self.xy=(0,0)
         self.metrics=W.QTableWidget(3,5)
-        self.metrics.setHorizontalHeaderLabels(['计量 / nm','CD','EPE','LER','LWR'])
+        self.metrics.setHorizontalHeaderLabels(['nm','CD','EPE','LER','LWR'])
+        self.metrics.horizontalHeaderItem(0).setToolTip('各列单位为纳米（nm）。按 H、V 方向和全部目标分别统计。')
+        self.metrics.setStyleSheet('QTableWidget{font-size:12px} QHeaderView::section{padding:4px 1px}')
+        for col,key in enumerate(('cd','epe','ler','lwr'),1):
+            self.metrics.horizontalHeaderItem(col).setToolTip(METRIC_TIPS[key])
+        self.views[1].header.setToolTip('空中像（Aerial Image）\n晶圆面上的光强分布，尚未计入光刻胶显影响应。')
         self.metrics.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
         self.metrics.verticalHeader().hide()
         self.metrics.setMinimumSize(200,100)
@@ -400,7 +415,8 @@ class Viewer(W.QWidget):
             for j,name in enumerate(['','cd','epe','ler','lwr']):
                 value=r.get(name)
                 t=('合计' if k=='all' else k) if not j else (f'{value:.3f}' if value is not None and np.isfinite(value) else '—')
-                item=W.QTableWidgetItem(t);item.setTextAlignment(Qt.AlignCenter);item.setToolTip(r.get('reason',''))
+                item=W.QTableWidgetItem(t);item.setTextAlignment(Qt.AlignCenter)
+                item.setToolTip(r.get('reason') or (f'{t} nm\n'+METRIC_TIPS[name] if name and t!='—' else ''))
                 self.metrics.setItem(i,j,item)
     def locate(self,x,y):
         mode=self.direction.currentIndex()

@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.92 参考资料
+# 计算光刻工具 V1.93 参考资料
 
 以下文献按三个主界面排列，供查阅物理背景和评价方法。计算步骤与符号见 [模型手册](HANDBOOK.md)，算法、阈值和默认参数以本地实现为准。
 
@@ -69,3 +69,7 @@
 
 - [MIT 2.71 · Lecture 14](https://ocw.mit.edu/courses/2-71-optics-spring-2014/da64653098bef719b4537bb2d149c95d_MIT2_71S14_lec14_notes.pdf#page=6)　周期函数的傅里叶级数与衍射级次。
 - [University of New Mexico · Fourier Optics](https://msbahae.unm.edu/Courses/Optics%20Lab/Fourier%20Optics%20Manual%202015.pdf)　二维空间频谱、矩形孔与远场衍射。按参考级距划带和划格为本软件的数据分析约定。
+
+## 扫描计量中的 NCE
+
+- [ASML · Non-correctable error in metrology, US12416868B2](https://patents.google.com/patent/US12416868B2/en)　图 5 说明如何用测得的面形高度与曝光高度之差描述调平残差。本软件的 NCEz 以规划补偿面为基准，具体符号和加权方式见 [扫描接口](SCAN_API.md)。

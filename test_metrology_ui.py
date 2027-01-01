@@ -53,6 +53,17 @@ class StatsTests(unittest.TestCase):
         self.assertIsNone(self.d.worker)
         self.app.processEvents()
 
+    def test_metric_terms_follow_selection(self):
+        box = self.d.metric_box
+        self.assertIn("测量截面取平均", box.toolTip())
+        for i, key in enumerate(("cd", "ler", "lwr", "epe")):
+            box.setCurrentIndex(i)
+            label = self.d.cells[i][0]
+            self.assertEqual(box.currentData(), key)
+            self.assertIn(f"（{key.upper()}）", label.text())
+            self.assertEqual(box.toolTip(), label.toolTip())
+            self.assertIn(key.upper(), box.toolTip())
+
     def test_sampling_matches_resist(self):
         d = self.d
         d.start.click()

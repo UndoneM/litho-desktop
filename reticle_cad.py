@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt
 
 from reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
 
-TITLE = "计算光刻工具 V1.92  ·  GDS 整版 CAD"
+TITLE = "计算光刻工具 V1.93  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 
@@ -307,7 +307,7 @@ class Editor(W.QDialog):
         for b in (self.load,self.fit,self.zoom_in,self.zoom_out,self.undo,self.redo):
             bar.addWidget(b)
         self.meta = W.QLabel("掩模坐标  ·  支持层级阵列")
-        self.meta.setToolTip("DBU 是源文件中一个坐标单位的物理长度。整版保存按此精度取整。")
+        self.meta.setToolTip("数据库单位（DBU，Database Unit）是源文件中一个坐标单位的物理长度。整版保存按此精度取整。")
         self.meta.setAlignment(Qt.AlignCenter)
         bar.addWidget(self.meta,1)
         bar.addWidget(self.diagnose)
@@ -348,6 +348,7 @@ class Editor(W.QDialog):
         f.addWidget(self.cells)
         self.layers = W.QListWidget()
         self.layers.setFixedHeight(95)
+        self.layers.setToolTip("图层（Layer）/ 数据类型（Datatype）。勾选控制显示和曝光，当前行指定编辑图层。")
         self.layers.itemChanged.connect(self.schedule)
         self.layers.currentRowChanged.connect(self.layer_changed)
         f.addWidget(self.layers)
@@ -366,13 +367,14 @@ class Editor(W.QDialog):
         row(self.feature,button("跳到坐标",self.focus_edit))
         title("03    局部矢量编辑  ·  橙框")
         self.side = number(4000, .001, 1e9, 3)
+        self.side.setToolTip("橙框为掩模侧的局部编辑窗口，边界对齐源文件的数据库单位（DBU）网格。")
         row("掩模边长 / nm",self.side)
         self.edit = button("编辑当前层", self.edit_region,True)
         f.addWidget(self.edit)
         self.changes = W.QComboBox()
         self.changes.activated.connect(self.jump_patch)
         f.addWidget(self.changes)
-        title("04    提取曝光窗口  ·  白色虚线")
+        title("04    提取曝光窗口（ROI）  ·  白色虚线")
         self.draw_roi = button("框选曝光", self.toggle_roi)
         self.draw_roi.setCheckable(True)
         self.draw_roi.setStyleSheet("QPushButton:checked{background:#ffcd77;color:#172e46;}")
@@ -381,7 +383,7 @@ class Editor(W.QDialog):
         self.wafer = number(c.get("size",256),.001,1e12,3)
         self.roi_h = number(c.get("size",256),.001,1e12,3)
         self.mag = number(c.get("mag",4),.001,1000,4)
-        self.mag.setToolTip("只用于将 GDS 源坐标换算为晶圆尺寸，四倍掩模填 4，晶圆侧文件填 1。")
+        self.mag.setToolTip("倍率 = GDS 尺寸 ÷ 晶圆尺寸。四倍掩模填 4，晶圆侧文件填 1。")
         self.mode = W.QComboBox()
         self.mode.addItems(["矢量图形", "栅格墨迹"])
         params = W.QFormLayout()
@@ -392,6 +394,7 @@ class Editor(W.QDialog):
         f.addLayout(params)
         self.roi_info = W.QLabel()
         self.roi_info.setWordWrap(True)
+        self.roi_info.setToolTip("像素步长为晶圆侧计算域边长除以每边的采样点数。缩放整版预览不会改变曝光采样。")
         self.roi_info.setMaximumWidth(290)
         f.addWidget(self.roi_info)
         self.extract = button("将选区用于曝光", self.to_wafer,True)
@@ -515,8 +518,8 @@ class Editor(W.QDialog):
         self.fields.setToolTip("勾选控制显示和曝光，当前行指定编辑图层。")
         locked = bool(self.history or self.redo_stack)
         self.cells.setEnabled(not locked and idle)
-        self.cells.setToolTip("存在编辑记录时固定当前单元。另存后打开副本可切换单元。" if locked else
-                              "多个顶层按估计图形数排序。请确认所选单元确实是设计顶层。")
+        self.cells.setToolTip("存在编辑记录时固定当前源单元（Cell）。另存后打开副本可切换单元。" if locked else
+                              "源单元（Cell）列表中的顶层单元（Top Cell）按估计图形数排序。请确认所选单元确实是设计顶层。")
         self.edit.setEnabled(writable)
         self.focus_roi.setEnabled(enabled)
         self.draw_roi.setEnabled(enabled and not self.notice)
@@ -545,13 +548,13 @@ class Editor(W.QDialog):
             return f"X [{length(x)}, {length(u)}]    Y [{length(y)}, {length(v)}]"
         def layers(specs):
             return "、".join(f"{l}/{t}" for l,t in sorted(specs)[:20]) + (" …" if len(specs)>20 else "") or "无"
-        lines = [f"顶层 {self.top_count} 个，当前单元 {self.name}，DBU {self.dbu:g} nm",
+        lines = [f"顶层 {self.top_count} 个，当前单元 {self.name}，数据库单位（DBU） {self.dbu:g} nm",
                  f"当前单元源图层（{len(self.actual_specs)}）  {layers(self.actual_specs)}",
                  f"勾选层（{len(self.visible_specs)}）  {layers(self.visible_specs)}",
                  "源单元范围  " + region(self.bounds)]
         if self.bounds:
             lines += ["当前视窗  " + region(self.canvas.limits()),
-                      f"每个屏幕像素约 {length(self.canvas.pitch)}",
+                      f"每个屏幕像素对应掩模长度约 {length(self.canvas.pitch)}",
                       "正在刷新预览…" if self.pending or self.busy=="frame" else
                       f"预览中非背景像素 {self.ink_pixels:,}    {self.canvas.caption}"]
             if not self.ink_pixels:
@@ -609,7 +612,7 @@ class Editor(W.QDialog):
         self.roi_n, msg = exposure_grid(self.c, side)
         self.roi_valid = self.roi_n is not None
         if self.roi_valid:
-            msg += (f"计算域 {side:.9g} nm，{self.roi_n}²，{side/self.roi_n:.4g} nm/格。"
+            msg += (f"计算域 {side:.9g} nm，{self.roi_n}²，像素步长 {side/self.roi_n:.4g} nm/格。"
                     "矩形外补暗。细于网格的图形可能丢失。")
         self.roi_info.setText(msg)
         self.roi_info.setStyleSheet("color:#306675" if self.roi_valid else "color:#a14a11")
@@ -899,7 +902,8 @@ class Editor(W.QDialog):
                         item = self.layers.item(i)
                         layer = tuple(item.data(Qt.UserRole))
                         exists = layer in self.actual_specs
-                        item.setToolTip("当前单元内有图形" if exists else "此层在当前源单元中为空")
+                        state = "当前单元内有图形" if exists else "此层在当前源单元中为空"
+                        item.setToolTip(f"图层（Layer） {layer[0]} / 数据类型（Datatype） {layer[1]}\n{state}")
                         if exists:
                             active.append(i)
                             if item.checkState()==Qt.Checked:
@@ -1060,7 +1064,7 @@ class Editor(W.QDialog):
         self.delay.stop()
         dlg = cad_ui.Editor(self, cfg, mask=True)
         dlg.setWindowTitle(f"掩模局部编辑  ·  层 {spec[0]} / {spec[1]}   ·   局部原点 "
-                           f"({center[0]:.3f}, {center[1]:.3f}) nm   ·   写入精度 {self.dbu:g} nm")
+                           f"({center[0]:.3f}, {center[1]:.3f}) nm   ·   写入精度（DBU） {self.dbu:g} nm")
         dlg.step.setValue(self.dbu)
         before = dlg.config()
         self.status.setText("橙框外的图形保留原样。")

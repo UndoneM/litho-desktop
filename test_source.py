@@ -99,6 +99,16 @@ class Window(unittest.TestCase):
             np.savetxt(path, p, delimiter=",", header="x,y,w", comments="")
             np.testing.assert_array_equal(source.read_csv(path), p)
 
+    def test_mode_tooltips_preserve_options(self):
+        from source_ui import Editor
+        editor = Editor(None, dict(source="ring"))
+        self.addCleanup(editor.close)
+        for mode, term in (("ring", "Annular"), ("x", "Dipole"), ("quad45", "Quadrupole"), ("point", "轴上点")):
+            editor.mode.setCurrentIndex(editor.mode.findData(mode))
+            self.assertEqual(editor.mode.currentText(), source.MODES[mode])
+            self.assertEqual(editor.config()["source"], mode)
+            self.assertIn(term, editor.mode.toolTip())
+
     def test_editor_pupil_reference_and_normalization(self):
         import pupil_view
         from source_ui import Editor

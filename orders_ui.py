@@ -8,7 +8,7 @@ import optics
 import order_axes
 from order_modes_ui import GridPanel, StrictPanel
 import source
-from all_orders_ui import AllOrders, ORDER_COLORS, ORDER_NAMES
+from all_orders_ui import AllOrders, ORDER_COLORS, ORDER_NAMES, band_fields, field
 
 
 class Spectrum:
@@ -135,7 +135,10 @@ def _card(layout, stretch=0):
     frame = Q.QFrame()
     frame.setObjectName("card")
     layout.addWidget(frame, stretch)
-    return Q.QVBoxLayout(frame)
+    body = Q.QVBoxLayout(frame)
+    body.setContentsMargins(9, 6, 9, 6)
+    body.setSpacing(4)
+    return body
 
 
 def _heat(values, peak):
@@ -157,7 +160,7 @@ class Plot(Q.QWidget):
     def __init__(self, data, pupil):
         super().__init__()
         self.data, self.pupil = data, pupil
-        self.setMinimumSize(300, 260)
+        self.setMinimumSize(300, 210)
         self.setMouseTracking(True)
         self.setCursor(Qt.CrossCursor)
         self.show_outside = True
@@ -330,11 +333,18 @@ class OrdersDialog(Q.QDialog):
         root = Q.QVBoxLayout(self)
         top = Q.QHBoxLayout()
         root.addLayout(top)
-        top.addWidget(_label("衍射级次与瞳面通光分析", "heading"))
-        top.addStretch()
-        top.addWidget(_label(f"NA  {op.na:g}     λ  {c.get('wavelength', 13.5):g} nm     "
-                             f"截止  {op.F/op.size:.6g} (1/nm)     Δf  {1/op.size:.6g} (1/nm)     "
-                             f"FFT  {op.n} × {op.n}", "metric"))
+        title = _label("衍射级次", "heading")
+        title.setToolTip("衍射级次（Diffraction Orders）与瞳面通光分析")
+        top.addWidget(title)
+        metrics = _label(f"数值孔径 NA {op.na:g}  波长 λ {c.get('wavelength', 13.5):g}\u00a0nm  "
+                         f"截止 {op.F/op.size:.6g}\u00a0(1/nm)  Δf\u00a0{1/op.size:.6g}\u00a0(1/nm)  "
+                         f"FFT\u00a0{op.n}×{op.n}", "metric")
+        metrics.setWordWrap(True)
+        metrics.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        metrics.setToolTip("数值孔径（NA，Numerical Aperture）描述物镜的收光能力。λ 为曝光波长（Wavelength）。\n"
+                           "截止频率（Cutoff Frequency）为 NA / λ，频率步长 Δf 为窗口边长的倒数。\n"
+                           "FFT 为快速傅里叶变换（Fast Fourier Transform），这里显示采样网格大小。")
+        top.addWidget(metrics, 1)
         self.tabs = Q.QTabWidget()
         self.tabs.setStyleSheet("""
             QTabWidget::pane{border:0}
@@ -374,6 +384,7 @@ class OrdersDialog(Q.QDialog):
         self.tabs.addTab(self.all_orders, "全照明点 · 入瞳与出瞳")
         root = Q.QVBoxLayout(single)
         root.setContentsMargins(3, 6, 3, 3)
+        root.setSpacing(5)
         controls = Q.QHBoxLayout()
         root.addLayout(controls)
         self.beam = Q.QComboBox()
@@ -383,42 +394,53 @@ class OrdersDialog(Q.QDialog):
         reset = Q.QPushButton("轴上")
         self.axis = Q.QComboBox()
         self.axis.addItems(order_axes.LABELS)
-        self.axis.setToolTip(order_axes.HINT)
         self.axis.setCurrentIndex(order_axes.default_axis(c))
         self.pitch = _spin(.001, 1e6, c.get("cd", 20)+c.get("gap", 24), 1, 3)
-        for widget in (_label("照明点"), self.beam, _label("σx"), self.x, _label("σy"),
-                       self.y, reset, _label("分带方向"), self.axis, _label("参考节距 / nm"), self.pitch):
-            controls.addWidget(widget)
+        field(controls, "照明点（Source Point）", self.beam,
+              "w 为照明点在全源中的权重。自由探针只改变当前入射方向，不改变曝光配置或全源结果。")
+        for axis, spin in (("X", self.x), ("Y", self.y)):
+            field(controls, f"源点 {axis}（σ{axis.lower()}）", spin,
+                  f"照明点沿 {axis} 轴的归一化坐标（Source Coordinate），以瞳半径为单位。")
+        reset.setToolTip("将探针移到光轴上（On-axis），即 σx = σy = 0。")
+        controls.addWidget(reset, 0, Qt.AlignBottom)
+        controls.addStretch()
+        band_fields(controls, self.axis, self.pitch)
         charts = Q.QHBoxLayout()
         root.addLayout(charts, 1)
         left, right = _card(charts, 1), _card(charts, 1)
         self.pupil, self.map = Plot(d, True), Plot(d, False)
         pupil_row = Q.QHBoxLayout()
         left.addLayout(pupil_row)
-        pupil_row.addWidget(_label("归一化物镜瞳", "heading"))
+        pupil_row.addWidget(_label("归一化物镜瞳（Pupil）", "heading"))
         pupil_row.addStretch()
-        self.show_outside = Q.QCheckBox("显示瞳外级次并适配 −2 至 +2")
+        self.show_outside = Q.QCheckBox("显示瞳外级次")
         self.show_outside.setChecked(self.pupil.show_outside)
-        self.show_outside.setToolTip("勾选时自动缩放，显示全部五个理想位置。取消后仅显示瞳内级次。仅影响左图。")
+        self.show_outside.setToolTip("勾选时自动缩放，显示 −2 至 +2 级的理想位置。取消后仅显示瞳内级次。仅影响左图。")
         self.show_outside.toggled.connect(self.pupil.set_show_outside)
         pupil_row.addWidget(self.show_outside)
         left.addWidget(self.pupil, 1)
         self.order_info = _label()
+        self.order_info.setWordWrap(True)
+        self.order_info.setToolTip("级间距（Order Spacing）为 λ / (NA × 参考节距)，源点半径为照明点到光轴的距离。")
         left.addWidget(self.order_info)
-        left.addWidget(_label("拖动零级调整入射方向。实心为瞳内，空心为截止，按 m / p 定位。"))
+        left.addWidget(_label("拖动零级调整入射方向。实心为瞳内，空心为截止。"))
         row = Q.QHBoxLayout()
         right.addLayout(row)
         row.addWidget(_label("二维功率谱   (1/nm)", "heading"))
         row.addStretch()
         self.mode = Q.QComboBox()
         self.mode.addItems(["入瞳前 · 2 倍截止范围", "入瞳前 · 完整 FFT", "出瞳后 · 当前点", "出瞳后 · 全源加权"])
+        self.mode.setToolTip("二维功率谱（Power Spectrum）。橙圈为当前照明点的通带，圆心为 −σ NA / λ。")
         row.addWidget(self.mode)
         right.addWidget(self.map, 1)
         self.scale_info = _label()
+        self.scale_info.setWordWrap(True)
         right.addWidget(self.scale_info)
-        right.addWidget(_label("橙圈为当前点通带，圆心 −σ NA / λ。虚线标示法向与带界，+Y 向上。"))
+        right.addWidget(_label("橙圈为通带，虚线标示法向与带界，+Y 向上。"))
         bottom = _card(root)
         self.summary = _label("", "metric")
+        self.summary.setWordWrap(True)
+        self.summary.setToolTip("清场透射（Clear-field Transmission）是全源照明下空白透光掩模的透射功率。")
         bottom.addWidget(self.summary)
         self.table = t = Q.QTableWidget(4, 7)
         t.setHorizontalHeaderLabels(["参考级次 m", *NAMES])
@@ -439,8 +461,9 @@ class OrdersDialog(Q.QDialog):
         self.detail = _label()
         self.detail.setWordWrap(True)
         bottom.addWidget(self.detail)
-        note = _label("直流只取 (0,0)。零级带取 |p f·n| < ½，包含直流与邻频。n 是线条法向。改变参考节距只重新分带。\n"
-                      "入瞳前为有效掩模 |FFT|²，出瞳功率含切趾与瞳振幅，按全源清场归一。自由探针不改变曝光配置或全源结果。")
+        note = _label("直流（DC）只取 (0,0)，零级带还包含邻频。出瞳功率按全源清场归一。")
+        note.setToolTip("零级带取 |p f·n| < ½，p 为参考节距，n 为线条法向。第 m 级的中心频率为 m / p。\n"
+                        "入瞳前为有效掩模 |FFT|²，出瞳功率计入切趾（Apodization）和瞳振幅。")
         note.setWordWrap(True)
         bottom.addWidget(note)
         self.beam.currentIndexChanged.connect(self.choose)
@@ -533,8 +556,8 @@ class OrdersDialog(Q.QDialog):
         for r, power in enumerate((d.power, self.current, d.average), 1):
             for k, v in enumerate(d.bands(power, axis, pitch), 1):
                 self.table.item(r, k).setText(f"{100*v:.5g}%")
-        self.summary.setText(f"频带功率     入瞳前  {d.total:.4%}      当前点出瞳  {self.current.sum():.4%}"
-                             f"      全源加权出瞳  {d.average_total:.4%}      清场透射  {d.op.clear:.4%}")
+        self.summary.setText(f"频带功率    入瞳前 {d.total:.4%}    当前点出瞳 {self.current.sum():.4%}"
+                             f"    全源加权出瞳 {d.average_total:.4%}    清场透射 {d.op.clear:.4%}")
         self.inspect(0, 0)
 
     def inspect(self, i, j):

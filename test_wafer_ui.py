@@ -86,6 +86,30 @@ class WaferTests(unittest.TestCase):
         d.setParent(None)
         tabs.deleteLater()
 
+    def test_metric_terms_and_compact_readout(self):
+        d = self.dialog
+        before = d.config()
+        self.assertIn("Moving Standard Deviation", d.grids.toolTip())
+        self.assertIn("曝光轨迹补偿（ETC）", d.matrix_info.toolTip())
+        box = d.metric_box
+        d.resize(d.minimumSizeHint().width(), d.height())
+        self.app.processEvents()
+        self.assertGreaterEqual(box.width(), box.sizeHint().width())
+        for key, term in (("cd", "Critical Dimension"), ("ler", "Line Edge Roughness"),
+                          ("lwr", "Line Width Roughness"), ("epe", "Edge Placement Error"),
+                          ("effective_focus", "Z4"), ("effective_motion", "Z2/Z3")):
+            box.setCurrentIndex(box.findData(key))
+            self.assertEqual(box.currentData(), key)
+            self.assertIn(term, box.toolTip())
+            self.assertEqual(box.currentData(Qt.ToolTipRole), box.toolTip())
+            for col in (1, 2):
+                self.assertEqual(d.labels[key, col].toolTip(), box.toolTip())
+            if key in ("cd", "ler", "lwr", "epe"):
+                self.assertIn(f"（{key.upper()}）", box.currentText())
+                title = next(w for w in d.findChildren(ui.Q.QLabel) if w.text() == key.upper())
+                self.assertEqual(title.toolTip(), box.toolTip())
+        self.assertEqual(d.config(), before)
+
     def test_dynamic_step_hint(self):
         d = self.dialog
         d.step.setValue(.35)
@@ -174,6 +198,9 @@ class WaferTests(unittest.TestCase):
             with path.open(encoding="utf-8-sig", newline="") as f:
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), d.data.inside.size)
+            self.assertEqual(list(rows[0])[9:20], [
+                "cd_nm", "ler_nm", "lwr_nm", "epe_nm", "focus_nm", "effective_focus_nm", "blur_nm",
+                "motion_nm", "error_nm", "effective_blur_nm", "effective_motion_nm"])
             self.assertTrue(any(row["原因"] == "片外" and not row["cd_nm"] for row in rows))
             row = rows[(i+1)*247-1]
             self.assertEqual(row["方案编号"], ui.scan.options(self.c)["scheme"])

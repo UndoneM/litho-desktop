@@ -82,6 +82,24 @@ class DialogTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
+    def test_measurement_labels(self):
+        d = drc.Dialog(None, custom([-4, 12, 6, 24], [5, 12, 6, 24]))
+        self.addCleanup(d.close)
+        summary = d.summary.text()
+        for term in ("像素步长 1 nm", f"亮区面积占比 {2*6*24/128**2:.2%}",
+                     "最小线宽（CD） 6 nm", "最小净间距（Space） 3 nm"):
+            self.assertIn(term, summary)
+        for term in ("占空比", "Pitch", "Duty Cycle"):
+            self.assertNotIn(term, summary)
+        for i, (short, term) in enumerate((("线宽", "线宽（CD）"), ("净间距", "净间距（Space）"))):
+            self.assertIn(term, d.inputs[i].toolTip())
+            cells = d.table.findItems(short, Qt.MatchExactly)
+            self.assertTrue(cells, short)
+            cell = cells[0]
+            self.assertIn(term, cell.toolTip())
+            d.select(cell.row())
+            self.assertIn(term, d.detail.text())
+
     def test_locate(self):
         d = drc.Dialog(None, custom([28, 32, 6, 30]))
         self.addCleanup(d.close)

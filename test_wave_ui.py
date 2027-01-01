@@ -41,6 +41,9 @@ class DialogTests(unittest.TestCase):
         a = np.zeros((3,13,64))
         a[:,6,1] = .15
         d = ui.Editor(None,dict(scan_count=3,arc_delta=a.tolist()))
+        self.assertIn("OPD",d.plot.toolTip())
+        for i,term in ((1,"Piston"),(4,"Defocus"),(9,"Spherical Aberration")):
+            self.assertIn(term,d.table.verticalHeaderItem(i).toolTip())
         d.tabs.setCurrentIndex(1)
         self.assertEqual(len(d.atlas.figure.axes),64)
         d.atlas.draw()

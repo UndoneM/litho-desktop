@@ -176,6 +176,9 @@ class ComparisonTests(unittest.TestCase):
         table, labels = self.open_details()
         self.assertIn("未启用阶段　光源", labels)
         self.assertEqual(table.rowCount(), 4)
+        for i, term in ((1, "OPC"), (2, "SRAF")):
+            self.assertEqual(table.item(i, 1).text(), history[i]["stage"])
+            self.assertIn(term, table.item(i, 1).toolTip())
         self.assertEqual(table.editTriggers(), QTableWidget.NoEditTriggers)
         def row(i):
             return {table.horizontalHeaderItem(j).text().replace("\n", ""): table.item(i, j).text()

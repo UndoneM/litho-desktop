@@ -203,7 +203,7 @@ def draw(fig, r, i, mode):
     ax._nce_zoom = 1.
     fig.canvas.mpl_connect("scroll_event", _navigate)
     fig.canvas.mpl_connect("button_press_event", _navigate)
-    note = "MA 以晶圆向上为正" if key == "ma" else "MSD 为加权标准差"
+    note = "MA 为光强加权均值，晶圆向上为正" if key == "ma" else "MSD 为光强加权标准差"
     sampled = f"（显示 {shown.sum():,}）" if shown.sum() < count else ""
     ax._nce_note = (f"{label} {lo:.5g} ～ {hi:.5g} nm · 有效 {count:,} 点{sampled} · "
             f"{note} · Z 按当前范围放大")

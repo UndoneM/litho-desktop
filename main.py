@@ -21,6 +21,7 @@ from viewer import Viewer
 from analysis_ui import Analysis
 from optimization_ui import Comparison, prepare_result
 import replay_resist, desktop_io
+import ui_terms
 
 STYLE="""
 QWidget {font-size:13px;color:#19334a}
@@ -219,6 +220,7 @@ class Settings(W.QScrollArea):
             v.addWidget(fold)
             panel=W.QWidget();form=W.QFormLayout(panel);form.setContentsMargins(4,1,4,3);form.setVerticalSpacing(5)
             form.setFieldGrowthPolicy(W.QFormLayout.AllNonFixedFieldsGrow)
+            form.setRowWrapPolicy(W.QFormLayout.WrapLongRows)
             if j==6:
                 presets=W.QHBoxLayout()
                 for text,old,desc in [('V1.0 对照',True,'原模式扩展 + 自由探索，不检查掩模尺寸。'),
@@ -233,7 +235,7 @@ class Settings(W.QScrollArea):
                     if j==6:form.addRow(w)
                     else:
                         idx=len(self.switches);self.switches[key]=w
-                        w.setToolTip(desc);w.setText(dict(aberration_on='波像差',scan_on='狭缝积分',jitter_on='运动抖动',mask3d_on='掩模阴影',apo_on='切趾',pupil_on='实测瞳面',flare_on='杂散光',oob_on='带外背景',resist_on='光刻胶响应',stochastic_on='光子抽样')[key])
+                        w.setToolTip(desc);w.setText(dict(aberration_on='波像差',scan_on='狭缝积分',jitter_on='运动抖动',mask3d_on='掩模阴影',apo_on='切趾',pupil_on='实测瞳面',flare_on='杂散光（Flare）',oob_on='带外光（OOB）',resist_on='光刻胶响应',stochastic_on='光子抽样')[key])
                         grid.addWidget(w,idx//2,idx%2)
                 else:
                     if isinstance(p[0],dict):
@@ -247,7 +249,18 @@ class Settings(W.QScrollArea):
                             w.setDecimals(9 if key=="size" else 4 if p[0]<.1 else 3);w.setSingleStep(.01 if p[1]<=10 else 1)
                         w.setRange(*p);w.setKeyboardTracking(False);w.valueChanged.connect(self.touch)
                     w.setMinimumWidth(110);form.addRow(desc,w)
+                    form.labelForField(w).setTextFormat(Qt.PlainText)
                 self.items[key]=w;w.setObjectName(key)
+                if key in ui_terms.FIELD_TIPS:
+                    w.setToolTip(ui_terms.FIELD_TIPS[key])
+                    if not isinstance(d,bool):form.labelForField(w).setToolTip(w.toolTip())
+                if key=='cd':self.cd_label=form.labelForField(w)
+                if key=='gap':
+                    self.gap_label=form.labelForField(w)
+                    self.pitch_hint=label('','muted')
+                    self.pitch_hint.setWordWrap(True)
+                    self.pitch_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    form.addRow(self.pitch_hint)
                 if key=='pattern':
                     self.diagonal_button=button('生成 ±45° 线条…',lambda:window.editor('diagonal_ui'))
                     self.diagonal_button.setToolTip('生成 ↗ 或 ↘ 周期线阵，设定法向线宽、净间距和周期数。生成后可在版图 CAD 中编辑。')
@@ -293,7 +306,6 @@ class Settings(W.QScrollArea):
                         b.setToolTip('标称点及离焦 ±15 nm、剂量 ±4% 的所有组合。会增加用时。' if span else '仅在指定焦面和剂量优化。运行后仍会复算工艺窗口。')
                         check.addWidget(b)
                     form.addRow(check)
-                if key=='epe_limit':w.setToolTip('0 关闭额外的 EPE 限值。自定义图形仍检查全图 EPE。')
                 if key=='mask_min_bar':
                     self.rule_preview=label('','maskRulePreview')
                     self.rule_preview.setWordWrap(True)
@@ -309,6 +321,7 @@ class Settings(W.QScrollArea):
             if j==6:
                 v.insertWidget(3,fold);v.insertWidget(4,panel)
         v.addStretch()
+        self.sections[6][0].setToolTip(ui_terms.FIELD_TIPS['smo_on'].split('\n')[0])
         self.load(config.defaults())
     def expand(self,i):
         fold,panel=self.sections[i];fold.setChecked(True)
@@ -349,7 +362,7 @@ class Settings(W.QScrollArea):
         pitch=Fraction(str(c['size']))/c['n']
         lines=[f"晶圆等效 · {c['mag']:g}× 缩小 · {float(pitch):.6g} nm/格",
                "自由探索不校验掩模规则，以下仅供参考" if free else "掩模尺寸 ÷ 倍率 → 向上取整到晶圆网格"]
-        for key,title in [('mask_min_width','线宽'),('mask_min_gap','间距'),('mask_min_bar','辅助条宽')]:
+        for key,title in [('mask_min_width','线宽'),('mask_min_gap','净间距'),('mask_min_bar','辅助条宽')]:
             self.items[key].setEnabled(not free)
             value=Fraction(str(c[key]))/mag
             cells=ceil(value/pitch)
@@ -366,6 +379,17 @@ class Settings(W.QScrollArea):
         current=self.get()
         n=current['n']
         side=current['size']
+        caption,tip=ui_terms.cd_caption(current['pattern'])
+        self.cd_label.setText(caption)
+        self.cd_label.setToolTip(tip)
+        self.items['cd'].setToolTip(tip)
+        text,tip=ui_terms.pattern_summary(current)
+        self.pitch_hint.setText(text)
+        self.pitch_hint.setToolTip(tip)
+        self.pitch_hint.setVisible(bool(text))
+        gap_tip=ui_terms.DOT_TIP if current['pattern']=='dot' else ui_terms.FIELD_TIPS['gap']
+        self.gap_label.setToolTip(gap_tip)
+        self.items['gap'].setToolTip(gap_tip)
         hint=sampling.grid_hint(current)
         need=sampling.required_grid(current)
         self.grid_target=need if need and need>n else None
@@ -434,7 +458,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.92');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.93');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -507,8 +531,15 @@ class Window(W.QMainWindow):
         panel.addLayout(quick)
         stats=W.QFrame();stats.setObjectName('panel');h=line(stats,10)
         self.values=[]
-        for field in ['离焦  / nm','剂量  / mJ·cm⁻²','关键 CD  / nm','EPE  / nm','DOF  / nm','公差判定']:
-            v=W.QVBoxLayout();v.setSpacing(2);v.addWidget(label(field,'muted'));x=label('—','kpi');v.addWidget(x);h.addLayout(v,1);self.values.append(x)
+        for key,field in [('focus','离焦 / nm'),('dose','剂量 / mJ·cm⁻²'),('cd','关键尺寸（CD）/ nm'),
+                          ('epe','边缘位置误差（EPE）/ nm'),('dof','焦深（DOF）/ nm'),('passed','公差判定')]:
+            v=W.QVBoxLayout();v.setSpacing(2)
+            caption=label(field,'muted');x=label('—','kpi')
+            tip=ui_terms.METRIC_TIPS.get(key,ui_terms.FIELD_TIPS.get(key,''))
+            if key=='focus':tip='离焦（Defocus）\n当前查看的离焦采样值。'
+            if key=='cd':tip+='\n标准线组显示所选方向中偏离目标最大的单线 CD。'
+            caption.setToolTip(tip);x.setToolTip(tip)
+            v.addWidget(caption);v.addWidget(x);h.addLayout(v,1);self.values.append(x)
         panel.addWidget(stats)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
         self.view=Viewer();self.tabs.addTab(self.view,'成像与计量')
@@ -679,7 +710,7 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.92    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.93    ·    '+self.nav.tabText(i))
         if i==2:
             self._open_scan()
             return
@@ -1226,6 +1257,8 @@ def smoke(q,w):
         finally:
             dialog.reject()
     assert w.worker is None and w.record is None and w.progress.value()==0
+    assert '节距（Pitch） 44 nm' in w.settings.pitch_hint.text()
+    assert 'Edge Placement Error' in w.view.metrics.horizontalHeaderItem(2).toolTip()
     import reticle_cad
     with tempfile.TemporaryDirectory() as folder:
         path=Path(folder)/"整版.gds"

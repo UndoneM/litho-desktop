@@ -43,12 +43,14 @@ class NceViewTest(unittest.TestCase):
         for mode in ("ma", "msd", "ma_field", "msd_field"):
             with self.subTest(mode=mode):
                 key = mode.split("_")[0]
-                self.assertIn(key.upper(), self.render(mode))
+                note = self.render(mode)
+                self.assertIn(key.upper(), note)
+                self.assertIn("光强加权均值" if key == "ma" else "光强加权标准差", note)
                 self.assertEqual(len(self.fig.axes), 2)
                 ax, bar = self.fig.axes
                 self.assertIn("mm", ax.get_xlabel())
-                self.assertIn("nm", ax.get_zlabel())
-                self.assertIn("nm", bar.get_ylabel())
+                self.assertEqual(ax.get_zlabel(), f"NCEz {key.upper()} / nm")
+                self.assertEqual(bar.get_ylabel(), ax.get_zlabel())
                 x, y, z = self.dots()._offsets3d
                 if mode.endswith("_field"):
                     valid = r["valid"][1]

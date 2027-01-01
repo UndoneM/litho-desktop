@@ -151,10 +151,25 @@ def palette():
 LUT = palette()
 
 
-METRICS = dict(cd="CD · 线宽", ler="LER · 线边粗糙度", lwr="LWR · 线宽粗糙度",
-               epe="EPE · 边缘位置误差", focus="平均离焦", effective_focus="等效离焦 · 含 Z4",
-               blur="几何轴向虚化", motion="外加漂移 · 横向波动", error="离焦量化误差",
-               effective_blur="等效轴向虚化 · 含 Z4", effective_motion="等效横向波动 · 含 Z2/Z3")
+# 键的顺序也是 CSV 列序。短标签和释义只用于界面。
+METRICS = dict(cd="关键尺寸（CD）", ler="线边粗糙度（LER）", lwr="线宽粗糙度（LWR）",
+               epe="边缘位置误差（EPE）", focus="平均离焦", effective_focus="等效离焦 (Z4)",
+               blur="几何轴向虚化", motion="横向漂移 RMS", error="离焦量化误差",
+               effective_blur="等效轴向虚化 (Z4)", effective_motion="等效横向波动 (Z2/Z3)")
+
+_METRIC_TIPS = {
+    "cd": "关键尺寸（CD，Critical Dimension）\n线条取各截面的平均线宽，圆点测中心直径。",
+    "ler": "线边粗糙度（LER，Line Edge Roughness）\n衡量单侧边缘的位置起伏，两侧分别去除直线趋势后合并计算 3σ。",
+    "lwr": "线宽粗糙度（LWR，Line Width Roughness）\n衡量两侧边缘间距的起伏，取两侧去趋势残差之差的 3σ。",
+    "epe": "边缘位置误差（EPE，Edge Placement Error）\n取显影边缘相对目标边缘的最大绝对偏差。",
+    "focus": "平均离焦（Mean Defocus）\n对过缝期间的离焦量按光强加权平均，含设定离焦与扫描倾斜。",
+    "effective_focus": "等效离焦（Effective Defocus）\n计入波前离焦项 Z4 后的加权均值。",
+    "blur": "几何轴向虚化（Axial Blur）\n过缝期间离焦量的加权标准差，未计入 Z4。",
+    "motion": "横向漂移均方根（RMS，Root Mean Square）\n仅统计外加横向漂移相对加权均值的二维偏差。",
+    "error": "离焦量化误差取各有效样本量化前后的最大绝对离焦偏差。逐狭缝精算时为 0。",
+    "effective_blur": "等效轴向虚化（Effective Axial Blur）\n计入波前离焦项 Z4 后，等效离焦的加权标准差。",
+    "effective_motion": "外加漂移叠加波前倾斜项 Z2/Z3 的等效位移后，\n计算相对加权均值的二维均方根偏差（RMS，Root Mean Square）。",
+}
 
 
 def calculate(config, progress, cancel, planned=None):
@@ -453,6 +468,8 @@ class Editor(Q.QDialog):
         self.scheme.setStyleSheet("font-weight:bold; color:#007e84")
         planning.addWidget(self.scheme, 1)
         self.grids = Q.QLabel("曝光每场 13×19，共 247 点   ·   规划与 MA/MSD 默认 17×65")
+        self.grids.setToolTip("单点过缝期间按光强加权。\nMA（Moving Average）加权均值。\n"
+                              "MSD（Moving Standard Deviation）加权标准差。")
         planning.addWidget(self.grids)
         self.plan_btn = Q.QPushButton("设置扫描方案")
         self.plan_btn.clicked.connect(self.open_plan)
@@ -463,6 +480,7 @@ class Editor(Q.QDialog):
         root.addLayout(hints)
         self.matrix_info = Q.QLabel()
         self.matrix_info.setWordWrap(True)
+        self.matrix_info.setToolTip("曝光轨迹补偿（ETC）\n方案③至⑤在双台调焦调平之外，还用物镜灵敏度矩阵计算调镜指令。")
         hints.addWidget(self.matrix_info, 1)
         hints.addWidget(self.step_hint)
         history = Q.QHBoxLayout()
@@ -493,6 +511,7 @@ class Editor(Q.QDialog):
         self.metric_box = Q.QComboBox()
         for k, name in METRICS.items():
             self.metric_box.addItem(name, k)
+            self.metric_box.setItemData(self.metric_box.count()-1, _METRIC_TIPS[k], Qt.ToolTipRole)
         self.view = Q.QComboBox()
         self.view.addItems(["逐点地图", "场均值"])
         bar.addWidget(self.metric_box, 1)
@@ -517,14 +536,12 @@ class Editor(Q.QDialog):
         for col, name in enumerate(["指标", "地图", "精算"]):
             grid.addWidget(Q.QLabel(name), 0, col)
         for row, (key, name) in enumerate(METRICS.items(), 1):
-            title, _, detail = name.partition(" · ")
-            if detail.startswith("含 "):
-                title += f" ({detail[2:]})"
-            label = Q.QLabel(title)
-            label.setToolTip(name)
+            label = Q.QLabel(key.upper() if key in ("cd", "ler", "lwr", "epe") else name)
+            label.setToolTip(_METRIC_TIPS[key])
             grid.addWidget(label, row, 0)
             for col in (1, 2):
                 label = Q.QLabel("—")
+                label.setToolTip(_METRIC_TIPS[key])
                 label.setStyleSheet("color:#007e84; font-weight:bold")
                 grid.addWidget(label, row, col)
                 self.labels[key, col] = label
@@ -577,6 +594,7 @@ class Editor(Q.QDialog):
         self.close_btn.clicked.connect(self.reject)
         self.field.currentIndexChanged.connect(self.jump)
         self.metric_box.currentIndexChanged.connect(self.refresh)
+        self.refresh()
         self.view.currentIndexChanged.connect(self.refresh_wafer)
         self.wafer.picked.connect(self.select)
         self.detail.picked.connect(self.select)
@@ -826,6 +844,7 @@ class Editor(Q.QDialog):
                                bool(self.view.currentIndex()), shared=self.detail)
 
     def refresh(self):
+        self.metric_box.setToolTip(self.metric_box.currentData(Qt.ToolTipRole))
         if self.data is None:
             return
         self.detail.render_data(self.data, self.metric_box.currentData(), False)

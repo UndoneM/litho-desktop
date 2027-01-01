@@ -18,6 +18,7 @@ BANDS = (("全部级次", "all"), ("直流 · (0, 0)", "dc"), ("零级带 · m =
          ("二阶 · ±2", "second"), ("负二阶 · −2", "-2"), ("正二阶 · +2", "+2"),
          ("高阶 · |m| ≥ 2", "higher"), ("其余 · |m| ≥ 3", "other"))
 ORDER_NAMES = ("−2", "−1", "0", "+1", "+2", "其余")
+PUPIL_TITLES = ("入瞳（Entrance Pupil）", "出瞳（Exit Pupil）")
 ORDER_CODES = ("-2", "-1", "zero", "+1", "+2", "other")
 ORDER_COLORS = ("#76a6ff", "#41e5ce", "#ffd16b", "#ff868c", "#c99aff", "#acbec9")
 ORDER_PALETTE = [0] + [QColor(c).rgba() for c in ORDER_COLORS + ("#ffffff",)]
@@ -40,6 +41,31 @@ def _label(text, name=""):
     label = Q.QLabel(text)
     label.setObjectName(name)
     return label
+
+
+def field(row, label, widget, tip, *, inline=False):
+    """Keep a parameter and its help together, even in narrow readers."""
+    title = _label(label)
+    title.setBuddy(widget)
+    title.setToolTip(tip)
+    widget.setAccessibleName(label)
+    widget.setToolTip(tip)
+    if not inline:
+        title.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        column = Q.QVBoxLayout()
+        column.setSpacing(2)
+        row.addLayout(column)
+        row = column
+    row.addWidget(title)
+    row.addWidget(widget)
+
+
+def band_fields(row, axis, pitch):
+    field(row, "分带方向（Axis）", axis, order_axes.HINT)
+    pitch.setSuffix(" nm")
+    field(row, "参考节距（Pitch）", pitch,
+          "参考节距（Pitch）是沿线条法向测量的相邻线中心距。规则线阵的节距 = 线宽（CD）+ 净间距（Space）。\n"
+          "调整参考节距只改变频谱分带和级次标记的位置，不改变版图或曝光参数。")
 
 
 def _peak_offsets(values, width):
@@ -366,29 +392,25 @@ class AllOrders(Q.QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(7)
         controls = Q.QGridLayout()
+        controls.setColumnStretch(0, 1)
         root.addLayout(controls)
         row = Q.QHBoxLayout()
         controls.addLayout(row, 0, 0, 1, 2)
         self.band, self.axis = Q.QComboBox(), Q.QComboBox()
         for label, code in BANDS:
             self.band.addItem(label, code)
-        self.band.setToolTip("直流只取频谱原点 (0,0)。零级带按法向频率分组，还包含邻频。\n"
-                             "选 X 时，Y 方向的一级也可能计入零级带。选二维衍射级次可将它们分开。")
         self.axis.addItems(order_axes.LABELS)
-        self.axis.setToolTip(order_axes.HINT)
-        self.axis.setAccessibleName("分带方向和线条走向")
         self.axis.setSizeAdjustPolicy(Q.QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.axis.setMinimumWidth(112)
         self.pitch = Q.QDoubleSpinBox()
         self.pitch.setDecimals(3)
         self.pitch.setRange(.001, 1e6)
         self.pitch.setValue(44.)
-        self.pitch.setToolTip("沿线条法向测量相邻线中心的距离。规则线阵的节距等于 CD 加净间距。")
         self.pitch.setKeyboardTracking(False)
-        self.pitch.setSuffix(" nm")
-        for text, widget in (("级次", self.band), ("分带方向", self.axis), ("参考节距", self.pitch)):
-            row.addWidget(_label(text))
-            row.addWidget(widget)
+        field(row, "衍射级次（Order）", self.band,
+              "直流（DC）只取频谱原点 (0,0)。零级带按法向频率分组，还包含邻频。\n"
+              "选 X 时，Y 方向的一级也可能计入零级带。选二维衍射级次可将它们分开。")
+        band_fields(row, self.axis, self.pitch)
         row.addStretch()
         row = Q.QHBoxLayout()
         controls.addLayout(row, 1, 1, Qt.AlignRight)
@@ -430,7 +452,9 @@ class AllOrders(Q.QWidget):
             card.setSpacing(5)
             header = Q.QHBoxLayout()
             card.addLayout(header)
-            header.addWidget(_label(title, "title"))
+            heading = _label(title, "title")
+            heading.setToolTip(PUPIL_TITLES[i])
+            header.addWidget(heading)
             header.addStretch()
             total = _label("总功率  —", "power")
             header.addWidget(total)
@@ -455,6 +479,7 @@ class AllOrders(Q.QWidget):
         root.addLayout(row)
         self.mode = Q.QComboBox()
         self.mode.addItems(["级次色", "功率图"])
+        self.mode.setToolTip("按衍射级次（Order）或相对功率（Power，dB）着色。")
         row.addWidget(self.mode)
         self.chips = {}
         for name, code, color in zip(ORDER_NAMES, ORDER_CODES, ORDER_COLORS):
@@ -481,16 +506,16 @@ class AllOrders(Q.QWidget):
         root.addWidget(self.caption)
         row = Q.QHBoxLayout()
         root.addLayout(row)
-        row.addWidget(_label("动态范围"))
         self.range_db = Q.QSpinBox()
         self.range_db.setRange(10, 120)
         self.range_db.setSingleStep(5)
         self.range_db.setValue(60)
         self.range_db.setSuffix(" dB")
         self.range_db.setKeyboardTracking(False)
-        self.range_db.setToolTip("两图共用峰值。低于下限的格点隐藏，原始功率与总和保持不变。")
         self.range_db.setSizePolicy(Q.QSizePolicy.Fixed, Q.QSizePolicy.Fixed)
-        row.addWidget(self.range_db)
+        field(row, "动态范围", self.range_db,
+              "动态范围（Dynamic Range）以两图的共同峰值为 0 dB。低于下限的格点隐藏，原始功率与总和保持不变。",
+              inline=True)
         self.low = _label("−60 dB")
         self.high = _label("0 dB  ·  共同峰值 —")
         row.addSpacing(10)
@@ -520,7 +545,7 @@ class AllOrders(Q.QWidget):
             "缩图按各侧原始格功率取邻域最大值，并列时按行列索引从小到大取首格。"
             "放大或筛选可分辨被覆盖的弱点。")
         note = _label(f"全源衍射功率 · +Y 向上 · 未归一（清场 {op.clear:.6g}） · 悬停查看计算说明\n"
-                      "滚轮缩放，拖动平移，双击复位，单击锁定或解锁。缩图取邻域峰值，弱点可能被覆盖。", "hint")
+                      "滚轮缩放，拖动平移，双击复位，单击锁定或解锁。", "hint")
         note.setToolTip(explanation)
         note.setWordWrap(True)
         root.addWidget(note)

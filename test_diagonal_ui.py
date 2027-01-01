@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
-from PySide6.QtWidgets import QApplication, QDialog
+from PySide6.QtWidgets import QApplication, QDialog, QLabel
 
 import config
 import desktop_io
@@ -39,6 +39,17 @@ class DiagonalUI(unittest.TestCase):
         dialog.show()
         self.app.processEvents()
         return dialog
+
+    def test_line_pitch_and_pixel_step(self):
+        d = self.show_dialog(dict(config.defaults(), cd=30, gap=70))
+        labels = [label.text() for label in d.findChildren(QLabel)]
+        self.assertIn("线宽（CD）", labels)
+        self.assertIn("净间距（Space）", labels)
+        self.assertTrue(any("占空比（Duty Cycle）" in text for text in labels))
+        for n in (256, 512):
+            d.grid.setCurrentIndex(d.grid.findData(n))
+            self.assertIn("节距（Pitch） 100 nm", d.notes.text())
+            self.assertIn(f"像素步长 {d.params['size']/n:.4g} nm/格", d.notes.text())
 
     def test_preview_tracks_direction_and_parameters(self):
         d = self.show_dialog(config.defaults())

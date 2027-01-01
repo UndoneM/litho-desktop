@@ -42,6 +42,18 @@ class Track3D(unittest.TestCase):
                         self.assertEqual([c.get_label() for c in ax.collections], ["稳定示意"])
                         self.assertAlmostEqual(b-a, np.ptp(z)*1.11)
 
+    def test_compact_title_at_minimum_canvas_width(self):
+        self.fig.set_size_inches(3.8, 2.8)
+        for mode in ("ws_field", "rs_field"):
+            track.draw(self.fig, self.plan, 86, mode)
+            self.canvas.draw()
+            title = self.fig.texts[0]
+            self.assertIn("−Z PV", title.get_text())
+            self.assertEqual(self.fig.axes[0].get_zlabel(), "−Z / nm")
+            bounds = title.get_window_extent()
+            self.assertGreaterEqual(bounds.x0, 0)
+            self.assertLessEqual(bounds.x1, self.fig.bbox.width)
+
     def test_transfer_projection(self):
         r = self.plan
         for mode in ("ws", "rs"):

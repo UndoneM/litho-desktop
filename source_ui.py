@@ -120,12 +120,21 @@ class Editor(QDialog):
         panel.addLayout(form)
         self.mode = QComboBox()
         self.mode.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        terms = {"disk": "Conventional", "ring": "Annular", "x": "Dipole", "y": "Dipole",
+                 "quad": "Quadrupole", "quad45": "Quadrupole"}
         for key, name in source.MODES.items():
             self.mode.addItem(name, key)
+            if key in terms:
+                self.mode.setItemData(self.mode.count()-1, f"{name}（{terms[key]}）", Qt.ToolTipRole)
         self.mode.setCurrentIndex(self.mode.findData(c.get("source", "disk")))
         form.addRow("照明类型", self.mode)
         self.form = form
         self.inputs = {}
+        tips = {
+            "outer": "外半径以瞳半径为单位。\n圆盘照明中，σ 为部分相干因子（Partial Coherence Factor）。",
+            "pole": "极心距是瞳心到单个光斑中心的距离。在双极照明中，它等于两极中心间距的一半。",
+            "radius": "光斑半径（Pole Radius）从单个光斑中心量到该光斑的边缘。",
+        }
         for key, label in zip(source.DEFAULTS, ["外半径 σ", "内半径 σ", "极心距 σ", "光斑半径 σ", "目标点数"]):
             box = QSpinBox() if key == "source_count" else QDoubleSpinBox()
             if key == "source_count":
@@ -141,6 +150,9 @@ class Editor(QDialog):
             self.original[key] = (box.value(), box.value() if key == "source_count" else value)
             self.inputs[key] = box
             form.addRow(label, box)
+            if key in tips:
+                form.labelForField(box).setToolTip(tips[key])
+                box.setToolTip(tips[key])
             box.valueChanged.connect(self.refresh)
         self.custom = deepcopy(c.get("source_points", []))
         self.mode.currentIndexChanged.connect(self.refresh)
@@ -214,7 +226,7 @@ class Editor(QDialog):
 
     def refresh(self):
         mode = self.mode.currentData()
-        self.mode.setToolTip(self.mode.currentText())
+        self.mode.setToolTip(self.mode.currentData(Qt.ToolTipRole) or self.mode.currentText())
         active = {"outer": ("ring", "disk"), "inner": ("ring",)}
         for key, box in self.inputs.items():
             if key == "source_count":

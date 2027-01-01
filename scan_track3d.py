@@ -112,7 +112,7 @@ def draw(fig, r, i, mode):
     stage = "掩模台 RS" if rs else "晶圆台 WS"
     scope = "当前场" if local else "全程"
     def title(index, path):
-        return f"{stage}  ·  {scope}    |    第 {index+1} 场  −Z 峰谷差 {np.ptp(path[:, 2]):.4g} nm"
+        return f"{stage} · {scope} · 第 {index+1} 场  −Z PV {np.ptp(path[:, 2]):.4g} nm"
 
     heading = fig.suptitle(title(i, current), y=.98, fontfamily=_FONT, fontsize=11, color=_INK)
     columns = 3 if fig.get_figwidth() < 6.7 and len(ax.collections) > 1 else 6

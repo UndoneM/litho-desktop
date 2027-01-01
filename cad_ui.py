@@ -272,10 +272,10 @@ class Canvas(QWidget):
         else:
             np.logical_or(ink,self._vectors[region],out=dest)
         if d.mask:
-            d.info.setText(f"{len(d.rows)} 个掩模图元   ·   墨迹格距 {d.dx:g} nm   ·   输入坐标相对橙框中心")
+            d.info.setText(f"{len(d.rows)} 个掩模图元   ·   墨迹像素步长 {d.dx:g} nm   ·   输入坐标相对橙框中心")
         else:
             self._lit = (self._lit if dirty is not None else 0) + np.count_nonzero(dest) - old
-            d.info.setText(f"{len(d.rows)} 个图元   亮区 {self._lit/d.ink.size:.2%}   步长 {d.dx:g} nm")
+            d.info.setText(f"{len(d.rows)} 个图元   亮区面积占比 {self._lit/d.ink.size:.2%}   像素步长 {d.dx:g} nm")
         self.update()
 
     def scale(self):
@@ -646,7 +646,8 @@ class Editor(QDialog):
         self.whole = button(top,"整版 GDS", self.load_reticle, primary=True)
         self.gds = button(top,"GDS 版图",self.load_gds)
         self.gds.setToolTip("快速裁窗和单层导出。浏览、修改完整掩模请用「整版 GDS」。")
-        self.drc = button(top,"设计规则检查",self.show_drc,primary=True)
+        self.drc = button(top,"设计规则检查（DRC）",self.show_drc,primary=True)
+        self.drc.setToolTip("设计规则检查（DRC，Design Rule Check）按晶圆侧像素初筛线宽（CD）、净间距（Space）等。")
         for control in (self.whole,self.gds,self.drc):
             control.setVisible(not mask)
         body = QHBoxLayout()
@@ -731,8 +732,10 @@ class Editor(QDialog):
         form = QFormLayout()
         batch.addLayout(form)
         self.pitch_x,self.pitch_y = [spin(32,-self.size,self.size) for _ in range(2)]
-        form.addRow("ΔX / 列距 nm",self.pitch_x)
-        form.addRow("ΔY / 行距 nm",self.pitch_y)
+        self.pitch_x.setToolTip("阵列每增加一列，整组选区沿 X 方向平移 ΔX，向右为正。")
+        self.pitch_y.setToolTip("阵列每增加一行，整组选区沿 Y 方向平移 ΔY，向上为正。")
+        form.addRow("列步长 ΔX / nm",self.pitch_x)
+        form.addRow("行步长 ΔY / nm",self.pitch_y)
         button(batch,"按 ΔX、ΔY 平移选区",lambda:self.move_by(self.pitch_x.value(),self.pitch_y.value()))
         self.columns,self.lines = QSpinBox(),QSpinBox()
         form = QFormLayout()
@@ -754,7 +757,8 @@ class Editor(QDialog):
         form.addRow("灰度阈值",self.level)
         self.bright,self.replace = checks(imports,"图片取亮部","替换全部")
         buttons(imports,("导入图片",self.photo),("添加文字",self.letters))
-        button(imports,"载入当前参数图案",self.load_standard)
+        button(imports,"载入当前参数图案",self.load_standard).setToolTip(
+            "线组的节距（Pitch）= 线宽（CD）+ 净间距（Space）。圆点阵列的 CD 指直径。")
         buttons(imports,("清空位图",self.erase),("清空全部",lambda:self.erase(True)))
         note = QLabel("位图与矢量取并集。橡皮只擦位图。图片文字居中二值化，亚像素细节可能丢失。")
         note.setWordWrap(True)
@@ -767,9 +771,10 @@ class Editor(QDialog):
         self.mesh.setChecked(True)
         self.mesh.toggled.connect(self.canvas.update)
         self.step = spin(4,.0001,max(.0001,self.size))
+        self.step.setToolTip("绘图网格步长用于显示、吸附和方向键移动，不改变像素步长。")
         self.step.valueChanged.connect(lambda _:self.canvas.update())
         self.diameter = spin(10,self.dx,self.size)
-        for w in [self.mesh,self.snap,QLabel("网格 nm"),self.step,QLabel("笔径 nm"),self.diameter]:
+        for w in [self.mesh,self.snap,QLabel("绘图网格步长 / nm"),self.step,QLabel("笔径 nm"),self.diameter]:
             grid.addWidget(w)
         grid.addStretch()
         grid.addWidget(self.coords)
@@ -916,6 +921,7 @@ class Editor(QDialog):
         for n in config.GRID_SIZES:
             grid.addItem(f"{n} × {n}",n)
         grid.setCurrentIndex(grid.findData(self.n))
+        grid.setToolTip("每边的采样点数决定曝光版图的像素步长，绘图网格可单独调整。")
         form.addRow("计算网格",grid)
         hint = QLabel()
         hint.setWordWrap(True)
@@ -933,8 +939,8 @@ class Editor(QDialog):
                 cfg = dict(self.c,pattern="custom",n=n,size=size)
                 warning = sampling.grid_hint(cfg)
                 if size/n > self.dx:
-                    warning += " 格距变大，细线或间隙可能消失。原位图保留。"
-                hint.setText(f"当前 {self.dx:.8g} nm/格 → 调整后 {size/n:.8g} nm/格\n{warning}")
+                    warning += " 像素步长变大，细线或间隙可能消失。原位图保留。"
+                hint.setText(f"像素步长 {self.dx:.8g} nm/格 → 调整后 {size/n:.8g} nm/格\n{warning}")
                 required = sampling.required_grid(cfg)
                 valid = required is not None and n >= required
             except ValueError as exc:
@@ -1115,7 +1121,7 @@ class Editor(QDialog):
             self.info.setText("请选择图元，并设置至少两行或两列")
             return
         if (nx>1 and not dx) or (ny>1 and not dy):
-            self.info.setText("阵列间距不能为零")
+            self.info.setText("阵列步长不能为零")
             return
         if len(rows)*nx*ny > 10000:
             self.info.setText("单次阵列超过 10000 个图元，请减小行列数")
@@ -1182,8 +1188,8 @@ class Editor(QDialog):
         self.refresh(-1)
 
     def load_standard(self):
-        kind,ok = QInputDialog.getItem(self,"追加参数图案","使用主窗口的线宽、间隔、数量及长度",
-                                       ["H","V","HV","dot"],0,False)
+        prompt = "使用主窗口的线宽（CD）、净间距（Space）、数量及线长。\n圆点阵列以 CD 为直径。"
+        kind,ok = QInputDialog.getItem(self,"追加参数图案",prompt,["H","V","HV","dot"],0,False)
         if ok:
             try:
                 rows = layout.standard(dict(self.c,pattern=kind))

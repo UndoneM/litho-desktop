@@ -73,6 +73,19 @@ def _label(text, name="note"):
     return w
 
 
+def _combo_tips(box, tips):
+    """下拉列表和收起后的当前项显示相同的释义。"""
+    role = Qt.ToolTipRole
+    for i, tip in enumerate(tips):
+        box.setItemData(i, tip, role)
+
+    def update_tip():
+        box.setToolTip(box.currentData(role) or "")
+
+    box.currentIndexChanged.connect(update_tip)
+    update_tip()
+
+
 def _value(v):
     return f"{v:.5g}" if np.isfinite(v) else "—"
 
@@ -81,12 +94,34 @@ def _value(v):
 MIRROR_CHANNELS = (("M1", TEAL), ("M2", "#4063b3"), ("M3", "#994ca2"),
                    ("M4", "#39833f"), ("M6", "#b64151"))
 
+_ETC = ("曝光轨迹补偿（ETC）\n方案②至⑤根据晶圆面形拟合双台调焦调平轨迹。\n"
+        "方案③至⑤还计算五镜指令，方案⑤另含变形镜指令。")
+_NCE = ("Z 向不可补偿误差（NCEz）\n本软件按几何残差计算，晶圆向上为正。\n"
+        "NCEz = 晶圆高度 − 基准高度 − 合成台面高度。")
+_FOCUS = "等效离焦（Effective Defocus）计入设定离焦、扫描倾斜和波前离焦项 Z4。"
+_MA = "MA（Moving Average）为单点过缝期间的光强加权均值。"
+_MSD = "MSD（Moving Standard Deviation）为单点过缝期间的光强加权标准差。"
+_NCE_STATS = f"{_NCE}\n{_MA}\n{_MSD}"
+_WS = "晶圆台（WS，Wafer Stage）"
+_RS = "掩模台（RS，Reticle Stage）"
+_DM = "变形镜（DM，Deformable Mirror）"
+_PV = "峰谷差（PV，Peak-to-Valley）是最大值与最小值之差。"
+
+_PARAM_TIPS = {
+    "jerk": "加加速度（Jerk）是加速度随时间的变化率。",
+    "sag": "弓高（Sag）是弧形狭缝两端相对中心沿 Y 方向的偏移量。",
+    "mode": f"{_WS}\n{_RS}\n双台共同调焦，可同时校正两个方向的倾斜。",
+    "share_z": f"{_RS}\n调焦与调平按晶圆等效量分担。掩模台的实际 Z 位移按倍率平方折算。",
+    "dm_rate": _DM,
+    "dm_gain": f"{_DM}\n内置模型中，单位指令在通道中心引起的 Z4 离焦系数变化量。",
+}
+
 MIRRORS = {
     "mirror_gain": "五镜行程倍率 ×",
     "mirror_stroke": "刚体动态余量 %",
     "mirror_rate": "五镜速率（行程/s）",
-    "dm_rate": "变形镜速率（行程/s）",
-    "dm_gain": "变形镜增益（Z4 nm）",
+    "dm_rate": "DM 速率（行程/s）",
+    "dm_gain": "DM 增益（Z4 nm）",
     "mirror_reg": "正则系数",
 }
 
@@ -243,9 +278,11 @@ class Editor(Q.QDialog):
         root.addLayout(header)
         title = _label("扫描补偿方案", "title")
         title.setWordWrap(False)
+        title.setToolTip(_ETC)
         header.addWidget(title)
         self.scheme = self.inputs["scheme"] = Q.QComboBox()
         self.scheme.setObjectName("scheme")
+        self.scheme.setToolTip(_ETC)
         for code in "01234":
             self.scheme.addItem(scan.SCHEMES[code], code)
         index = self.scheme.findData(self.params["scheme"])
@@ -273,6 +310,7 @@ class Editor(Q.QDialog):
         right = Q.QVBoxLayout()
         body.addLayout(right, 1)
         self.summary = _label("", "summary")
+        self.summary.setToolTip(_NCE_STATS)
         right.addWidget(self.summary)
         self.tabs = Q.QTabBar()
         self.tabs.setObjectName("scanViews")
@@ -293,26 +331,31 @@ class Editor(Q.QDialog):
             box.addItems(labels)
             box.currentIndexChanged.connect(self._view_changed)
             bar.addWidget(box)
+        _combo_tips(self.nce_view, ("", _NCE))
         self.section_box.setToolTip("截面穿过左图所选点，XOZ 固定 Y 沿 X，YOZ 固定 X 沿 Y。Z 为当前指标值。")
         self.metric_box = Q.QComboBox()
-        self.metric_box.addItem("NCEz MA", "ma")
-        self.metric_box.addItem("NCEz MSD", "msd")
-        self.metric_box.addItem("等效离焦 MA", "focus_ma")
-        self.metric_box.addItem("等效离焦 MSD", "focus_msd")
+        nce_modes = (("NCEz MA", "ma"), ("NCEz MSD", "msd"))
+        nce_tips = (f"{_NCE}\n{_MA}", f"{_NCE}\n{_MSD}")
+        for name, key in (*nce_modes, ("等效离焦 MA", "focus_ma"), ("等效离焦 MSD", "focus_msd")):
+            self.metric_box.addItem(name, key)
+        _combo_tips(self.metric_box, (*nce_tips, f"{_FOCUS}\n{_MA}", f"{_FOCUS}\n{_MSD}"))
         bar.addWidget(self.metric_box)
         self.stage_box = Q.QComboBox()
-        self.stage_box.addItems(["合成补偿面", "晶圆台 WS", "掩模台 RS"])
+        stages = (("晶圆台 WS", "ws"), ("掩模台 RS", "rs"))
+        self.stage_box.addItems(["合成补偿面", *(name for name, _ in stages)])
+        _combo_tips(self.stage_box, ("双台指令折算到晶圆侧的补偿面。", _WS, _RS))
         self.stage_box.currentIndexChanged.connect(self.schedule_draw)
         bar.addWidget(self.stage_box)
         self.track_box = Q.QComboBox()
         self.nce_box = Q.QComboBox()
-        for box, scope, modes in (
-            (self.track_box, "全程", (("晶圆台 WS", "ws"), ("掩模台 RS", "rs"))),
-            (self.nce_box, "全片", (("NCEz MA", "ma"), ("NCEz MSD", "msd"))),
+        for box, scope, modes, tips in (
+            (self.track_box, "全程", stages, (f"{_WS}\n{_PV}", f"{_RS}\n{_PV}")),
+            (self.nce_box, "全片", nce_modes, nce_tips),
         ):
             for label, suffix in ((scope, ""), ("当前场", "_field")):
                 for name, key in modes:
                     box.addItem(f"{label} · {name}", key + suffix)
+            _combo_tips(box, tips * 2)
             box.currentIndexChanged.connect(self.schedule_draw)
             bar.addWidget(box)
         self.all_nce = Q.QCheckBox("全片全部点")
@@ -333,7 +376,7 @@ class Editor(Q.QDialog):
         self._plot_layout = right
         self.detail = _label("")
         right.addWidget(self.detail)
-        root.addWidget(_label("晶圆向上为正。NCEz 为几何残差，等效离焦另含 Z4、设置离焦和倾斜。"
+        root.addWidget(_label("Z 向不可补偿误差（NCEz）为几何残差，晶圆向上为正。等效离焦另含 Z4、设定离焦和扫描倾斜。"
                               "MA 为光强加权均值，MSD 为加权标准差。"))
         footer = Q.QHBoxLayout()
         root.addLayout(footer)
@@ -387,14 +430,15 @@ class Editor(Q.QDialog):
         if self.initial_preview:
             self.start()
 
-    def _page(self, name):
+    def _page(self, name, tip=""):
         scroll = Q.QScrollArea()
         scroll.setWidgetResizable(True)
         content = Q.QWidget()
         content.setObjectName("settingsPage")
         content.setStyleSheet("QWidget#settingsPage {background-color: white}")
         scroll.setWidget(content)
-        self.settings.addTab(scroll, name)
+        index = self.settings.addTab(scroll, name)
+        self.settings.setTabToolTip(index, tip)
         form = Q.QFormLayout(content)
         form.setVerticalSpacing(10)
         form.setFieldGrowthPolicy(Q.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -431,17 +475,20 @@ class Editor(Q.QDialog):
             return
         self.inputs[key] = w
         form.addRow(label, w)
+        if key in _PARAM_TIPS:
+            form.labelForField(w).setToolTip(_PARAM_TIPS[key])
+            w.setToolTip(_PARAM_TIPS[key])
 
     def _controls(self):
         f = self._page("场序")
         for key, label in (("extent", "曝光范围"), ("route", "扫描策略"),
-                           ("edge", "边缘行程"), ("speed", "速度 mm/s"), ("wait", "稳定等待 ms"),
+                           ("edge", "边缘行程"), ("speed", "扫描速度 mm/s"), ("wait", "稳定等待 ms"),
                            ("pre", "入场缓冲 mm"), ("post", "退场缓冲 mm"), ("vmax", "速度上限 mm/s"),
                            ("aw", "晶圆加速度 m/s²"), ("am", "掩模加速度 m/s²"), ("jerk", "加加速度 m/s³")):
             self._add(f, key, label)
         f.addRow(_label("首场向 +Y。转场用九次 Bézier 曲线，按名义单轴速度、加速度和加加速度上界校验。"
                          "时间含稳定段，不含首场起步、对准与上下片。"))
-        f = self._page("狭缝与 ETC")
+        f = self._page("狭缝与 ETC", _ETC)
         self.matrix_btn = Q.QPushButton("编辑物镜灵敏度矩阵…")
         self.matrix_btn.setAutoDefault(False)
         self.matrix_btn.clicked.connect(self._edit_matrix)
@@ -455,7 +502,8 @@ class Editor(Q.QDialog):
                            ("x_limit", "±X 斜率 μrad"), ("y_limit", "±Y 斜率 μrad")):
             self._add(f, key, label)
         self.expand = Q.QToolButton()
-        self.expand.setText("五镜与变形镜参数")
+        self.expand.setText("五镜与变形镜（DM）参数")
+        self.expand.setToolTip(_DM)
         self.expand.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.expand.setCheckable(True)
         f.addRow(self.expand)
@@ -577,7 +625,6 @@ class Editor(Q.QDialog):
         self.inputs["weights"].setVisible(get("profile") == "custom")
         self.inputs["degree"].setEnabled(get("surface") == "matrix" or (xyz and get("xyz_method") == "fit"))
         self.inputs["bow"].setEnabled(get("surface") == "matrix")
-        self.inputs["share_z"].setToolTip("调焦与调平按晶圆等效量分担。掩模台的实际 Z 位移按倍率平方折算。")
         self.inputs["origin"].setEnabled(get("datum") == "manual")
         scheme = get("scheme")
         for key in ("mode", "z_limit", "smooth", "share_z"):
@@ -590,7 +637,9 @@ class Editor(Q.QDialog):
         self.inputs["dm_rate"].setEnabled(scheme == "4")
         gain = self.inputs["dm_gain"]
         gain.setEnabled(scheme == "4" and not self._custom_dm)
-        gain.setToolTip("46 列矩阵已包含变形镜响应，不再乘增益。" if self._custom_dm else "")
+        tip = f"{_DM}\n46 列矩阵已包含变形镜响应，不再乘增益。" if self._custom_dm else _PARAM_TIPS["dm_gain"]
+        gain.setToolTip(tip)
+        self.mirrors.layout().labelForField(gain).setToolTip(tip)
         state = "当前生效" if scheme in ("2", "3", "4") else "当前暂不生效"
         self.matrix_info.setText(f"{self._matrix_source}\n{state} · 适用③④⑤，变形镜仅⑤")
         self._update_imported()
@@ -832,6 +881,13 @@ class Editor(Q.QDialog):
         self.view_hint.setVisible(interactive)
         self.reset_view.setVisible(interactive)
         self.field.setEnabled(tab != 3)
+        self.detail.setToolTip({
+            0: _NCE_STATS if interactive else f"{_NCE_STATS}\n{_FOCUS}",
+            1: f"{_NCE_STATS}\n{_FOCUS}",
+            2: f"{_WS}\n{_RS}\n{_PV}" if interactive else f"{_WS}\n{_RS}",
+            3: f"{_PV}\n均方根（RMS，Root Mean Square）用于表示拟合残差的大小。",
+            5: f"Tx、Ty、Tz 为平移，Rx、Ry、Rz 为转动。\n{_DM}",
+        }.get(tab, ""))
         self.schedule_draw()
 
     def _reset_view(self):
@@ -1161,7 +1217,7 @@ class Editor(Q.QDialog):
         name = "XYZ 直接插值" if direct else "面形曲面"
         b.set(xlabel="X / mm", ylabel="Y / mm", zlabel="Z / nm", title=name+"  ·  拖动旋转")
         center = z[len(z)//2, len(z)//2]
-        text = f"采样 PV {np.nanmax(z)-np.nanmin(z):.5g} nm    中心 {center:.5g} nm"
+        text = f"采样峰谷差（PV） {np.nanmax(z)-np.nanmin(z):.5g} nm    中心 {center:.5g} nm"
         if model.count:
             text += f"    {'直接插值' if direct else '拟合'} {model.count:,} 点"
             if not direct and np.isfinite(model.rms):
@@ -1202,7 +1258,7 @@ class Editor(Q.QDialog):
             ax.plot(t, commands[:, 6*j:6*j+6], color=color, alpha=.8, lw=.9)
         if r["scheme"] == "4":
             ax.plot(t, commands[:, 30:], color=GOLD, alpha=.8, lw=.9)
-            tip += "金色为变形镜通道 31–46。"
+            tip += "金色为变形镜（DM）通道 31–46。"
         ax.set(title="动态指令增量 · 颜色与上图镜号对应", xlabel="场内时间 / ms", ylabel="归一化行程")
         return tip
 

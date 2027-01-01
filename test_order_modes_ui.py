@@ -66,6 +66,38 @@ class OrderModesUI(unittest.TestCase):
         self.assertEqual(len(header), len(set(header)))
         return [dict(zip(header, row, strict=True)) for row in rows]
 
+    def test_parameter_labels_at_narrow_width(self):
+        w, s, g = self.w, self.s, self.g
+        w.resize(800, 720)
+
+        def check_field(widget, name, help_text):
+            self.app.processEvents()
+            self.assertEqual(w.width(), 800)
+            label, = [t for t in w.findChildren(Q.QLabel) if t.buddy() is widget]
+            self.assertTrue(label.isVisible() and widget.isVisible())
+            self.assertIn(name, label.text())
+            self.assertEqual(label.toolTip(), widget.toolTip())
+            self.assertIn(help_text, widget.toolTip())
+            self.assertGreaterEqual(label.width(), label.sizeHint().width())
+            self.assertFalse(label.geometry().intersects(widget.geometry()))
+
+        check_field(s.pitch, "节距（Pitch）", "中心距")
+        check_field(s.cd, "亮线宽（CD）", "Critical Dimension")
+        duty, = [t for t in s.findChildren(Q.QLabel) if "Duty Cycle" in t.text()]
+        self.assertIn("亮线宽", duty.toolTip())
+        self.assertGreaterEqual(duty.width(), duty.sizeHint().width())
+        self.switch(1)
+        check_field(w.all_orders.pitch, "参考节距（Pitch）", "分带")
+        w.tabs.setCurrentIndex(0)
+        check_field(w.pitch, "参考节距（Pitch）", "分带")
+        self.assertEqual(w.pitch.toolTip(), w.all_orders.pitch.toolTip())
+        self.switch(2)
+        check_field(g.px, "X 节距", "X Pitch")
+        check_field(g.py, "Y 节距", "Y Pitch")
+        self.wait(lambda: g.result is not None)
+        for col in range(g.matrix.columnCount()):
+            self.assertGreaterEqual(g.matrix.columnWidth(col), g.matrix.sizeHintForColumn(col))
+
     def test_strict_default_and_probe_survive_switches(self):
         w, s = self.w, self.s
         self.assertIs(w.reader.currentWidget(), s)

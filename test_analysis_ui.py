@@ -51,12 +51,19 @@ class AnalysisTests(unittest.TestCase):
 
     def test_grid_selection(self):
         self.assertEqual(self.spy.count(), 0)
+        self.assertIn("偏离设计值最大", self.widget.metric_box.toolTip())
+        self.assertIn("DOF", self.widget.tabs.tabToolTip(0))
         self.assertEqual(self.plot.data.current, (1, 1))
         box = self.plot.area(self.plot.size())
         self.click(20, 10)
         self.assertEqual(self.spy.count(), 0)
         for n, (i, j) in enumerate([(0, 3), (2, 0), (0, 0), (1, 2)]):
-            self.widget.metric_box.setCurrentIndex(n)
+            box_metric = self.widget.metric_box
+            box_metric.setCurrentIndex(n)
+            key = ("cd", "epe", "ler", "lwr")[n]
+            self.assertEqual((box_metric.currentText(), self.plot.metric_key), (key.upper(), key))
+            self.assertEqual(box_metric.toolTip(), box_metric.itemData(n, Qt.ToolTipRole))
+            self.assertIn(key.upper(), box_metric.toolTip())
             self.click(box.left()+box.width()*(i+.5)/3, box.bottom()-box.height()*(j+.5)/4)
             self.assertEqual(self.spy.at(n), [i, j])
             self.assertEqual(self.plot.data.current, (i, j))
