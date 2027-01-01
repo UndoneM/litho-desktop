@@ -1,9 +1,9 @@
-﻿# 在 Windows PowerShell 中运行 .\build.ps1。重复构建会替换 dist-v195 下的同名应用目录。
+﻿# 在 Windows PowerShell 中运行 .\build.ps1。重复构建会替换 dist-v196 下的同名应用目录。
 [CmdletBinding()]
 param([string]$Python = 'python')
 
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $PSScriptRoot 'tmp\build-v195'
+$work = Join-Path $PSScriptRoot 'tmp\build-v196'
 $tools = Join-Path $PSScriptRoot '.builddeps'
 $deps = Join-Path $PSScriptRoot '.deps'
 $settings = @{
@@ -53,10 +53,10 @@ try {
     try {
         $env:Path = "$pythonDir;$baseDir;$baseDir\Library\bin;$deps\PySide6;$deps\shiboken6;$env:SystemRoot\System32;$env:SystemRoot;$PSHOME"
         & $pythonExe -m PyInstaller --clean --noconfirm --workpath "$work\work" `
-            --distpath "$PSScriptRoot\dist-v195" LithoDesktop.spec
+            --distpath "$PSScriptRoot\dist-v196" LithoDesktop.spec
     }
     finally { $env:Path = $originalPath }
-    $exe = Join-Path $PSScriptRoot 'dist-v195\计算光刻工具\计算光刻工具.exe'
+    $exe = Join-Path $PSScriptRoot 'dist-v196\计算光刻工具\计算光刻工具.exe'
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw '构建失败，请查看上方 PyInstaller 日志。'
     }

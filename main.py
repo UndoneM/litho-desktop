@@ -569,7 +569,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.95');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.96');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -858,7 +858,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻工具 V1.95    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.96    ·    '+self.nav.tabText(i))
         if i==2:
             self._open_scan()
             return
@@ -1392,7 +1392,7 @@ def app():
     window_chrome.install(q)
     return q
 def smoke(q,w):
-    for module in ('diagonal_ui','objective_matrix_ui','objective_matrix_io','machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','drc_ui','metrology_ui','fidelity','orders_ui'):
+    for module in ('diagonal_ui','objective_matrix_ui','objective_matrix_io','machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','mirror_series','mirror_scene','mirror_curves','mirror_playback','drc_ui','metrology_ui','fidelity','orders_ui'):
         importlib.import_module(module)
     for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()
@@ -1550,6 +1550,17 @@ def smoke(q,w):
     assert w.plan.canvas.figure.axes and w.plan.canvas.isVisible()
     w.scanTabs.setCurrentIndex(1);q.processEvents()
     assert w.wafer.planned is w.plan.result
+    w.scanTabs.setCurrentIndex(0)
+    w.plan.scheme.setCurrentIndex(4)
+    w.plan.tabs.setCurrentIndex(5)
+    w.plan.mirror_view.setCurrentIndex(2)
+    assert w.plan.calculate(), w.plan.summary.text()
+    q.processEvents()
+    player=w.plan.mirror_player
+    player.slider.setValue(50000)
+    player.choose(6)
+    assert player.scene.selected == 6 and player.play.isEnabled()
+    assert not player.grab().isNull() and player.scene._targets
     import reticle,scan
     assert reticle.tile(c)['mag']==c['mag']
     assert scan.run(dict(c,scan12c={'extent':'single'})) is not None

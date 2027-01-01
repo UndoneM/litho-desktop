@@ -300,7 +300,8 @@ class Editor(Q.QDialog):
         self.scheme.currentIndexChanged.connect(self.changed)
         self.scheme.setMinimumWidth(300)
         header.addWidget(self.scheme, 1)
-        header.addWidget(Q.QLabel("每场列 × 行    规划 17 × 65    /    曝光 13 × 19"))
+        grid_note = Q.QLabel("每场列 × 行    规划 17 × 65    /    曝光 13 × 19")
+        header.addWidget(grid_note)
         body = Q.QHBoxLayout()
         root.addLayout(body, 1)
         left = Q.QVBoxLayout()
@@ -327,12 +328,28 @@ class Editor(Q.QDialog):
         self.tabs.setExpanding(False)
         for name in ("全片点阵", "单点曝光", "扫描轨迹", "晶圆面形", "面内栅格", "镜组指令"):
             self.tabs.addTab(name)
+        self.tabs.setTabToolTip(5, '查看镜组静态与动态指令、分镜时序曲线和三维运动回放。')
         right.addWidget(self.tabs)
         bar = Q.QHBoxLayout()
         right.addLayout(bar)
         self.nce_view = Q.QComboBox()
         self.track_view = Q.QComboBox()
         self.section_box = Q.QComboBox()
+        self.mirror_view = Q.QComboBox()
+        self.mirror_view.addItems(('指令总览', '分镜时序', '三维联动'))
+        self.mirror_view.setToolTip('保留归一化总览，或按物理量比较各镜指令、回放三维位姿。')
+        self.mirror_view.currentIndexChanged.connect(self._view_changed)
+        bar.addWidget(self.mirror_view)
+        self.mirror_component = Q.QComboBox()
+        for label, key in [('动态增量', 'dynamic'), ('总指令', 'total'), ('静态基准', 'static')]:
+            self.mirror_component.addItem(label, key)
+        self.mirror_component.setToolTip('总指令 = 静态基准 + 扫描动态增量。选择动态增量更容易观察微小变化。')
+        self.mirror_component.currentIndexChanged.connect(self.schedule_draw)
+        bar.addWidget(self.mirror_component)
+        self.mirror_wide = _button(bar, '展开视图', self._expand_mirrors)
+        self.mirror_wide.setCheckable(True)
+        self.mirror_wide.setToolTip('暂时收起规划配置，留出更大空间查看曲线和三维模型。再次点击恢复。')
+        self.mirror_wide.setEnabled(False)
         for box, labels in (
             (self.nce_view, ("二维点阵", "三维 NCE")),
             (self.track_view, ("二维轨迹", "三维轨迹")),
@@ -382,12 +399,14 @@ class Editor(Q.QDialog):
         self.field.setKeyboardTracking(False)
         bar.addWidget(self.field)
         self._canvas = None
+        self.mirror_player = None
         self._pick_ready = False
         self._plot_layout = right
         self.detail = _label("")
         right.addWidget(self.detail)
-        root.addWidget(_label("Z 向不可补偿误差（NCEz）为几何残差，晶圆向上为正。等效离焦另含 Z4、设定离焦和扫描倾斜。"
-                              "MA 为光强加权均值，MSD 为加权标准差。"))
+        self.nce_note = _label("Z 向不可补偿误差（NCEz）为几何残差，晶圆向上为正。等效离焦另含 Z4、设定离焦和扫描倾斜。"
+                              "MA 为光强加权均值，MSD 为加权标准差。")
+        root.addWidget(self.nce_note)
         footer = Q.QHBoxLayout()
         root.addLayout(footer)
         self.exports = [_button(footer, "导出点阵 CSV", lambda: self.export(False)),
@@ -395,6 +414,8 @@ class Editor(Q.QDialog):
         footer.addStretch()
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
+        self._compact_items = (self.settings, self.run_btn, self.stop_btn, self.summary,
+                               self.nce_note, *self.exports, title, self.scheme, grid_note)
         self.tabs.currentChanged.connect(self._view_changed)
         self._view_changed()
         self.metric_box.currentIndexChanged.connect(self.schedule_draw)
@@ -805,6 +826,11 @@ class Editor(Q.QDialog):
         self._last_field = None
         self.overviews.clear()
         self.result = self.surface_preview = None
+        self.mirror_wide.setEnabled(False)
+        if self.mirror_wide.isChecked():
+            self._expand_mirrors(False)
+        if self.mirror_player is not None:
+            self.mirror_player.clear()
         self.summary.setText("参数已变更，请重新计算。")
         self.detail.clear()
         for b in self.exports:
@@ -931,6 +957,11 @@ class Editor(Q.QDialog):
 
     def _busy(self, active):
         self.busy = active
+        self.mirror_wide.setEnabled(not active and self.result is not None)
+        if active and self.mirror_wide.isChecked():
+            self._expand_mirrors(False)
+        if active and self.mirror_player is not None:
+            self.mirror_player.pause()
         for w in (self.scheme, self.settings, self.run_btn, self.save_btn):
             w.setEnabled(not active)
         self.stop_btn.setEnabled(active)
@@ -990,6 +1021,11 @@ class Editor(Q.QDialog):
 
     def _show_plan(self, r, preview):
         self.result, self.surface_preview = r, preview
+        self.mirror_wide.setEnabled(True)
+        if self.mirror_player is not None:
+            self.mirror_player.clear()
+        with QSignalBlocker(self.mirror_component):
+            self.mirror_component.setCurrentIndex(0 if int(r['scheme']) >= 3 else 1)
         self._point_artists = None
         self._trajectory_axes = None
         self._last_field = None
@@ -1025,7 +1061,7 @@ class Editor(Q.QDialog):
         for b in self.exports:
             b.setEnabled(True)
         self.reset_view.setEnabled(True)
-        self.canvas.show()
+        self.canvas.setVisible(not self._mirror_detail())
         self.select()
 
     def save(self):
@@ -1043,9 +1079,27 @@ class Editor(Q.QDialog):
         return ((tab == 0 and self.nce_view.currentIndex() == 1) or
                 (tab == 2 and self.track_view.currentIndex() == 1))
 
+    def _expand_mirrors(self, expanded=False):
+        self.mirror_wide.setChecked(expanded)
+        self.mirror_wide.setText('恢复布局' if expanded else '展开视图')
+        for w in self._compact_items:
+            w.setVisible(not expanded)
+
+    def _mirror_detail(self):
+        return self.tabs.currentIndex() == 5 and self.mirror_view.currentIndex() != 0
+
     def _view_changed(self):
         tab = self.tabs.currentIndex()
         interactive = self._is_3d()
+        self.mirror_view.setVisible(tab == 5)
+        self.mirror_component.setVisible(self._mirror_detail())
+        self.mirror_wide.setVisible(self._mirror_detail())
+        if not self._mirror_detail() and self.mirror_wide.isChecked():
+            self._expand_mirrors(False)
+        if self.mirror_player is not None and not self._mirror_detail():
+            self.mirror_player.hide()
+        if self._canvas is not None:
+            self._canvas.setVisible(self.result is not None and not self._mirror_detail())
         self.nce_view.setVisible(tab == 0)
         self.track_view.setVisible(tab == 2)
         self.section_box.setVisible(tab == 1)
@@ -1087,11 +1141,17 @@ class Editor(Q.QDialog):
     def schedule_draw(self):
         self._pick_ready = False
         if self.result is not None:
+            if self._mirror_detail() and self.mirror_player is not None:
+                # Never let the previous field be exported while the label already shows a new one.
+                self.mirror_player.pause()
+                self.mirror_player.export.setEnabled(False)
             self.redraw.start(45)
 
     def select(self):
         if self.result is None:
             return
+        if self.mirror_player is not None:
+            self.mirror_player.pause()
         i = self.field.value()-1
         mask = self.result["valid"][i]
         j, k = np.indices(mask.shape)
@@ -1146,6 +1206,18 @@ class Editor(Q.QDialog):
         fig = self.canvas.figure
         prefix = (f"第 {i+1} 场  {'↑' if f.sign > 0 else '↓'}    中心 ({f.x:g}, {f.y:g}) mm    "
                   f"扫描 {f.start:.2f} – {f.end:.2f} ms\n")
+        if self._mirror_detail():
+            if self.mirror_player is None:
+                from mirror_playback import MirrorPlayback
+                self.mirror_player = MirrorPlayback(self)
+                self._plot_layout.insertWidget(self._plot_layout.indexOf(self.detail), self.mirror_player, 1)
+            self._point_artists = self._trajectory_axes = self._last_field = None
+            three = self.mirror_view.currentIndex() == 2
+            self.mirror_player.load(r, i, self.mirror_component.currentData(), three)
+            tip = ('左拖旋转 · 右拖平移 · 滚轮缩放 · 金线为零位参考光路 · 虚线为零位轮廓。' if three else
+                   '曲线与光标按绝对时间对齐，仅含本场匀速段。平移单位 nm，转角单位 µrad。')
+            self.detail.setText(prefix+tip)
+            return
         if self._is_3d() and self._last_field not in (None, i) and fig.axes:
             ax = fig.axes[0]
             detail = None
@@ -1417,7 +1489,7 @@ class Editor(Q.QDialog):
             ax = fig.subplots()
             ax.set_axis_off()
             ax.set_title("当前方案未启用镜组补偿")
-            return "当前方案未启用镜组补偿。"
+            return "方案①②未启用镜组补偿。选④或⑤后计算扫描规划，再切换到「三维联动」可回放。"
         commands = r["commands"][i]
         ax = fig.add_subplot(211 if commands is not None else 111)
         labels = []
@@ -1433,7 +1505,7 @@ class Editor(Q.QDialog):
         if not np.any(etc.static):
             ax.axhline(0, color=INK, lw=1)
             ax.set_title("五镜静态指令（全部为零）")
-        tip = "每面镜从左至右依次为 Tx、Ty、Tz、Rx、Ry、Rz。"
+        tip = "每镜依次为 Tx、Ty、Tz、Rx、Ry、Rz。上方可切换「分镜时序」或「三维联动」。"
         if commands is None:
             return tip + "本场无动态增量。"
         ax = fig.add_subplot(212)

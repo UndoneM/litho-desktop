@@ -1,4 +1,4 @@
-# 扫描曝光 V1.95 · 轨迹规划接口
+# 扫描曝光 V1.96 · 轨迹规划接口
 
 ## 规划视图与取值
 
@@ -147,3 +147,16 @@ RS = (   M²βS,    MβB,    −MβA)
 - `fields[i]` 给出中心 `x,y`、方向 `sign`、场内起止 Y `entry,exit`、匀速段起止时刻 `start,end` 和此前转场耗时 `transfer`。`path` 为 `(P,3)` 的绝对时间、弧缝顶点全片 X、Y，含转场和稳定段。总时长包括转场、等待、缓冲和扫描。
 - `curves[i]` 为合成台面样条，`trajectory[i]` 为匀速段 `(N,5)`，依次为时间 ms、场内 Y mm、Z nm、X 和 Y 方向斜率 μrad。`commands[i]` 在方案 0～2 为 `None`，方案 3、4 为同时间节点的 `(N,46)` 动态增量。前 30 列按 M1、M2、M3、M4、M6 各 Tx、Ty、Tz、Rx、Ry、Rz 排列，后 16 列仅方案 4 启用。
 - `etc` 在方案 0、1 为 `None`。其余方案的 `etc.static` 为 30 项静态指令，已计入 `etc.wave`，形状 `(C,S,64)`。`etc.sensitivity` 形状为 `(C,S,64,46)`，用于把动态增量映射到波前。
+
+## 单场镜组时序
+
+```python
+from mirror_series import build_series, sample_at, save_csv
+
+# r 是扫描规划结果。场序从 0 开始，时间按整片扫描的绝对毫秒计。
+t, q = build_series(r, 0, 'total')
+mid = sample_at(t, q, (t[0] + t[-1]) / 2)
+save_csv('field001_total.csv', t, q, 'total')
+```
+
+`component` 取 `static`、`dynamic` 或 `total`。`build_series` 输出的两份数组独立于求解结果。`t` 为严格递增的 `(N,)` 时间数组，`q` 为完成单位换算的 `(N,46)` 指令。五面刚体镜的每组六列依次乘 100、100、50 nm 和 2、2、5 µrad，DM01–16 保留单位指令。无相应指令时补零。M5 是固定参考，不占导出列。`sample_at` 在相邻节点间线性插值，超出范围时取最近的端点。`save_csv` 使用带 BOM 的 UTF-8，首列为 `absolute_time_ms`，其余列名含通道、单位和所选分量。切换播放速度及显示倍率不改变 CSV 样本。原始 `commands` 仍是动态增量，静态修正已在 `etc.wave` 中，计算波前时需避免重复叠加。

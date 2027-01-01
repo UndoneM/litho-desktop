@@ -38,6 +38,7 @@ modules = (
     "window_chrome", "layout", "source", "nxe3400", "nxe_gallery", "zernike", "optics", "resist", "optimize", "process",
     "guided_tour", "tour_imaging", "tour_optimization", "tour_scan",
     "ui_terms", "slit_profile", "slit_profile_ui", "slit_map_ui", "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan", "scan_ui", "scan_track3d", "scan_nce3d",
+    "mirror_series", "mirror_curves", "mirror_scene", "mirror_playback",
     "objective_matrix", "objective_matrix_io", "objective_matrix_ui", "etc_optics",
     "exact_orders", "grid_orders", "order_modes_ui", "strict_plot", "order_axes", "diagonal_examples", "diagonal_ui", "pupil_orders", "all_orders_ui", "desktop_io", "replay_resist", "result_browser", "wafer_ui", "wafer_imaging", "wafer_inputs", "fidelity", "metrology_ui",
     "orders_ui", "optimization_ui", "gds_ui", "gds_window", "gds_worker", "gds_preview_ui",

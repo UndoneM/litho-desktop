@@ -1,10 +1,16 @@
-# 计算光刻工具 V1.95 · Windows
+# 计算光刻工具 V1.96 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V1.95 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V1.96 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
+
+**V1.96 新增分镜时序和三维联动。** 载入「示例配置/19 五镜动态指令回放.json」，打开「扫描曝光 → 轨迹规划与调焦调平」，点「计算扫描规划」。在「镜组指令」中把「指令总览」换成「三维联动」，再点「播放」。用「展开视图」可临时收起配置区。
+
+- 初始选择 Tz，可逐行比较 M1、M2、M3、M4、M6 的轴向指令。横轴对齐同一绝对时刻，每行纵轴独立定标。比较大小请读数值。单击镜号看单镜六轴，双击镜体看近景。需要更宽的曲线时选择「分镜时序」。
+- 左拖旋转，右拖或中键拖动平移，滚轮缩放。双击空白处恢复全景。拖动时间线或按上帧、下帧检查同一时刻。用「指令 CSV」保存当前场的全部通道。
+- ④⑤有动态指令。①②不调镜，③仅有静态基准。回放使用规划器输出。三维模型依据公开六镜设计估算，镜体运动可放大，曲线始终保留实际指令量纲。参看[模型手册](HANDBOOK.md#镜组指令怎样变成三维运动)。
 
 V1.95 的「单焦面曝光」固定一个焦面和一个剂量，仍可做多视场积分。结果区显示本次积分点数和非零权重点数。默认像方缝宽 2.5 mm，五点间距为 0.5 mm。可在「曝光成像」主面板直接编辑各积分点的相对光强。勾选「狭缝积分」，将「光强分布」设为「自定义」，再按 −Y 到 +Y 的顺序逐点输入。各值须非负且不能全为零，程序会自动归一化。「扫描曝光」的狭缝光强分布需在「轨迹规划与调焦调平 → 狭缝与 ETC」中单独设置。
 

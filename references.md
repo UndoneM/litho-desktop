@@ -1,4 +1,4 @@
-# 计算光刻工具 V1.95 参考资料
+# 计算光刻工具 V1.96 参考资料
 
 以下文献按三个主界面排列，供查阅物理背景和评价方法。计算步骤与符号见 [模型手册](HANDBOOK.md)，算法、阈值和默认参数以本地实现为准。
 
@@ -42,6 +42,13 @@
 14. ASML，NXE 3400B 产品资料。可对照其中的 300 mm 晶圆、26 × 33 mm 曝光场及 96 场产能条件。程序中两种 96 场和一种 87 场布局均为示例，实际场中心可另行导入。
 15. Shinano 等，2013，*Optimizing Movement Sequences for Step-and-Scan Lithography Equipment*，第 4.4 节。对应按转场时间选取最近邻的思路。程序另提供固定场序的扫描方向动态规划，未求解全局最短访问路线。
 16. ASML，US20030164702 与 US6486939B1。分别涉及相邻场换向和受速度、加速度、加加速度约束的运动。九次 Bézier 转场曲线、导数上界和候选时长序列均为本地估时方法。
+
+### 六镜三维回放
+
+- 北京理工大学，[CN114217512B](https://patents.google.com/patent/CN114217512B/zh)，[说明书 PDF](https://patentimages.storage.googleapis.com/22/47/a5/4e0b5797698e54/CN114217512B.pdf#page=9)，表 1、表 3、表 4，图 3、图 4。示例取 NA 0.33、四倍缩小。镜序、顶点间距和面形系数来自公开表格。入瞳匹配、主光线、通光包络与展示用镜心为估算。部分边缘样本超出面形归一化半径，脚本单独报告。这些数据仅用于几何示意，不能用其残余像差预测实机成像。
+- G. W. Forbes，[Optics Express 18 (2010)](https://doi.org/10.1364/OE.18.019700)，式 (2.6)–(2.7) 及附录 A。Q-bfs 的归一化约定另参看 [Advanced Optical Technologies，式 (29)](https://doi.org/10.1515/aot-2019-0011)。在源码根目录运行 `python tools/trace_mirror_reference.py --check` 可复算光路、检查逆向反射残差和加密采样前后的差值。`--literal` 供核对专利印刷公式的差异。脚本以从掩模到晶圆为 Z 正向，显示端使用 `(X, −Y−35, 738.6−Z)` mm，保持右手系并令晶圆位于下方。
+- M. Lowisch 等，ZEISS，[Optics for the NXE:3300](https://euvlsymposium.lbl.gov/pdf/2012/pres/M.%20Lowisch.pdf#page=13)，2012 年，第 13 页。用于对照折叠光路的示意布局，未从演示图推断量产设备的装配尺寸。
+
 ### 晶圆曝光
 
 17. ASML，EP1037117A2，图 20 及调平相关说明。结合条目 4 的 US6924884B2，可对照狭缝内平面拟合与曝光期间的离焦统计。桌面版采用弧形狭缝、曝光加权和整场样条平滑，不能据此推定实际控制器参数。
