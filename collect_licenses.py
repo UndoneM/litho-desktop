@@ -130,11 +130,14 @@ def main():
             copy(path, OUT / "resources" / rel)
 
     python_license = PREFIX / "LICENSE_PYTHON.txt"
+    if not python_license.is_file():
+        # The official CPython Windows distribution uses LICENSE.txt.
+        python_license = Path(sys.base_prefix) / "LICENSE.txt"
     if python_license.is_file():
         copy(python_license, OUT / "Python" / python_license.name)
         rows.add(("Python", sys.version.split()[0], "Python", 1))
     else:
-        warnings.add("未找到当前解释器的 LICENSE_PYTHON.txt。")
+        warnings.add("未找到当前解释器的许可文本。")
 
     # Match DLLs by installed file ownership, not by all packages in the base environment.
     dlls = {p.name.lower() for p in INTERNAL.glob("*.dll")}

@@ -1,8 +1,36 @@
 ﻿# -*- mode: python ; coding: utf-8 -*-
+import re
 from pathlib import Path
 
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo,
+)
+
 root = Path(SPECPATH)
-name = "计算光刻工具"
+installer = (root / "installer.iss").read_text(encoding="utf-8-sig")
+defines = dict(re.findall(r'^#define\s+(Product|Version)\s+"([^"]+)"', installer, re.MULTILINE))
+name = defines.get("Product")
+version = defines.get("Version", "")
+if not name or not re.fullmatch(r"[0-9]+\.[0-9]+", version):
+    raise SystemExit("installer.iss 缺少有效的 Product 或 Version 定义。")
+
+# 与安装程序的 VersionInfoVersion 一致，ProductVersion 字符串保留原始版本号。
+fixed_version = (*map(int, version.split(".")), 0, 0)
+version_info = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=fixed_version, prodvers=fixed_version),
+    kids=[
+        StringFileInfo([StringTable("080404B0", [
+            StringStruct("FileDescription", name),
+            StringStruct("FileVersion", f"{version}.0.0"),
+            StringStruct("InternalName", name),
+            StringStruct("OriginalFilename", f"{name}.exe"),
+            StringStruct("ProductName", name),
+            StringStruct("ProductVersion", version),
+        ])]),
+        VarFileInfo([VarStruct("Translation", [0x0804, 1200])]),
+    ],
+)
+
 resources = ("HANDBOOK.md", "references.md", "README.md", "AUDIT.md", "app.ico")
 
 # 也收集按需打开的编辑器和计算模块，避免缺失模块时仍生成看似成功的包。
@@ -45,6 +73,7 @@ exe = EXE(
     name=name,
     console=False,
     icon=str(root / "app.ico"),
+    version=version_info,
     upx=False,
 )
 coll = COLLECT(exe, a.binaries, a.datas, name=name, upx=False)
