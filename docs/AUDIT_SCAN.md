@@ -2,6 +2,8 @@
 
 > **V2.1 离焦注记**　第 1 节所述桌面端从等效离焦中减去 Z4 项的行为仅适用于当时版本。原网页光轴坐标、显示开关和 CSV 列仍按原文解释。 现行约定见[模型手册](HANDBOOK.md#从掩模到空间像)。靠近物镜为正，沿出射光轴的位移 ΔZ = −f，传播相位为 k f(1 − q) + kW，近轴等效离焦为 f_eff = f + 4√3 Z4/NA²。
 
+> **V2.22 时序注记**　桌面端的匀速稳定段默认改为 6 ms。本文实验 C、D 保留历史基准 5 ms，复现时显式设置 `wait=5`。中心单场在历史设置下从 5 ms 扫描到 84 ms，在新默认值下从 6 ms 扫描到 85 ms。多场转场距离也随稳定时间改变，需重新规划总时长。
+
 本文保留 V1.4–V1.5 的原始审查基线。V1.6 已增加四种 ETC、散点直接插值和双网格，更新结果见 [当前实测](AUDIT.md) 与 [轨迹规划](SCAN_API.md)。
 
 本报告比较扫描轨迹、狭缝积分、曝光轨迹补偿（ETC）和晶圆地图。**撤回初审中“网页将晶圆高度符号写反”的判断。** 两端按同一物理位置换算后，零像差算例的离焦一致。后续复核确认了网页动态 ETC 的轨迹不一致，以及两种 CSV 导出使用不同符号约定的问题。
@@ -130,7 +132,7 @@ $$
 
 **坐标与点序。** 每场 13 列 × 19 行，列从 −12 到 +12 mm，行从 −Y 到 +Y。96 A 共 23712 格，片外 3440 格。网页另排任务次序，桌面按场、行、列展平。跨端按场中心与晶圆 X/Y 匹配。桌面 `Map.render_data` 翻转图像行，`mousePressEvent` 反转屏幕 Y。面形矩阵的首行对应 +Y。网页 `stage93` 的名义实体台位置取 −X、−Y 和 −M·局部 Y，与弧缝在晶圆上的路径方向相反。
 
-**时序与积分。** 网页 `start` 是稳定段起点，桌面 `Field.start` 是匀速起点。单场分别为 0 和 5 ms，结束均为 84 ms。固定点曝光时刻可按下式复算，长度单位为 mm，速度为 mm/s。
+**时序与积分。** 网页 `start` 是稳定段起点，桌面 `Field.start` 是匀速扫描起点。单场分别为 0 和 5 ms，结束均为 84 ms。固定点曝光时刻可按下式复算，长度单位为 mm，速度为 mm/s。
 
 ```text
 slit_y = sag × (local_x / 13)² + pos × slit / 2
@@ -258,11 +260,11 @@ def exposure(c):
     return scan.run(c, grid="exposure")
 
 for e in ['96', 'shift', '87']:
-    r = exposure(dict(scan12c=dict(extent=e)))
+    r = exposure(dict(scan12c=dict(extent=e, wait=5)))
     print(np.sqrt(np.nanmean(r['ma']**2)), np.sqrt(np.nanmean(r['msd']**2)))
     print(e, r['total'], r['valid'].sum(), sum(f.sign < 0 for f in r['fields']))
 
-r = exposure(dict(scan12c=dict(extent='single')))
+r = exposure(dict(scan12c=dict(extent='single', wait=5)))
 print(r['ma'][0, 9, 6], r['msd'][0, 9, 6], r['time'][0, 9, 6])
 
 c = dict(n=128, pattern='H', source='point', focus=10,
@@ -283,7 +285,7 @@ xyz = '\n'.join(f'{x},{y},{100 if x == y == 0 else 0}' for x in axis for y in ax
 q = dict(surface='xyz', xyz_method='fit', degree=2, xyz=xyz)
 print(scan.surface(scan.options(dict(scan12c=q)))(0, 0))
 
-q = dict(extent='custom', centers=[[0, 0], [26, 0]], route='alternate',
+q = dict(extent='custom', centers=[[0, 0], [26, 0]], route='alternate', wait=5,
          samples=2, sub=3, profile='custom', weights='1,3')
 r = exposure(dict(scan12c=q))
 print(r['weights'], np.diff(r['time'][:, 9, 6]))

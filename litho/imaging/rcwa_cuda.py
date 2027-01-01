@@ -1,6 +1,6 @@
 """RCWA 复双精度稠密矩阵运算。首次调用 get_backend 时加载本机 CUDA 12。"""
 import atexit
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes as ct
 import os
 import sys
@@ -14,6 +14,7 @@ from . import compute_backend
 _DLLS = ("cudart64_12.dll", "cublas64_12.dll", "cusolver64_11.dll")
 _lock = RLock()
 _backend = None
+_streams = {}
 
 
 def _bind(lib, name, *args):
@@ -57,9 +58,13 @@ class _Cuda:
     name = "CUDA 0 (cuBLAS + cuSOLVER, complex128)"
 
     def __init__(self, folder, resources):
+        self._guard = RLock()
+        self._closed = False
+        self._fault = ""
         # CUDA 库在首次运算时还可能延迟加载依赖项。
         resources.enter_context(os.add_dll_directory(str(folder)))
         rt, blas, solver = (ct.WinDLL(str(folder / dll)) for dll in _DLLS)
+        self._libs = rt, blas, solver
         p, i, size = ct.c_void_p, ct.c_int, ct.c_size_t
         self._select = _bind(rt, "cudaSetDevice", i)
         self._malloc = _bind(rt, "cudaMalloc", ct.POINTER(p), size)
@@ -91,6 +96,27 @@ class _Cuda:
         stack.callback(self._free, ptr)
         return ptr
 
+    @contextmanager
+    def _operation(self):
+        with self._guard, ExitStack() as stack:
+            if self._closed:
+                raise RuntimeError("RCWA CUDA 后端已关闭")
+            if self._fault:
+                raise RuntimeError(f"RCWA CUDA 流同步失败，已停用该流，请重新启动软件。{self._fault}")
+            self._select(0)
+            yield stack
+
+    def close(self):
+        # 等待在途操作完成，在锁内销毁整个资源栈。已持有旧引用的线程也须检查 _closed。
+        with self._guard:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._select(0)
+            finally:
+                self._resources.close()
+
     def _upload(self, stack, x):
         ptr = self._alloc(stack, x.nbytes)
         self._copy(ptr, x.ctypes.data, x.nbytes, 1)  # HostToDevice
@@ -114,8 +140,7 @@ class _Cuda:
             out.fill(0)
             return out
         ta, tb = int(not a.flags.f_contiguous), int(not b.flags.f_contiguous)
-        with _lock, ExitStack() as stack:
-            self._select(0)  # CUDA 当前设备由各工作线程独立选择。
+        with self._operation() as stack:
             da, db = self._upload(stack, a), self._upload(stack, b)
             dc = self._alloc(stack, out.nbytes)
             self._zgemm(self._blas, ta, tb, m, n, k, self._one, da, k if ta else m,
@@ -140,8 +165,7 @@ class _Cuda:
         if not out.size:
             return out
         nrhs = 1 if b.ndim == 1 else b.shape[1]
-        with _lock, ExitStack() as stack:
-            self._select(0)
+        with self._operation() as stack:
             da = self._upload(stack, a)
             count = ct.c_int()
             self._work_size(self._solver, n, n, da, n, ct.byref(count))
@@ -166,12 +190,116 @@ class _Cuda:
             raise RuntimeError("RCWA CUDA 自检失败")
 
 
+class _StreamCuda(_Cuda):
+    """每个工作槽有独立流、cuBLAS / cuSOLVER 句柄和可复用的传输空间。"""
+
+    def __init__(self, folder, resources):
+        super().__init__(folder, resources)
+        rt, blas, solver = self._libs
+        p, i, size = ct.c_void_p, ct.c_int, ct.c_size_t
+        self._stream = p()
+        destroy = _bind(rt, "cudaStreamDestroy", p)
+        self._sync = _bind(rt, "cudaStreamSynchronize", p)
+        self._async = _bind(rt, "cudaMemcpyAsync", p, p, size, i, p)
+        self._host_alloc = _bind(rt, "cudaMallocHost", ct.POINTER(p), size)
+        self._host_free = _bind(rt, "cudaFreeHost", p)
+        _bind(rt, "cudaStreamCreateWithFlags", ct.POINTER(p), ct.c_uint)(
+            ct.byref(self._stream), 1)  # cudaStreamNonBlocking
+        resources.callback(destroy, self._stream)
+        _bind(blas, "cublasSetStream_v2", p, p)(self._blas, self._stream)
+        _bind(solver, "cusolverDnSetStream", p, p)(self._solver, self._stream)
+        self._buffers = {}
+        self._deferred = ExitStack()
+        self._pending = False
+        resources.callback(self._release)
+        self._copy = self._stream_copy
+
+    def _release(self):
+        with self._guard:
+            try:
+                self._sync(self._stream)
+            except (RuntimeError, OSError, ct.ArgumentError):
+                # 已在关闭或回滚初始化。仍无法确认完成时，不能释放在途的页锁定地址。
+                return
+            with ExitStack() as cleanup:
+                cleanup.callback(self._deferred.close)
+                for (host, _), (ptr, _) in self._buffers.items():
+                    cleanup.callback(self._host_free if host else self._free, ptr)
+                self._buffers.clear()
+
+    @contextmanager
+    def _operation(self):
+        with super()._operation() as stack:
+            self._stack = stack
+            self._next = [0, 0]
+            try:
+                yield stack
+            finally:
+                # 出错时也须等本流结束，随后才可释放临时空间或在下一轮覆写。
+                try:
+                    if self._pending:
+                        self._finish()
+                finally:
+                    if self._fault:
+                        self._deferred = stack.pop_all()
+                    self._stack = None
+
+    def _finish(self):
+        try:
+            self._sync(self._stream)
+        except (RuntimeError, OSError, ct.ArgumentError) as exc:
+            # 同步失败后不能确定该流是否仍在访问旧缓冲区，后续禁止复用。
+            self._fault = str(exc) or type(exc).__name__
+            raise
+        finally:
+            self._pending = False
+
+    def _buffer(self, host, nbytes):
+        # 按本次运算的申请顺序复用。固定上限避免大掩模长期占用页锁定内存。
+        key = host, self._next[host]
+        self._next[host] += 1
+        old, capacity = self._buffers.get(key, (None, 0))
+        if nbytes <= capacity and old is not None:
+            return old
+        malloc, free = (self._host_alloc, self._host_free) if host else (self._malloc, self._free)
+        limit = (96 if host else 192) << 20
+        reserved = sum(n for (kind, _), (_, n) in self._buffers.items() if kind == host)
+        if old is not None:
+            free(old)
+            del self._buffers[key]
+        ptr = ct.c_void_p()
+        malloc(ct.byref(ptr), nbytes)
+        if reserved - capacity + nbytes <= limit:
+            self._buffers[key] = ptr, nbytes
+        else:
+            self._stack.callback(free, ptr)
+        return ptr
+
+    def _alloc(self, stack, nbytes):
+        return self._buffer(False, nbytes)
+
+    def _stream_copy(self, dest, src, nbytes, direction):
+        # 所有主机数组都先经独立页锁定区。流内顺序保证计算不会先于上传。
+        host = self._buffer(True, nbytes)
+        self._pending = True
+        if direction == 1:
+            ct.memmove(host, src, nbytes)
+            self._async(dest, host, nbytes, 1, self._stream)
+        else:
+            self._async(host, src, nbytes, 2, self._stream)
+            self._finish()
+            ct.memmove(dest, host, nbytes)
+
+
 def get_backend():
-    """共享经实际运算自检的 GPU 后端，失败时抛出 RuntimeError。"""
+    """只串行化首次创建。求值和同步只占用当前照明点使用的句柄。"""
+    from .source_pool import gpu_lane
     global _backend
+    lane = gpu_lane()
     with _lock:
-        if _backend is not None:
-            return _backend
+        cached = _streams.get(lane) if lane else _backend
+        if cached is not None:
+            return cached
         if sys.platform != "win32" or ct.sizeof(ct.c_void_p) != 8:
             raise RuntimeError("RCWA CUDA 需要 64 位 Windows")
         errors = []
@@ -180,10 +308,13 @@ def get_backend():
                 continue
             try:
                 with ExitStack() as stack:
-                    gpu = _Cuda(folder, stack)
+                    gpu = (_StreamCuda if lane else _Cuda)(folder, stack)
                     gpu._probe()
                     gpu._resources = stack.pop_all()
-                _backend = gpu
+                if lane:
+                    _streams[lane] = gpu
+                else:
+                    _backend = gpu
                 return gpu
             except (OSError, AttributeError, RuntimeError) as exc:
                 errors.append(f"{folder}：{exc}")
@@ -194,10 +325,9 @@ def get_backend():
 @atexit.register
 def _shutdown():
     global _backend
-    with _lock:
-        if _backend is not None:
-            gpu, _backend = _backend, None
-            try:
-                gpu._select(0)
-            finally:
-                gpu._resources.close()
+    with _lock, ExitStack() as cleanup:
+        for gpu in [*_streams.values(), _backend]:
+            if gpu is not None:
+                cleanup.callback(gpu.close)
+        _streams.clear()
+        _backend = None

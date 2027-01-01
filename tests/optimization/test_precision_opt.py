@@ -22,7 +22,7 @@ class PrecisionOpt(unittest.TestCase):
                       source="custom", source_points=[[-.45, 0, 1], [.1, .1, 0], [.35, .18, 2]],
                       source_jones=[[[1., 0], [0., 0]], [[0., 0], [1., 0]]],
                       polarization="unpolarized", jones_on=True, tmm_on=False,
-                      em_on=True, rcwa_order=2, opt_verify_top_k=2)
+                      em_on=True, rcwa_order=2, rcwa_adaptive=False, opt_verify_top_k=2)
         self.log = []
 
     def solve(self, c, mask=None):

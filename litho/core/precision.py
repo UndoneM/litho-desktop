@@ -1,7 +1,7 @@
-"""V2.2 opt-in physics presets. Explicit switches are the source of truth.
+"""Opt-in physics presets. Explicit switches are the source of truth.
 
 The mode is the last preset chosen, not an instruction to overwrite edits at run
-time. Missing switches reproduce the previous desktop engine and CPU numerics.
+time. Only selecting high precision explicitly resets the RCWA order policy.
 """
 from copy import deepcopy
 from math import isfinite
@@ -10,13 +10,14 @@ import numpy as np
 
 LABELS = {"fast": "快速", "engineering": "工程", "high": "高精度"}
 MAX_ORDER = 20
+RCWA_PRESET = dict(rcwa_order=10, rcwa_adaptive=True)
 RCWA_METHODS = {"full": "全域", "tiles": "重叠分区近似", "hybrid": "混合近似"}
 
 
 def defaults():
     return dict(precision_mode="engineering", compute_backend="cpu",
-                em_on=False, rcwa_order=3, absorber_n=.95, absorber_k=.03,
-                rcwa_method="full", rcwa_adaptive=False, rcwa_tol=.01,
+                em_on=False, **RCWA_PRESET, absorber_n=.95, absorber_k=.03,
+                rcwa_method="full", rcwa_tol=.01,
                 rcwa_workers=0, rcwa_eig="auto", dynamic_coating=False,
                 edge_roughness_on=False, edge_rms_nm=1., edge_corr_nm=10., edge_seed=42,
                 defect_on=False, defect_x_nm=0., defect_y_nm=0., defect_radius_nm=12.,
@@ -40,8 +41,17 @@ def _switches(mode):
                 tmm_on=mode != "fast", mask3d_on=not high)
 
 
+def legacy_rcwa_defaults(c):
+    """旧电磁配置可能只保存截断阶数，缺项沿用原求解器默认值。"""
+    if c.get("em_on") is True or "rcwa_order" in c or "rcwa_adaptive" in c:
+        return dict(rcwa_order=3, rcwa_adaptive=False)
+    return {}
+
+
 def preset(c, mode):
-    out = {**defaults(), **deepcopy(c), **_switches(mode)}
+    out = {**defaults(), **legacy_rcwa_defaults(c), **deepcopy(c), **_switches(mode)}
+    if mode == "high":
+        out.update(RCWA_PRESET)
     pol = c.get("polarization", "unpolarized")
     out["polarization"] = ("scalar" if mode == "fast" else
                            "unpolarized" if pol == "scalar" else pol)
@@ -62,7 +72,7 @@ def benchmark(c=None):
     d.update(size=96., n=128, pattern="V", cd=32., gap=64., count=1, target="V",
              length=96., dose=65., source="point", source_count=1, scan_count=1,
              rounds=1, smo_mode="locked", smo_expand=False, opt_verify_top_k=3,
-             focus_span=120., focus_steps=17, rcwa_order=5,
+             focus_span=120., focus_steps=17, rcwa_order=5, rcwa_adaptive=False,
              scan12c={"extent": "single"})
     if c:
         d["compute_backend"] = c.get("compute_backend", "cpu")

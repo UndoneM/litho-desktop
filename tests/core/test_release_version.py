@@ -15,7 +15,7 @@ class ReleaseVersion(unittest.TestCase):
         fields = dict(re.findall(r'^#define (Product|Version) "([^"]+)"', installer, re.M))
         version = fields["Version"]
         product = fields["Product"]
-        self.assertEqual(version, "2.21")
+        self.assertEqual(version, "2.22")
         self.assertEqual(product, "计算光刻研究工具")
         self.assertIn("AppVersion={#Version}", installer.splitlines())
         self.assertIn("VersionInfoVersion={#Version}.0.0", installer.splitlines())
@@ -43,6 +43,21 @@ class ReleaseVersion(unittest.TestCase):
                 self.assertIn(f"tmp/{tag}/{folder}", script)
                 self.assertEqual(set(re.findall(r"(?:tmp/|dist-)(v[0-9]+)", script)), {tag})
 
+    def test_window_titles(self):
+        title = f"{release.APP.name} V2.22"
+        main = (release.ROOT / "main.py").read_text("utf-8")
+        self.assertEqual(main.count(f"setWindowTitle('{title}"), 2)
+        cad = (release.ROOT / "litho/cad/reticle_cad.py").read_text("utf-8")
+        self.assertIn(f'TITLE = "{title}  ·  GDS 整版 CAD"', cad)
+
+    def test_old_version_markers(self):
+        for version in ("V1.96", "V2.0", "V2.1", "V2.2", "V2.21", "v2.21"):
+            with self.subTest(version=version):
+                self.assertIsNotNone(release.OLD_VERSION.search(f"{release.APP.name} {version} · Windows"))
+        for version in ("V2.22", "V2.210", "V2.21.1", "V2.21a", "XV2.21"):
+            with self.subTest(version=version):
+                self.assertIsNone(release.OLD_VERSION.search(version))
+
     def test_distribution_names(self):
         root = release.ROOT
         installer = (root / "installer.iss").read_text("utf-8-sig").splitlines()
@@ -57,7 +72,7 @@ class ReleaseVersion(unittest.TestCase):
                 script = (root / name).read_text("utf-8-sig").replace("\\", "/")
                 self.assertIn((release.APP / exe).relative_to(root).as_posix(), script)
                 if name == "build-installer.ps1":
-                    self.assertIn("ProductVersion).TrimEnd(' ') -cne '2.21'", script)
+                    self.assertIn("ProductVersion).TrimEnd(' ') -cne '2.22'", script)
                     self.assertIn(f"../{release.OUTPUT.name}/{setup}", script)
         for name in ("signing/stage.ps1", "signing/accept-signed.ps1"):
             with self.subTest(file=name):
@@ -71,7 +86,7 @@ class ReleaseVersion(unittest.TestCase):
         spec = (release.ROOT / "LithoDesktop.spec").read_text("utf-8")
         main = (release.ROOT / "main.py").read_text("utf-8")
         self.assertIn("('使用说明','README.md')", main)
-        self.assertIn("('V2.21 研究功能','docs/RESEARCH_22.md')", main)
+        self.assertIn("('V2.22 研究功能','docs/RESEARCH_22.md')", main)
         for name in ("README.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md", "docs/RESEARCH_22.md"):
             self.assertIn(name, release.HELP)
             self.assertIn(name, spec)
@@ -80,11 +95,27 @@ class ReleaseVersion(unittest.TestCase):
                 (src, release.APP / name), (src, release.APP / "_internal" / name),
             })
 
+    def test_example_orders(self):
+        samples = {dest.stem: json.loads(text) for dest, text in release.examples()}
+        expected = {
+            "20 V2.22 快速标量": (10, True),
+            "21 V2.22 工程矢量": (10, True),
+            "22 V2.22 高精度小窗口": (5, False),
+            "23 V2.22 RCWA 全域自适应": (10, True),
+            "24 V2.22 RCWA 重叠分区": (2, False),
+            "25 V2.22 RCWA 混合": (2, False),
+        }
+        self.assertLessEqual(expected.keys(), samples.keys())
+        for name, c in samples.items():
+            with self.subTest(name=name):
+                self.assertEqual((c["rcwa_order"], c["rcwa_adaptive"]),
+                                 expected.get(name, (10, True)))
+
     def test_rcwa_examples(self):
         from main import calculate
 
         samples = [json.loads(text) for dest, text in release.examples()
-                   if "V2.21 RCWA" in dest.stem]
+                   if "V2.22 RCWA" in dest.stem]
         self.assertCountEqual([c["rcwa_method"] for c in samples], ["full", "tiles", "hybrid"])
         for c in samples:
             with self.subTest(method=c["rcwa_method"]):

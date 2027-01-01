@@ -11,7 +11,8 @@ from litho.imaging.multilayer import reflection
 
 class RCWA(unittest.TestCase):
     def setUp(self):
-        self.c = dict(size=64., angle=6., mask_axis="x", na=.33, mag=4., wavelength=13.5)
+        self.c = dict(size=64., angle=6., mask_axis="x", na=.33, mag=4., wavelength=13.5,
+                      rcwa_order=3, rcwa_adaptive=False)
         self.source = (.4, -.2)
         y, x = np.mgrid[:128, :128]
         self.mask = ((x-39)**2 + (y-71)**2 < 30**2) | ((x > 90) & (y < 60))

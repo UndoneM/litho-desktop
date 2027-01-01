@@ -13,7 +13,7 @@ class SourcePoolTests(unittest.TestCase):
     def setUp(self):
         compute_backend.clear_response_cache()
         self.addCleanup(compute_backend.clear_response_cache)
-        self.c = dict(n=48, size=48., em_on=True, rcwa_order=2, rcwa_workers=2,
+        self.c = dict(n=48, size=48., em_on=True, rcwa_order=2, rcwa_adaptive=False, rcwa_workers=2,
                       rcwa_eig="cpu", compute_backend="cpu", ml_pairs=4,
                       scan_on=False, source="custom",
                       source_points=[[-.4, .1, 1], [.1, .2, 2], [.3, -.4, 1], [0, 0, 3]])
@@ -130,6 +130,8 @@ class SourcePoolTests(unittest.TestCase):
             return source_pool.worker_count(dict(self.c, **options), self.mask, beams)
 
         self.assertEqual(workers(rcwa_workers=16), 16)
+        self.assertEqual(workers(rcwa_workers=16, compute_backend="gpu"), 4)
+        self.assertEqual(workers(rcwa_workers=1, compute_backend="gpu"), 1)
         self.assertEqual(workers(rcwa_workers=16, rcwa_order=20), 1)
         self.assertEqual(workers(rcwa_workers=0, rcwa_order=2), 1)
         with patch.object(source_pool.os, "process_cpu_count", return_value=8, create=True):

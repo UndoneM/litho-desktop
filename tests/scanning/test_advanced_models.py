@@ -148,8 +148,8 @@ class ScanExposure(unittest.TestCase):
             coeff.append(wave+jac @ (delta*STROKES))
 
         options = [{}, dict(jones_on=True, source_jones=[[[.2, 0], [.3, .1]]]),
-                   dict(tmm_on=True), dict(em_on=True, rcwa_order=2, ml_pairs=4),
-                   dict(em_on=True, jones_on=True, tmm_on=True, rcwa_order=2,
+                   dict(tmm_on=True), dict(em_on=True, rcwa_order=2, rcwa_adaptive=False, ml_pairs=4),
+                   dict(em_on=True, jones_on=True, tmm_on=True, rcwa_order=2, rcwa_adaptive=False,
                         source_jones=[[[1., 0.], [.2, .4]]], ml_pairs=4),
                    dict(compute_backend="auto")]
         if compute_backend.backend_status(dict(compute_backend="gpu"))["available"]:
@@ -176,7 +176,7 @@ class ScanExposure(unittest.TestCase):
         for scheme in ("0", "3"):
             c = dict(self.c, trace_on=False, aberration_on=True, coeff=.25*np.eye(64)[3],
                      source="custom", source_points=[[0., 0., 1.], [.4, 0., 2.]],
-                     em_on=True, rcwa_order=2, ml_pairs=4,
+                     em_on=True, rcwa_order=2, rcwa_adaptive=False, ml_pairs=4,
                      scan12c=dict(self.c["scan12c"], scheme=scheme, samples=3))
             with self.subTest(scheme=scheme), patch.object(etc_optics, "_static",
                                                           wraps=etc_optics._static) as fit:
@@ -193,7 +193,8 @@ class ScanExposure(unittest.TestCase):
     def test_rcwa_manual_limit_and_adaptive_early_stop(self):
         # 贯穿周期的线条只激励一维衍射级次，适合实测 20 阶上限。
         c = dict(self.c, trace_on=False, size=96., n=128, length=96., cd=28., ml_pairs=4,
-                 image_etc_on=True, image_etc_steps=3, em_on=True, rcwa_order=20, rcwa_tol=.2,
+                 image_etc_on=True, image_etc_steps=3, em_on=True,
+                 rcwa_order=20, rcwa_adaptive=False, rcwa_tol=.2,
                  scan12c=dict(self.c["scan12c"], scheme="2"))
         mask = layout.raster(c)
         self.assertTrue(np.all(mask == mask[:1]))

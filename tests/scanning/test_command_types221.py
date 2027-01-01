@@ -26,9 +26,9 @@ class CommandTypes(unittest.TestCase):
                 labels = stage_sampling.command_types(plan, i, "transfer", t+prev.end)
                 np.testing.assert_array_equal(labels, expected)
                 self.assertEqual(set(labels), {1, 2})
-                for phase in ("scan", "settle"):
+                for phase, code in (("scan", 0), ("settle", 3)):
                     np.testing.assert_array_equal(
-                        stage_sampling.command_types(plan, i, phase, t), 0)
+                        stage_sampling.command_types(plan, i, phase, t), code)
 
     def test_symmetric_turn_at_exact_midpoint(self):
         # 前一场 +Y 到达出口，下一场反向进入同高的入口。中点换向归加速。
@@ -52,10 +52,11 @@ class CommandTypes(unittest.TestCase):
                     self.assertEqual(data.fieldnames[-1], "类型")
                     rows = list(data)
                 self.assertEqual(len(rows), count)
-                self.assertEqual(set(d["类型"] for d in rows), {"0", "1", "2"})
+                self.assertEqual(set(d["类型"] for d in rows), {"0", "1", "2", "3"})
                 for d in rows:
                     self.assertEqual(int(d["frequency_hz"]), hz or 12000)
-                    self.assertEqual(d["类型"] == "0", d["phase"] != "transfer")
+                    self.assertEqual(d["类型"] == "0", d["phase"] == "scan")
+                    self.assertEqual(d["类型"] == "3", d["phase"] == "settle")
                 return rows
             low, high = load(None), load(24000)
             for a, b in zip(low, high[::2], strict=True):

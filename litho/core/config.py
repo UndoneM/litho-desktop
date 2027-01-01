@@ -67,7 +67,7 @@ def snapshot(c):
 def validate(c):
     import math
     if not isinstance(c,dict):raise ValueError('配置应为 JSON 对象')
-    out={**defaults(),**snapshot(c)}
+    out={**defaults(),**precision.legacy_rcwa_defaults(c),**snapshot(c)}
     if "smo_mode" not in c and "smo_expand" in c:
         out["smo_mode"]="legacy" if c["smo_expand"] else "locked"
         if "epe_limit" not in c:out["epe_limit"]=0.

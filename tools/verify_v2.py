@@ -406,7 +406,7 @@ def mask_coating():
     rcwa = module("imaging.rcwa")
     mask = np.zeros((16, 16))
     mask[1:9, 4:11] = 1
-    c = dict(BASE, rcwa_order=2, mask_height=23., em_on=True, tmm_on=True)
+    c = dict(BASE, rcwa_order=2, rcwa_adaptive=False, mask_height=23., em_on=True, tmm_on=True)
     explicit = dict(c, ml_layers=[[.999, .00182, 4.17], [.923, .00622, 2.78]]*40)
     ref = rcwa.solve(explicit, mask, .31, -.42)
     return {str(tuned): error(rcwa.solve(dict(c, tuned_coatings=tuned), mask, .31, -.42),
@@ -441,7 +441,7 @@ def jones_image():
                 image=error(engine.image(), np.einsum("i,ijk->jk", weights, parts)))
 
 
-EM = dict(BASE, em_on=True, rcwa_order=2, mask_height=23., absorber_n=.95,
+EM = dict(BASE, em_on=True, rcwa_order=2, rcwa_adaptive=False, mask_height=23., absorber_n=.95,
           absorber_k=.03, ml_layers=[[.92, .015, 5.7]], ml_substrate=[1.47, .01])
 
 
@@ -892,6 +892,8 @@ def high_test(mode):
                     poly="0,0,15\n1,0,200\n2,0,600\n1,1,800", samples=1, focus_step=0.)
     c = p.preset(dict(EM, compute_backend=mode, polarization="y", ml_layers=[], mirror_pose=pose.tolist(),
                       dose=16., scan12c=settings), "high")
+    # 独立 TE 光栅参考与曝光计算使用相同的固定截断阶数。
+    c.update(rcwa_order=EM["rcwa_order"], rcwa_adaptive=False)
     e = scan.run(c, grid="exposure")
     info = e["image_etc"]
     require(info["changed_fields"] == 1, "未采用成像解")

@@ -2,9 +2,9 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from itertools import islice
+from itertools import count, islice
 import os
-from threading import Event
+from threading import Event, local
 
 import numpy as np
 
@@ -12,6 +12,18 @@ from . import rcwa
 
 # 每次成像并行工作区的估算上限，至少允许原有串行解。缓存仍使用原有预算。
 _WORK_BYTES = 1 << 30
+MAX_GPU_LANES = 4
+_worker = local()
+
+
+def gpu_lane():
+    """0 为串行调用。多源线程在一次计算中固定使用同一组独立 CUDA 句柄。"""
+    return getattr(_worker, "lane", 0)
+
+
+def _init_worker(numbers):
+    # 只在专用线程池内设置。不同计算可能复用同一编号，后端在对应流内互斥。
+    _worker.lane = next(numbers) % MAX_GPU_LANES + 1
 
 
 def _workspace(c, n, beams):
@@ -37,9 +49,10 @@ def worker_count(c, mask, beams):
     requested = c.get("rcwa_workers", 0)
     if len(beams) < 2 or requested == 1:
         return 1
+    gpu = c.get("compute_backend", "cpu") in ("gpu", "auto")
     if not requested:
         # 一维图形会消去不变轴。小规模求解以 Python 调度和膜系计算为主。
-        if c.get("rcwa_order", 3) < 5 or c.get("rcwa_eig") == "gpu":
+        if c.get("rcwa_order", 3) < 5 and c.get("compute_backend") != "gpu":
             return 1
         # 分行判断，避免只为调度就创建 n×n 临时布尔图。
         rows = max(1, (1 << 20)//len(mask))
@@ -54,6 +67,10 @@ def worker_count(c, mask, beams):
             return 1
         cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
         requested = min(8, cpus)
+        if gpu and c.get("rcwa_eig") == "gpu":
+            requested = min(requested, 2)
+    if gpu:
+        requested = min(requested, MAX_GPU_LANES)
     limit = _WORK_BYTES // _workspace(c, len(mask), beams)
     return max(1, min(int(requested), len(beams), limit))
 
@@ -71,7 +88,8 @@ def prefetch(indices, workers, solve, cancel):
     pending = deque()
     # 与 rcwa.solve 共享引用计数，避免不同线程分别恢复进程级 OpenBLAS 设置。
     with rcwa._single_thread(), ThreadPoolExecutor(
-            max_workers=len(first), thread_name_prefix="rcwa-source") as pool:
+            max_workers=len(first), thread_name_prefix="rcwa-source",
+            initializer=_init_worker, initargs=(count(),)) as pool:
         def submit(index):
             pending.append((index, pool.submit(solve, index, stopped.is_set)))
 

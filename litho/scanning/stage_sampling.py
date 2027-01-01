@@ -43,14 +43,14 @@ def sample_count(result, hz=None):
 
 
 def command_types(result, i, phase, time_ms):
-    """按晶圆台扫描轴 |vY| 标注。0 匀速，1 减速缓冲，2 加速转场。
+    """0 匀速扫描，1 减速缓冲，2 加速转场，3 匀速稳定。转场按 WS |vY| 分类。
 
     直接求九次转场的导数，避免稀疏采样漏过换向或反扫时颠倒加减速。
     换向、极值归右侧区间。保留旧版节点表的转场末点时取左极限。
     """
     times = np.asarray(time_ms, dtype=float)
     if phase in ("scan", "settle"):
-        return np.zeros(times.shape, dtype=np.int8)
+        return np.full(times.shape, 3 if phase == "settle" else 0, dtype=np.int8)
     if phase != "transfer" or i < 1:
         raise ValueError("无效的转场或扫描阶段")
     prev, field = result["fields"][i-1:i+1]

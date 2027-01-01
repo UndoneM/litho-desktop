@@ -18,7 +18,7 @@ def _spectrum(field, h):
 class RCWATiles(unittest.TestCase):
     def setUp(self):
         self.c = dict(rcwa_method="tiles", size=120., rcwa_tile_nm=60., rcwa_overlap=.25,
-                      n=24, rcwa_order=2, compute_backend="cpu")
+                      n=24, rcwa_order=2, rcwa_adaptive=False, compute_backend="cpu")
         self.source = (.37, -.2)
         self.mask = np.random.default_rng(21).integers(2, size=(24, 24), dtype=np.uint8)
 

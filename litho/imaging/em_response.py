@@ -3,6 +3,7 @@ from hashlib import blake2b
 from copy import deepcopy
 from collections import OrderedDict
 import json
+from threading import Lock
 
 import numpy as np
 
@@ -157,6 +158,9 @@ class Electromagnetic:
         self.reports = {}
         self.on_source = None
         self.workers = 1
+        # 只统计本引擎真正执行的求解。不能把缓存内的历史 GPU 标签作为本次使用证据。
+        self._execution_lock = Lock()
+        self._executed = {}
         if c.get("jones_on", True) and c.get("source_jones") is not None:
             states = c["source_jones"]
             self.per_source = len(states) > 0
@@ -202,12 +206,29 @@ class Electromagnetic:
 
         def compute():
             m, info = _solve(self.c, self.mask, sx, sy, cancel)
+            from .source_pool import gpu_lane
+            gpu = any(part.startswith("GPU 矩阵乘") for part in info["backend"].split(" / "))
+            with self._execution_lock:
+                self._executed[int(index)] = gpu_lane() if gpu else None
             # 谱与诊断一起缓存，命中时保留真实阶数和未收敛警告。
             raw = json.dumps(info, ensure_ascii=False, allow_nan=False,
                              default=lambda v: v.tolist()).encode("utf8")
             return m, np.frombuffer(raw, dtype=np.uint8)
 
         return cached_response(key, compute, cancel=cancel)
+
+    def execution_summary(self):
+        """本次新求解的照明点和使用过的 CUDA 流数。流数不等于设备同时执行的内核数。"""
+        with self._execution_lock:
+            slots = tuple(self._executed[i] for i in self.reports if i in self._executed)
+        lanes = [value for value in slots if value is not None]
+        solved = len(slots)
+        text = f"RCWA 本次新求解 {solved} 个源 · 复用响应 {len(self.reports)-solved} 个源"
+        if lanes:
+            streams = len(set(lanes) - {0})
+            mode = f"使用 {streams} 条独立 CUDA 流" if streams else "CUDA 串行"
+            text += f" · {len(lanes)} 个源使用 GPU 矩阵运算 · {mode}"
+        return text
 
     def vectors(self, index, x, y, z, i, j, *, take=None, slit_pos=None):
         mask_jones = None

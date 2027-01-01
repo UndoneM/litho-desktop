@@ -37,6 +37,10 @@ class PrecisionUiTests(unittest.TestCase):
         self.addCleanup(dialog.deleteLater)
         self.assertEqual(dialog.windowTitle(), "计算光刻研究工具 · 高级模型设置")
         self.assertEqual(dialog.config(), {**legacy, **precision.defaults()})
+        self.assertEqual(dialog.controls["rcwa_order"].value(), 10)
+        self.assertTrue(dialog.controls["rcwa_adaptive"].isChecked())
+        self.assertTrue(dialog.controls["rcwa_tol"].isEnabled())
+        self.assertEqual(dialog.controls["compute_backend"].currentData(), "cpu")
         self.assertEqual(dialog.controls["rcwa_workers"].value(), 0)
         self.assertEqual(dialog.controls["rcwa_eig"].currentData(), "auto")
         self.assertEqual(dialog.controls["polarization"].currentData(), legacy["polarization"])
@@ -130,8 +134,7 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertEqual(out["source_jones"], [[[0, 0], [1, 0]]])
 
     def test_rcwa_coverage_budget_and_limits(self):
-        dialog = self.editor(size=180., source="point")
-        dialog.mode_buttons["high"].click()
+        dialog = self.editor(size=180., source="point", em_on=True, rcwa_order=3, rcwa_adaptive=False)
         self.assertEqual(dialog.required, precision.required_order(dialog.config()))
         self.assertIn("禁止计算", dialog.notice.text())
         order = dialog.controls["rcwa_order"]
@@ -157,7 +160,7 @@ class PrecisionUiTests(unittest.TestCase):
                 del old[key]
         dialog = ui.Editor(None, old)
         self.addCleanup(dialog.deleteLater)
-        self.assertEqual(dialog.config(), {**precision.defaults(), **old})
+        self.assertEqual(dialog.config(), {**precision.defaults(), **old, "rcwa_adaptive": False})
         controls = dialog.controls
         self.assertEqual(controls["rcwa_method"].currentData(), "full")
         self.assertFalse(controls["rcwa_adaptive"].isChecked())
@@ -172,6 +175,28 @@ class PrecisionUiTests(unittest.TestCase):
                 spin.setValue(value)
                 self.assertEqual(dialog.config()[key], value)
         self.assertNotIn("rcwa_method", old)
+        self.assertNotIn("rcwa_adaptive", old)
+
+    def test_only_high_preset_restores_adaptive_limit(self):
+        dialog = self.editor(precision_mode="high", em_on=True, rcwa_order=5, rcwa_adaptive=False,
+                             rcwa_tol=.002, compute_backend="cpu", rcwa_workers=16, rcwa_eig="cpu")
+        fields = dialog.controls
+        for mode in (None, "fast", "engineering", "high"):
+            if mode:
+                dialog.mode_buttons[mode].click()
+            out = dialog.config()
+            self.assertEqual((out["compute_backend"], out["rcwa_workers"], out["rcwa_eig"]),
+                             ("cpu", 16, "cpu"))
+            self.assertEqual(out["rcwa_tol"], .002)
+            self.assertEqual((out["rcwa_order"], out["rcwa_adaptive"]),
+                             (10, True) if mode == "high" else (5, False))
+        self.assertEqual(fields["rcwa_order"].value(), 10)
+        self.assertIn("上限", fields["rcwa_order"].accessibleName())
+        self.assertIn("实际阶数", fields["rcwa_order"].toolTip())
+        self.assertIn("提前停止", dialog.method_note.text())
+        self.assertIn("逐源报告", dialog.method_note.text())
+        self.assertIn("自适应上限 h = 10", dialog.budget.text())
+        self.assertIn("每源 441 级", dialog.budget.text())
 
     def test_rcwa_decimal_steps_and_loaded_precision(self):
         tol = .00001234567890123456
@@ -183,7 +208,7 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertIn("严格块 ≤ 15", dialog.budget.text())
 
     def test_rcwa_adaptive_budget_and_risk(self):
-        dialog = self.editor(em_on=True, size=180., rcwa_order=4)
+        dialog = self.editor(em_on=True, size=180., rcwa_order=4, rcwa_adaptive=False)
         controls = dialog.controls
         controls["rcwa_adaptive"].click()
         self.assertTrue(controls["rcwa_tol"].isEnabled())
@@ -204,13 +229,17 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertIn("17 次", dialog.budget.text())
         controls["rcwa_adaptive"].click()
         self.assertIn("1 次", dialog.budget.text())
+        self.assertIn("固定阶 h = 20", dialog.budget.text())
+        self.assertIn("固定阶", dialog.order_label.text())
+        self.assertIn("固定阶", controls["rcwa_order"].toolTip())
+        self.assertNotIn("提前停止", dialog.method_note.text())
         self.assertFalse(controls["rcwa_tol"].isEnabled())
         self.assertEqual(dialog.config()["rcwa_tol"], 1e-6)
 
     def test_rcwa_local_coverage_geometry_and_fraction(self):
         from litho.imaging.rcwa_tiles import tile_geometry
 
-        dialog = self.editor(em_on=True, size=512., n=256, rcwa_order=3)
+        dialog = self.editor(em_on=True, size=512., n=256, rcwa_order=3, rcwa_adaptive=False)
         fields = dialog.controls
         method = fields["rcwa_method"]
         bar = ModelBar()
@@ -281,8 +310,9 @@ class PrecisionUiTests(unittest.TestCase):
         workers = dialog.controls["rcwa_workers"]
         eig = dialog.controls["rcwa_eig"]
         self.assertEqual((workers.minimum(), workers.maximum()), (0, 16))
+        self.assertEqual(workers.accessibleName(), "光源线程数")
         self.assertEqual(workers.specialValueText(), "自动")
-        for term in ("自动", "串行", "并行", "16"):
+        for term in ("0 自动", "1 串行", "多光源并行", "2–16", "线程上限"):
             self.assertIn(term, workers.toolTip())
         for count in (1, 2, 16, 0):
             workers.setValue(count)
@@ -309,6 +339,15 @@ class PrecisionUiTests(unittest.TestCase):
                     self.assertEqual((out["compute_backend"], out["rcwa_eig"], out["rcwa_workers"]),
                                      (key, option, 3))
                     hint = dialog.eig_note.text()
+                    workers = dialog.worker_note.text()
+                    self.assertEqual(dialog.controls["rcwa_workers"].toolTip(), workers)
+                    if key == "cpu":
+                        self.assertIn("工作内存", workers)
+                        self.assertNotIn("CUDA", workers)
+                    else:
+                        for term in ("RCWA 稠密矩阵", "独立 CUDA 流", "最多同时处理 4 个光源", "内存", "算子规模"):
+                            self.assertIn(term, workers)
+                        self.assertEqual("Xgeev" in workers, option != "cpu")
                     if key == "cpu":
                         self.assertIn("只用 CPU", hint)
                         if option == "gpu":
@@ -336,12 +375,36 @@ class PrecisionUiTests(unittest.TestCase):
                     self.assertIn(term, note)
                 self.assertNotIn("始终用 CPU", note)
             self.assertIn("高阶", bar.note.toolTip())
-        bar.sync(dict(em_on=True, source="point", size=48.), False)
+        bar.sync(dict(em_on=True, source="point", size=48., rcwa_order=3, rcwa_adaptive=False), False)
         self.assertEqual(bar.note.objectName(), "modelState")
         self.assertIn("全域", bar.note.toolTip())
         bar.sync(dict(em_on=True, source="custom", source_points=[]), False)
         self.assertEqual(bar.note.objectName(), "modelWarning")
         self.assertIn("无法评估", bar.note.toolTip())
+
+    def test_rcwa_compact_layout_across_backends(self):
+        dialog = self.editor(size=512., rcwa_method="hybrid", rcwa_workers=16)
+        dialog.mode_buttons["high"].click()
+        dialog.resize(680, 480)
+        dialog.tabs.setCurrentIndex(2)
+        dialog.show()
+        page = dialog.tabs.currentWidget()
+        backend = dialog.controls["compute_backend"]
+        for key in ("auto", "gpu", "cpu"):
+            with self.subTest(backend=key):
+                backend.setCurrentIndex(backend.findData(key))
+                self.app.processEvents()
+                self.assertEqual((dialog.width(), dialog.height()), (680, 480))
+                self.assertEqual(page.horizontalScrollBar().maximum(), 0)
+                self.assertEqual(page.verticalScrollBar().value(), 0)
+                self.assertEqual(dialog.config()["rcwa_workers"], 16)
+                for name in ("rcwa_method", "rcwa_order", "rcwa_adaptive", "rcwa_tol", "rcwa_tile_nm",
+                             "rcwa_overlap", "rcwa_fraction", "rcwa_workers", "rcwa_eig"):
+                    self.assertTrue(page.viewport().rect().contains(dialog.controls[name].geometry()), name)
+                    self.assertLess(dialog.controls[name].geometry().bottom(), dialog.method_note.y(), name)
+                for label in (dialog.summary, dialog.backend_note, dialog.notice, dialog.method_note,
+                              dialog.worker_note, dialog.eig_note, dialog.budget, dialog.convergence):
+                    self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()), label.text())
 
     def test_rcwa_scroll_does_not_change_controls(self):
         dialog = self.editor(em_on=True, rcwa_order=7, rcwa_workers=4, rcwa_eig="cpu")
@@ -565,8 +628,8 @@ class PrecisionUiTests(unittest.TestCase):
             for label in (dialog.notice, dialog.backend_note):
                 self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
             if i == 2:
-                hint = dialog.eig_note
-                self.assertGreaterEqual(hint.height(), hint.heightForWidth(hint.width()))
+                for hint in (dialog.method_note, dialog.worker_note, dialog.eig_note, dialog.budget, dialog.convergence):
+                    self.assertGreaterEqual(hint.height(), hint.heightForWidth(hint.width()))
                 viewport = dialog.tabs.currentWidget().viewport()
                 for key in ("rcwa_workers", "rcwa_eig"):
                     widget = dialog.controls[key]

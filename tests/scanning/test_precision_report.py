@@ -189,7 +189,8 @@ class PrecisionReport(unittest.TestCase):
         self.assertEqual(before, scan._signature(explicit, p))
         self.assertTrue(wafer_ui._same_inputs(inputs, wafer_ui._exposure_inputs(explicit, p, .1)))
         geometry = dict(c, image_etc_on=False)
-        for name, value in dict(rcwa_method="hybrid", rcwa_order=20, rcwa_adaptive=True,
+        for name, value in dict(rcwa_method="hybrid", rcwa_order=20,
+                                rcwa_adaptive=not explicit["rcwa_adaptive"],
                                 rcwa_tol=1e-6, rcwa_tile_nm=128., rcwa_overlap=.4,
                                 rcwa_fraction=1., compute_backend="auto").items():
             with self.subTest(name=name):

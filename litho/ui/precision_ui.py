@@ -54,7 +54,7 @@ _ARRAYS = {
 _MODE_HINTS = {
     "fast": "标量成像，保留已载入的 Jones 和膜层数据。",
     "engineering": "矢量成像，启用 Jones 偏振与多层膜。",
-    "high": "加入 RCWA、镜组追迹、动态灵敏度与成像 ETC，适合小窗口验证。",
+    "high": "启用 RCWA 并恢复默认自适应上限，同时启用镜组追迹、动态灵敏度与成像 ETC。",
 }
 _BACKENDS = {
     "auto": "小矩阵优先用 CPU，GPU 失败时回退。",
@@ -69,6 +69,17 @@ def _label(text, style="muted", wrap=True):
     label.setObjectName(style)
     label.setWordWrap(wrap)
     return label
+
+
+def _worker_hint(backend, eig):
+    modes = "0 自动，1 串行，2–16 手动设置多光源并行线程上限。"
+    if backend == "cpu":
+        return modes + "CPU 实际并行数受光源数和工作内存限制。"
+    ops = "RCWA 稠密矩阵运算"
+    if eig != "cpu":
+        ops += "和满足条件的 Xgeev"
+    return (modes + f"选择「GPU」或「自动」时，{ops}可按光源使用独立 CUDA 流。"
+            "GPU 最多同时处理 4 个光源，实际并行数受内存和算子规模限制。")
 
 
 def _button(text, action):
@@ -145,6 +156,10 @@ class Editor(Q.QDialog):
                 QFontDatabase.addApplicationFont(str(fonts / file))
         self.base = {"mask3d_on": True, "polarization": "unpolarized",
                      **precision.defaults(), **config.snapshot(c)}
+        # 直接传入未经过 config.validate 的旧配置时，保持旧求解器的阶数策略。
+        if c.get("em_on") is True or "rcwa_order" in c or "rcwa_adaptive" in c:
+            self.base["rcwa_order"] = c.get("rcwa_order", 3)
+            self.base["rcwa_adaptive"] = c.get("rcwa_adaptive", False)
         self.result_config = None
         self.controls = {}
         self.mode_buttons = {}
@@ -320,15 +335,13 @@ class Editor(Q.QDialog):
 
     def _rcwa(self):
         page = self._page("RCWA 掩模")
+        page.setSpacing(8)
         method = self._combo("rcwa_method", precision.RCWA_METHODS)
         method.setAccessibleName("RCWA 求解方法")
         _row(page, self._check("em_on", "启用 RCWA"), method, None,
              self._check("mask3d_on", "几何阴影（关闭 RCWA 时生效）"))
-        self.method_note = _label("")
-        page.addWidget(self.method_note)
 
         order = self._int("rcwa_order", 1, precision.MAX_ORDER)
-        order.setToolTip("X、Y 各保留 ±h 阶。自适应时 h 为允许求解的最高阶。")
         self.order_label = _label("", "caption", False)
         self.order_label.setBuddy(order)
         tol = self._decimal("rcwa_tol", "相对容差", .000001, .2, .001)
@@ -350,15 +363,18 @@ class Editor(Q.QDialog):
             grid.addWidget(label, row, col)
             grid.addWidget(box, row, col+1)
         workers = self._int("rcwa_workers", 0, 16)
-        workers.setAccessibleName("CPU 多光源工作线程数")
+        workers.setAccessibleName("光源线程数")
         workers.setSpecialValueText("自动")
-        worker_hint = "0 为自动，1 为串行，2–16 为并行线程上限。实际并行数受光源数和工作内存限制。"
-        workers.setToolTip(worker_hint)
         eig = self._combo("rcwa_eig", {"auto": "自动", "cpu": "CPU", "gpu": "强制 GPU"})
         eig.setAccessibleName("RCWA 一般特征分解")
         eig.setToolTip(EIG_SCOPE)
-        _row(page, "CPU 多光源线程数", workers, None, "一般特征分解", eig, None)
-        page.addWidget(_label(worker_hint))
+        _row(page, workers.accessibleName(), workers, None, "一般特征分解", eig, None)
+
+        # 先排参数，再排可换行说明，避免字体和求解方法改变首屏控件的位置。
+        self.method_note = _label("")
+        page.addWidget(self.method_note)
+        self.worker_note = _label("")
+        page.addWidget(self.worker_note)
         self.eig_note = _label("")
         page.addWidget(self.eig_note)
 
@@ -492,8 +508,9 @@ class Editor(Q.QDialog):
         return out
 
     def apply_preset(self, mode):
-        # 数字、位姿和 JSON 编辑器保留草稿，切换时无需先填完所有输入。
+        # 高精度预设会重设阶数，其余数字、位姿和 JSON 编辑器保留草稿。
         self.base = precision.preset(self._settings(), mode)
+        self.controls["rcwa_order"].setValue(self.base["rcwa_order"])
         self._load_switches()
         self.refresh()
 
@@ -571,7 +588,8 @@ class Editor(Q.QDialog):
         reference = (2*3 + 1)**2
         ratio = (count / reference)**3
         factor = f"{ratio:,.0f}" if ratio >= 100 else f"{ratio:.3g}"
-        cost = (f"最坏单次 h = {h} · 每源 {count} 级 · 复双精度矩阵 {dim} × {dim} · 每张 {mib:.3g} MiB"
+        estimate = "按自适应上限" if c["rcwa_adaptive"] else "按固定阶"
+        cost = (f"{estimate} h = {h} 估算 · 每源 {count} 级 · 复双精度矩阵 {dim} × {dim} · 每张 {mib:.3g} MiB"
                 f"\n稠密分解计算量约为 h = 3 的 {factor} 倍。峰值内存还需计入其他矩阵和工作区。")
         return required, f"{geometry}\n{work}\n{cost}"
 
@@ -580,6 +598,9 @@ class Editor(Q.QDialog):
         local = method != "full"
         adaptive = c["rcwa_adaptive"]
         backend = c["compute_backend"]
+        workers = _worker_hint(backend, c["rcwa_eig"])
+        self.worker_note.setText(workers)
+        self.controls["rcwa_workers"].setToolTip(workers)
         if backend == "cpu":
             hint = "当前后端只用 CPU。"
             if c["rcwa_eig"] == "gpu":
@@ -596,22 +617,25 @@ class Editor(Q.QDialog):
             self.controls[key].setEnabled(local)
         self.controls["rcwa_fraction"].setEnabled(method == "hybrid")
         self.controls["rcwa_tol"].setEnabled(adaptive)
-        self.order_label.setText("阶数上限 h" if adaptive else "截断阶 h")
+        self.order_label.setText("阶数上限 h" if adaptive else "固定阶 h")
         self.controls["rcwa_order"].setAccessibleName(self.order_label.text())
+        self.controls["rcwa_order"].setToolTip(
+            "X、Y 各最多保留 ±h 阶。各光源从通光所需阶数起逐步增阶，实际阶数可低于上限 h。"
+            if adaptive else "各光源均按固定阶 h 求解，X、Y 各保留 ±h 阶。")
         if local:
             hint = ("各块用 RCWA 求解并加权拼接。" if method == "tiles" else
-                    f"优先对边缘多的块做 RCWA（预算 {c['rcwa_fraction']:.1%}，向上取整），其余忽略边缘耦合。")
-            hint += (f"局部边长含重叠，每侧占 {c['rcwa_overlap']:.1%}。"
-                     "局部增阶收敛仍可能有跨块误差，请用小窗口全域解复核。")
+                    f"边缘多的块优先用 RCWA（{c['rcwa_fraction']:.1%}，向上取整），其余忽略边缘耦合。")
+            hint += f"边长含每侧 {c['rcwa_overlap']:.1%} 重叠。请用小窗口全域解复核跨块误差。"
         else:
-            hint = "把整个窗口作为一个周期，沿 X、Y 各保留 ±h 阶。适合小周期单元，窗口越大通常需要越高阶。"
-        self.method_note.setText(hint)
+            hint = "把整个窗口作为一个周期，适合小周期单元。窗口越大通常需要越高阶。"
         if adaptive:
+            hint += "逐源增阶，收敛后可提前停止，实际阶数见逐源报告。"
             self.convergence.setText(
-                f"逐源检查结构频谱峰，主峰后连续两次有效增阶的通光复谱变化均 ≤ {c['rcwa_tol']:.4g} 才判收敛。"
-                "到上限仍未收敛时，请检查逐源报告。")
+                f"覆盖显著频谱峰，且主峰后连续两次有效增阶的通光复谱变化均 ≤ {c['rcwa_tol']:.4g} 才判收敛。"
+                "达到上限仍可能未收敛。")
         else:
-            self.convergence.setText("手动截断只检查通光覆盖。请比较相邻阶结果，确认收敛后再用于优化。")
+            self.convergence.setText("各光源均按固定阶 h 求解，只检查通光覆盖。请比较相邻阶结果，确认收敛后再用于优化。")
+        self.method_note.setText(hint)
         try:
             self.required, message = self._rcwa_budget(c)
             short, warn = rcwa_status(c, self.required)

@@ -12,6 +12,57 @@ from litho.imaging import layout, optics, rcwa, compute_backend
 
 
 class PrecisionIntegration(unittest.TestCase):
+    def test_rcwa_defaults_and_explicit_preset(self):
+        for c in (precision.defaults(), config.defaults(), precision.engineering_example()):
+            self.assertFalse(c["em_on"])
+            self.assertEqual(c["rcwa_order"], 10)
+            self.assertIs(c["rcwa_adaptive"], True)
+
+        edited = dict(config.defaults(), rcwa_order=4, rcwa_adaptive=False,
+                      rcwa_method="hybrid", rcwa_tol=.002)
+        for mode in ("fast", "engineering", "high"):
+            with self.subTest(mode=mode):
+                c = precision.preset(edited, mode)
+                self.assertEqual(c["rcwa_order"], 10 if mode == "high" else 4)
+                self.assertIs(c["rcwa_adaptive"], mode == "high")
+                self.assertEqual(c["rcwa_method"], "hybrid")
+                self.assertEqual(c["rcwa_tol"], .002)
+        self.assertEqual(edited["rcwa_order"], 4)
+        self.assertIs(edited["rcwa_adaptive"], False)
+
+    def test_partial_legacy_settings_keep_fixed_order_until_high(self):
+        old = dict(rcwa_order=7)
+        for mode in ("fast", "engineering"):
+            c = precision.preset(old, mode)
+            self.assertEqual(c["rcwa_order"], 7)
+            self.assertIs(c["rcwa_adaptive"], False)
+        high = precision.preset(old, "high")
+        self.assertEqual(high["rcwa_order"], 10)
+        self.assertIs(high["rcwa_adaptive"], True)
+        self.assertEqual(old, dict(rcwa_order=7))
+
+    def test_benchmark_fixed_and_high_starts_at_coverage(self):
+        sample = precision.benchmark(config.defaults())
+        self.assertEqual(sample["rcwa_order"], 5)
+        self.assertIs(sample["rcwa_adaptive"], False)
+        mask = layout.raster(sample)
+        fixed = optics.Optics(sample, mask)
+        fixed.image()
+        report = fixed.electromagnetic.reports[0]
+        self.assertFalse(report["adaptive"])
+        self.assertEqual(report["order"], 5)
+
+        high = precision.preset(sample, "high")
+        self.assertTrue(high["em_on"])
+        self.assertEqual(high["rcwa_order"], 10)
+        op = optics.Optics(high, mask)
+        op.image()
+        report = op.electromagnetic.reports[0]
+        self.assertTrue(report["adaptive"])
+        self.assertEqual(report["history"][0]["order"], precision.required_order(high))
+        self.assertGreater(report["order"], report["history"][0]["order"])
+        self.assertLessEqual(report["order"], 10)
+
     def test_old_and_new_persistence(self):
         base = config.defaults()
         legacy = {k:v for k,v in base.items() if k not in precision.OPTIONAL}
@@ -35,7 +86,9 @@ class PrecisionIntegration(unittest.TestCase):
                 a = (x/f+sx)**2 + (y/f+sy)**2 <= 1+3e-12
                 need.append(np.maximum(abs(x[a]),abs(y[a])).max())
             self.assertEqual(precision.required_orders(c, beams).tolist(),need)
-        c=precision.preset(config.defaults(),'high')
+        c = precision.preset(config.defaults(), "high")
+        self.assertEqual(precision.required_order(c), 10)
+        c.update(rcwa_order=3, rcwa_adaptive=False)
         with self.assertRaisesRegex(ValueError, '通光'):
             optics.Optics(c, layout.raster(c))
 

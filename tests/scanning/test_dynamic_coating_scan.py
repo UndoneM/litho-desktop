@@ -144,7 +144,8 @@ class DynamicCoatingScan(unittest.TestCase):
         self.assertAlmostEqual(point["epe"], table["epe_nm"][best], places=8)
 
     def test_rcwa_shared_across_reverse_scan_and_dark_sample(self):
-        c = _config(em_on=True, rcwa_order=2, ml_pairs=4, target="V", length=64., cd=24.)
+        c = _config(em_on=True, rcwa_order=2, rcwa_adaptive=False, ml_pairs=4,
+                    target="V", length=64., cd=24.)
         mask = layout.raster(c)
         valid = np.zeros((1, 1, 13), bool)
         valid[0, 0, 11] = True

@@ -123,8 +123,8 @@ class InverseOPC(unittest.TestCase):
         self.mask = np.zeros((48, 48))
         self.mask[8:40, 20:28] = 1
         for method in ("ilt", "curve"):
-            c = dict(self.c, n=48, size=64., opc_method=method, em_on=True, rcwa_order=2,
-                     opt_verify_top_k=2, jones_on=True, polarization="unpolarized",
+            c = dict(self.c, n=48, size=64., opc_method=method, em_on=True,
+                     rcwa_order=2, rcwa_adaptive=False, opt_verify_top_k=2, jones_on=True, polarization="unpolarized",
                      source_jones=[[[1., 0], [0., 0]], [[0., 0], [1., 0]]])
             r = self.solve(c)
             self.assertTrue(r["after"]["accepted"])

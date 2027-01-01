@@ -26,7 +26,7 @@ class ComparisonTests(unittest.TestCase):
 
     def test_local_period_after_refinement(self):
         c = dict(n=128, size=96., pattern="V", count=1, cd=20., length=64.,
-                 source="point", scan_on=False, em_on=True, rcwa_order=1,
+                 source="point", scan_on=False, em_on=True, rcwa_order=1, rcwa_adaptive=False,
                  rcwa_method="tiles", rcwa_tile_nm=48., compute_backend="cpu")
         with self.assertRaises(ValueError):
             f.compare(dict(c, rcwa_method="full"))

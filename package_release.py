@@ -1,4 +1,4 @@
-"""V2.21 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V2.22 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -11,11 +11,11 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from tools import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])(?:V1\.(?:95|96)|V2\.[012])(?![A-Za-z0-9]|\.\d)")
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])(?:V1\.(?:95|96)|V2\.(?:[012]|21))(?![A-Za-z0-9]|\.\d)", re.I)
 ROOT = licenses.ROOT
 APP = licenses.APP
-WORK = ROOT / "tmp/v221"
-OUTPUT = ROOT.parent / "计算光刻研究工具-2.21"
+WORK = ROOT / "tmp/v222"
+OUTPUT = ROOT.parent / "计算光刻研究工具-2.22"
 HELP = ("README.md", "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
         "docs/V2_REFERENCES.md", "docs/V2_MODELS.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md",
         "docs/RESEARCH_22.md", "docs/MASK_PHYSICS.md", "docs/MRC.md",
@@ -43,14 +43,15 @@ def examples():
     # One common Y profile replicated along the arc. All 65 entries remain editable.
     slit = [[round(exp(-2*y*y), 5)]*13 for y in (-.8,-.4,0.,.4,.8)]
     # 同一 64 nm 节距的单胞和双周期视场，单点照明便于在 CPU 上复算。
-    cell = dict(precision.benchmark(), compute_backend="cpu", n=128, size=64., length=64.,
+    benchmark = precision.benchmark()
+    cell = dict(benchmark, compute_backend="cpu", n=128, size=64., length=64.,
                 pattern="V", target="V", count=1, cd=32., gap=32., source="point",
                 source_count=1, scan_on=False, focus_steps=5, focus_span=40.)
     tiled = dict(cell, size=128., length=128., count=2, rcwa_adaptive=False,
                  rcwa_tile_nm=96., rcwa_overlap=.2, rcwa_order=2)
     presets = {
-        "20 V2.21 快速标量": precision.preset(config.defaults(), "fast"),
-        "21 V2.21 工程矢量": precision.engineering_example(),
+        "20 V2.22 快速标量": precision.preset(config.defaults(), "fast"),
+        "21 V2.22 工程矢量": precision.engineering_example(),
         "26 工程模式 96场双向线条": dict(precision.engineering_example(),
             scan12c=dict(extent="96", scheme="1", segment_mm=4.)),
         "27 伴随逆向光刻": dict(precision.engineering_example(), opc_method="ilt",
@@ -63,11 +64,11 @@ def examples():
             source_count=9, scan_count=3),
         "31 旧版20nm线条可测对照": dict(precision.preset(config.defaults(),"engineering"),
             source="quad45", dose=40., focus=-40., scan12c=dict(extent="96", scheme="1")),
-        "22 V2.21 高精度小窗口": dict(precision.benchmark(), target="V"),
-        "23 V2.21 RCWA 全域自适应": dict(cell, rcwa_method="full", rcwa_adaptive=True,
-                                      rcwa_tol=.01, rcwa_order=8),
-        "24 V2.21 RCWA 重叠分区": dict(tiled, rcwa_method="tiles"),
-        "25 V2.21 RCWA 混合": dict(tiled, rcwa_method="hybrid", rcwa_fraction=.3),
+        "22 V2.22 高精度小窗口": benchmark,
+        "23 V2.22 RCWA 全域自适应": dict(cell, rcwa_method="full", rcwa_tol=.01,
+                                       **precision.RCWA_PRESET),
+        "24 V2.22 RCWA 重叠分区": dict(tiled, rcwa_method="tiles"),
+        "25 V2.22 RCWA 混合": dict(tiled, rcwa_method="hybrid", rcwa_fraction=.3),
         "18 弧形狭缝逐点光强": dict(slit_map_on=True, slit_map=slit, slit_column=7,
             scan_tilt=60., focus=30., scan12c=dict(single, slit_map_on=True, slit_map=slit)),
         "01 规则锤头": {"mask_rule": "regular"},
@@ -189,8 +190,8 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["PYQTGRAPH_QT_LIB"] = "PySide6"
     os.environ["QT_API"] = "pyside6"
-    if APP != ROOT / "dist-v221/计算光刻研究工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
-        raise SystemExit("许可收集目录与 V2.21 构建目录不一致")
+    if APP != ROOT / "dist-v222/计算光刻研究工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
+        raise SystemExit("许可收集目录与 V2.22 构建目录不一致")
     WORK.mkdir(parents=True, exist_ok=True)
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(WORK)
@@ -206,8 +207,8 @@ def main():
     for path in docs:
         require(path)
     installer = (ROOT / "installer.iss").read_text("utf-8-sig").splitlines()
-    if f'#define Product "{APP.name}"' not in installer or '#define Version "2.21"' not in installer:
-        raise SystemExit("installer.iss 与 V2.21 发布产品名或版本不一致")
+    if f'#define Product "{APP.name}"' not in installer or '#define Version "2.22"' not in installer:
+        raise SystemExit("installer.iss 与 V2.22 发布产品名或版本不一致")
     old = []
     for path in [ROOT / "main.py", *docs]:
         content = path.read_text("utf-8-sig")

@@ -25,7 +25,7 @@ SCHEMES = {"0":"① 对照 · 不加补偿", "1":"② 仅双台", "2":"③ 双�
 DEFAULTS = dict(scheme="1", share_z=15., xyz_method="direct", mirror_gain=10., mirror_stroke=10.,
                 mirror_rate=2., dm_rate=30., dm_gain=.15, mirror_reg=8.,
                 extent="96", route="dp", edge="clip", mesh=19, speed=500., command_hz=10000,
-                wait=5., pre=1., post=1., segment_mm=4., slit=2.5, sag=1., vmax=1200.,
+                wait=6., pre=1., post=1., segment_mm=4., slit=2.5, sag=1., vmax=1200.,
                 aw=50., am=200., jerk=30000., mode="plane", smooth=1.5,
                 z_limit=1e8, x_limit=10000., y_limit=10000.,
                 profile="gauss", samples=5, weights="", sub=1,

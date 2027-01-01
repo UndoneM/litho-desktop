@@ -250,8 +250,12 @@ _RS = "掩模台（RS，Reticle Stage）"
 _DM = "变形镜（DM，Deformable Mirror）"
 _PV = "峰谷差（PV，Peak-to-Valley）是最大值与最小值之差。"
 
+_SETTLE_TIP = (f"每场扫描前的匀速稳定段默认 {scan.DEFAULTS['wait']:g} ms，Y 轴持续移动。\n"
+               "稳定段不属于扫描段，不参与本场有效曝光。")
+
 _PARAM_TIPS = {
-    "segment_mm": "每场按匀速行程除以最大段长，向上取整后等分。含入场和退场缓冲，不含转场与稳定段。"
+    "wait": _SETTLE_TIP + "设为 0 ms 时跳过稳定段。",
+    "segment_mm": "每场按匀速扫描行程除以最大段长，向上取整后等分。含入场和退场缓冲，不含转场与稳定段。"
                   "各段按时间顺序编号，正反扫的段内参数 τ 均从 0 到 1。",
     "jerk": "加加速度（Jerk）是加速度随时间的变化率。",
     "samples": "沿像方缝宽等分，每个分区输入一个相对光强值。改变分区数时按原始光强插值。",
@@ -354,8 +358,12 @@ def _export_file(path, result, kind, command_hz=None, *, progress, cancel):
 
 
 _PHASES = (("transfer", "转场", GOLD), ("settle", "稳定", "#657794"), ("scan", "扫描", TEAL))
-_COMMAND_TYPES = ("类型按 WS 扫描轴 |vY| 的变化划分。\n"
-                  "0 匀速扫描（含匀速稳定）　1 减速缓冲　2 加速转场")
+_COMMAND_TYPES = ("末列“类型”不表示曝光开关。指令表的 phase 对应轨迹表的“阶段”列。\n"
+                  "0 匀速扫描（含匀速外拓，仅 phase=scan）\n"
+                  "1 减速缓冲　2 加速转场（phase=transfer，按 WS 扫描轴 |vY| 的变化区分）\n"
+                  "3 匀速稳定（phase=settle）\n"
+                  "首场稳定段起点为 0 ms。稳定时间设为 0 时，从扫描起点计时。\n"
+                  + _SETTLE_TIP)
 
 
 def _compensation(r, i, phase, data):
@@ -603,7 +611,8 @@ class Editor(Q.QDialog):
                         _button(footer, "导出六阶系数", lambda: self._save_csv("coefficients"), True),
                         self.command_btn]
         self.exports[1].setToolTip("按规划节点导出转场、稳定和扫描各段的双台六轴指令。"
-                                   "不受指令频率影响，Z 保留原始指令符号。\n" + _COMMAND_TYPES)
+                                   "不受指令频率影响，Z 保留原始指令符号。\n"
+                                   "相邻阶段各保留一次共用端点，同一时刻可有两行。\n" + _COMMAND_TYPES)
         self.exports[2].setToolTip("导出各场匀速扫描段的 WS / RS 六轴系数 CSV（含前后缓冲）。"
                                    "按段内 τ 升幂排列，反扫时 τ 仍从 0 到 1。")
         footer.addStretch()
@@ -1186,7 +1195,7 @@ class Editor(Q.QDialog):
         row.addSpacing(6)
         row.addWidget(self.command_info, 1)
         tip = ("按固定频率导出 WS / RS 六轴离线指令，不改变规划或曝光。\n"
-               "首场稳定段起点为 0，全程等周期采样，末时刻不在整拍上时不补点。\n"
+               "全程等周期采样，交界处的采样点归下一阶段。末时刻不在整拍上时不补点。\n"
                "离线指令不能作为控制系统的实测反馈。\n" + _COMMAND_TYPES)
         self.command_hz.setToolTip(f"输入 {self.command_hz.minimum()}～{self.command_hz.maximum()} Hz 的整数。\n" + tip)
         self.command_btn.setToolTip(tip)

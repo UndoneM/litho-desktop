@@ -21,7 +21,7 @@ from litho.ui.imaging.order_modes_ui import _rcwa_orders, _write_orders
 
 def case(**changes):
     c = dict(n=32, size=48., source="custom", source_points=[[0, 0, 1], [0, .5, 3]],
-             compute_backend="cpu", precision_mode="fast", em_on=True, rcwa_order=2,
+             compute_backend="cpu", precision_mode="fast", em_on=True, rcwa_order=2, rcwa_adaptive=False,
              jones_on=True, source_jones=[[[1, 0], [0, 0]], [[1, 0], [0, 1]]],
              mask3d_on=True, tmm_on=True, scan_count=1)
     c.update(changes)

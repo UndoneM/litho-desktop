@@ -98,7 +98,8 @@ class VerifyRCWA21(unittest.TestCase):
 
         # 独立重算一个离焦平面，防止焦面顺序或对照配置错配。
         mask = verify.patterns()["二维拐角"]
-        c = dict(verify.BASE, compute_backend="cpu", rcwa_method="full", rcwa_order=6)
+        c = dict(verify.BASE, compute_backend="cpu", rcwa_method="full",
+                 rcwa_order=6, rcwa_adaptive=False)
         ref = Optics(c, mask).image(-50.)
         image = Optics(dict(c, rcwa_method="tiles", rcwa_order=3), mask).image(-50.)
         expected = np.sqrt(np.sum((image - ref)**2) / np.sum(ref**2))

@@ -23,12 +23,13 @@ def single(**kwargs):
 
 class PlanTests(unittest.TestCase):
     def test_web_route_and_dual_sampling(self):
-        # 对照网页 route92 / prepare91 几何分支，固定狭缝、无挡板或反馈。
-        r = scan.run({})
+        # 网页 route92 / prepare91 的历史基准显式使用 5 ms，固定狭缝、无挡板或反馈。
+        config = {"scan12c": {"wait": 5.}}
+        r = scan.run(config)
         self.assertAlmostEqual(r["total"], 14541.129564880634)
         self.assertEqual(r["valid"].shape, (96, 65, 17))
         self.assertEqual(r["valid"].sum(), 90744)
-        q = scan.run({},grid="exposure",planned=r)
+        q = scan.run(config,grid="exposure",planned=r)
         self.assertEqual(q["valid"].shape, (96, 19, 13))
         self.assertEqual(q["valid"].sum(), 20272)
         self.assertIs(q["planning"],r)

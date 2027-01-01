@@ -40,6 +40,20 @@ class ProjectIO(unittest.TestCase):
         self.assertEqual(self.read(saved), config.validate(saved))
         self.assertEqual(self.read(config.validate(saved)), config.validate(saved))
 
+    def test_saved_rcwa_settings_survive_high_mode_load(self):
+        saved = dict(config.defaults(), precision_mode="high", em_on=True,
+                     rcwa_method="tiles", rcwa_tol=.004)
+        for order, adaptive in ((3, False), (7, True), (20, False)):
+            with self.subTest(order=order, adaptive=adaptive):
+                saved.update(rcwa_order=order, rcwa_adaptive=adaptive)
+                self.assertEqual(self.read(saved), saved)
+
+        # 自适应选项引入前保存的项目仍按原固定阶计算。
+        del saved["rcwa_adaptive"]
+        self.assertEqual(self.read(saved), dict(saved, rcwa_adaptive=False))
+        del saved["rcwa_order"]
+        self.assertEqual(self.read(saved), dict(saved, rcwa_order=3, rcwa_adaptive=False))
+
     def test_legacy_full_configs(self):
         old = config.defaults()
         for key in ("smo_mode", "smo_seed", "smo_steps", "epe_limit"):

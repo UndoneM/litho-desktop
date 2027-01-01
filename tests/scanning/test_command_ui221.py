@@ -1,6 +1,7 @@
 """双台离线指令的频率、工程往返、曝光复用和后台导出。"""
 import csv
 import os
+from itertools import islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import get_ident
@@ -23,7 +24,7 @@ class CommandUiTests(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        root = TMP / "v221"
+        root = TMP / "v222"
         root.mkdir(parents=True, exist_ok=True)
         folder = TemporaryDirectory(dir=root)
         self.addCleanup(folder.cleanup)
@@ -71,11 +72,38 @@ class CommandUiTests(unittest.TestCase):
         self.assertIn("50 μs", d.command_info.text())
         self.assertIn("20 μm", d.command_info.text())
         self.assertEqual(d.scan_params()["command_hz"], 20_000)
+        d.inputs["wait"].setValue(5.)
         path = self.path.with_suffix(".json")
         desktop_io.save_config(path, d.config(), lambda *args: None, lambda: False)
         restored = scan_ui.Editor(None, project_io.load_config(path, {}))
         self.addCleanup(restored.deleteLater)
         self.assertEqual(restored.inputs["command_hz"].value(), 20_000)
+        self.assertEqual(restored.inputs["wait"].value(), 5.)
+
+    def test_first_field_settle_and_wait_change(self):
+        d = self.d
+        extent = d.inputs["extent"]
+        wait = d.inputs["wait"]
+        self.assertEqual(wait.value(), 6.)
+        for layout, ms, count in (("single", 6, 851), ("single", 5, 841),
+                                  ("single", 0, 791), ("96", 6, 146205)):
+            with self.subTest(layout=layout, wait=ms):
+                extent.setCurrentIndex(extent.findData(layout))
+                wait.setValue(ms)
+                self.assertIsNone(d.result)
+                self.assertFalse(self.button.isEnabled())
+                self.assertTrue(d.calculate(), d.summary.text())
+                self.assertEqual(d.result["fields"][0].start, ms)
+                self.assertIn(f"预计 {count:,} 行", d.command_info.text())
+                self.export()
+                self.wait_for(lambda: not d.busy)
+                self.assertIn("已导出", d.summary.text())
+                with self.path.open(encoding="utf-8-sig", newline="") as stream:
+                    rows = list(islice(csv.DictReader(stream), ms*10 + 1))
+                self.assertEqual([(r["phase"], r["类型"]) for r in rows],
+                                 [("settle", "3")] * (ms*10) + [("scan", "0")])
+                self.assertEqual(float(rows[-1]["time_ms"]), ms)
+                self.assertAlmostEqual(float(rows[-1]["Y_ws_mm"]) - float(rows[0]["Y_ws_mm"]), ms*.5)
 
     def test_change_preserves_plan_and_exposure(self):
         d = self.d
@@ -132,7 +160,9 @@ class CommandUiTests(unittest.TestCase):
             rows = list(csv.DictReader(stream))
         self.assertEqual(len(rows), expected)
         self.assertEqual({int(row["frequency_hz"]) for row in rows}, {1234})
-        self.assertEqual({row["类型"] for row in rows}, {"0"})
+        # 1234 Hz 下第 7 拍仍在 6 ms 之前，第 8 拍进入扫描（拍号从 0 起）。
+        self.assertEqual([(r["phase"], r["类型"]) for r in rows],
+                         [("settle", "3")] * 8 + [("scan", "0")] * (expected-8))
         self.assertEqual(float(rows[0]["time_ms"]), 0.)
         self.assertEqual(rows[0]["phase"], "settle")
         self.assertAlmostEqual(float(rows[-1]["time_ms"]), (expected - 1) * 1000 / 1234)
@@ -142,7 +172,7 @@ class CommandUiTests(unittest.TestCase):
     def test_trajectory_preserves_planning_nodes_and_appends_type(self):
         d = self.d
         for button in (d.exports[1], self.button):
-            for term in ("|vY|", "0 匀速扫描", "匀速稳定", "1 减速缓冲", "2 加速转场"):
+            for term in ("|vY|", "0 匀速扫描", "3 匀速稳定", "1 减速缓冲", "2 加速转场"):
                 self.assertIn(term, button.toolTip())
         plan = scan.run({"scan12c": dict(extent="custom", centers=[[0, 0], [26, 33]],
                                          route="alternate", command_hz=10)})
@@ -163,7 +193,9 @@ class CommandUiTests(unittest.TestCase):
                 codes = stage_sampling.command_types(plan, i, phase, times)
                 expected.extend((i + 1, label, t, code) for t, code in zip(times, codes, strict=True))
         self.assertTrue(all(len(row) == len(header) for row in rows))
-        self.assertEqual({r[-1] for r in rows}, {"0", "1", "2"})
+        self.assertEqual({r[-1] for r in rows}, {"0", "1", "2", "3"})
+        self.assertEqual([(r[1], r[-1]) for r in rows if float(r[2]) == 6.],
+                         [("稳定", "3"), ("扫描", "0")])
         self.assertEqual([(int(r[0]), r[1], float(r[2]), int(r[-1])) for r in rows], expected)
 
     def test_cancel_and_failure_keep_original(self):
