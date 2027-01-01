@@ -1,14 +1,23 @@
-# 计算光刻工具 V2.1 · Windows
+# 计算光刻研究工具 V2.2 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.1 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.2 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
-安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
+安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
 
-## V2.1 选择掩模电磁求解方法
+## V2.2 研究功能
+
+- [扫描与计量](docs/RESEARCH_22.md)支持自定义等分段长、缓冲外拓、双台三维转场和六次多项式系数 CSV。在「晶圆曝光与计量」按 H、V 方向查看分布和失效类型。
+- [RCWA 加速](docs/RESEARCH_22.md)支持多光源并行和 cuSOLVER Xgeev 混合特征分解。动态镀膜按场点与镜姿逐面传递偏振。[边缘粗糙度和膜内缺陷](docs/MASK_PHYSICS.md)可以分别开关。
+- [伴随 ILT 和曲线 OPC](docs/ILT.md)在优化页选取，可与照明和辅助条联合优化。用[制造规则检查](docs/MRC.md)检查版图和优化结果。
+- [全芯片分块](docs/CHIP_BATCH.md)从 GDS 按带重叠的局部窗口生成任务，多个工作进程从共享目录领取并合并结果。它与晶圆台扫描的采样地图是两项独立计算。
+
+**地图没有 CD 时**，先看「计量诊断」。工程模式新建项目用 32 nm 线宽、32 nm 净间距、固定剂量 37 mJ/cm²。旧项目按原参数打开。扫描不会自动采用曝光页搜索到的焦面与剂量。示例 31 保留旧版 20 nm 线宽，用于区分可量测与通过工艺公差。
+
+## 选择掩模电磁求解方法
 
 **从 V2.0 升级后请重算穿焦结果。** 晶圆向物镜移动为正离焦。V2.1 修正了此前与该约定相反的传播相位，统一了点扩散函数、Z4 近轴换算和扫描中的像质补偿。台坐标定义与几何 NCE 的正向保持不变。
 
@@ -29,7 +38,7 @@
 
 [三档设置和复算步骤](docs/V2_MODELS.md) · [算法依据和验证边界](docs/V2_REFERENCES.md) · [交叉验证程序](tools/verify_v2.py)
 
-公开六镜处方、参考膜系和简化的胶模型用于对照计算。结果未经真实机台标定。RCWA 只处理单高度、垂直侧壁的周期二值吸收层。GPU 可加速 FFT、RCWA 矩阵乘法与线性方程求解。特征分解和轨迹规划仍使用 CPU。
+公开六镜处方、参考膜系和简化的胶模型用于对照计算。结果未经真实机台标定。RCWA 只处理单高度、垂直侧壁的周期二值吸收层。GPU 可加速 FFT、RCWA 矩阵乘法与线性方程求解。特征分解可选 CPU 或 cuSOLVER 混合后端。台轨迹规划使用 CPU。
 
 ## 按任务找文件
 

@@ -35,7 +35,10 @@ class PrecisionUiTests(unittest.TestCase):
         legacy = {k: v for k, v in config.defaults().items() if k not in precision.defaults()}
         dialog = ui.Editor(None, legacy)
         self.addCleanup(dialog.deleteLater)
+        self.assertEqual(dialog.windowTitle(), "计算光刻研究工具 · 高级模型设置")
         self.assertEqual(dialog.config(), {**legacy, **precision.defaults()})
+        self.assertEqual(dialog.controls["rcwa_workers"].value(), 0)
+        self.assertEqual(dialog.controls["rcwa_eig"].currentData(), "auto")
         self.assertEqual(dialog.controls["polarization"].currentData(), legacy["polarization"])
         backend = dialog.controls["compute_backend"]
         for key, title in (("auto", "自动"), ("cpu", "CPU"), ("gpu", "GPU")):
@@ -78,6 +81,9 @@ class PrecisionUiTests(unittest.TestCase):
             dialog = self.app.activeModalWidget()
             dialog.mode_buttons["fast"].click()
             dialog.zero_pose()
+            dialog.controls["rcwa_workers"].setValue(4)
+            eig = dialog.controls["rcwa_eig"]
+            eig.setCurrentIndex(eig.findData("cpu"))
             dialog.fill_template()
             if action == "escape":
                 QTest.keyClick(dialog, Qt.Key_Escape)
@@ -92,6 +98,8 @@ class PrecisionUiTests(unittest.TestCase):
             if action == "apply":
                 self.assertEqual(result["mirror_pose"], [0.] * 30)
                 self.assertEqual(result["polarization"], "scalar")
+                self.assertEqual(result["rcwa_workers"], 4)
+                self.assertEqual(result["rcwa_eig"], "cpu")
                 self.assertTrue(result["jones_map"])
                 self.assertFalse(result["jones_on"])
             else:
@@ -267,6 +275,52 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertIsNone(invalid.required)
         self.assertIn("无法评估", invalid.notice.text())
 
+    def test_rcwa_workers_and_eig_round_trip(self):
+        dialog = self.editor(em_on=True, compute_backend="cpu", source="custom",
+                             source_points=[[0, 0, 1], [0, .2, 1]])
+        workers = dialog.controls["rcwa_workers"]
+        eig = dialog.controls["rcwa_eig"]
+        self.assertEqual((workers.minimum(), workers.maximum()), (0, 16))
+        self.assertEqual(workers.specialValueText(), "自动")
+        for term in ("自动", "串行", "并行", "16"):
+            self.assertIn(term, workers.toolTip())
+        for count in (1, 2, 16, 0):
+            workers.setValue(count)
+            self.assertEqual(dialog.config()["rcwa_workers"], count)
+        self.assertEqual([eig.itemData(i) for i in range(eig.count())], ["auto", "cpu", "gpu"])
+        workers.setValue(8)
+        eig.setCurrentIndex(eig.findData("gpu"))
+        for mode in ("fast", "engineering", "high"):
+            dialog.mode_buttons[mode].click()
+            out = dialog.config()
+            self.assertEqual((out["rcwa_workers"], out["rcwa_eig"]), (8, "gpu"))
+        self.assertEqual(self.editor(**out).config(), out)
+
+    def test_rcwa_eig_follows_backend(self):
+        dialog = self.editor(em_on=True, compute_backend="cpu", rcwa_workers=3, rcwa_eig="gpu")
+        backend = dialog.controls["compute_backend"]
+        eig = dialog.controls["rcwa_eig"]
+        for key in ("auto", "gpu", "cpu"):
+            backend.setCurrentIndex(backend.findData(key))
+            for option in ("auto", "cpu", "gpu"):
+                with self.subTest(backend=key, eig=option):
+                    eig.setCurrentIndex(eig.findData(option))
+                    out = dialog.config()
+                    self.assertEqual((out["compute_backend"], out["rcwa_eig"], out["rcwa_workers"]),
+                                     (key, option, 3))
+                    hint = dialog.eig_note.text()
+                    if key == "cpu":
+                        self.assertIn("只用 CPU", hint)
+                        if option == "gpu":
+                            self.assertIn("「自动」或「GPU」", hint)
+                    elif option == "gpu":
+                        self.assertIn("cuSOLVER Xgeev", hint)
+                        self.assertIn("报错", hint)
+                    elif option == "cpu":
+                        self.assertIn("固定用 CPU", hint)
+                    else:
+                        self.assertIn("自动使用 CPU", hint)
+
     def test_backend_scope_and_model_bar(self):
         dialog = self.editor(em_on=True, rcwa_order=20)
         bar = ModelBar()
@@ -276,9 +330,11 @@ class PrecisionUiTests(unittest.TestCase):
             backend.setCurrentIndex(backend.findData(key))
             bar.sync(dialog.config(), False)
             self.assertEqual(bar.backend.currentData(), key)
-            for note in (dialog.backend_note.text(), bar.backend.toolTip()):
-                for term in ("FFT", "矩阵乘", "线性方程", "特征分解", "CPU"):
+            for note in (dialog.backend_note.text(), backend.toolTip(), bar.backend.toolTip()):
+                for term in ("FFT", "矩阵乘", "线性方程", "一般特征分解", "CPU 模式只用 CPU",
+                             "「自动」或「GPU」", "较新版 cuSOLVER Xgeev", "强制", "报错"):
                     self.assertIn(term, note)
+                self.assertNotIn("始终用 CPU", note)
             self.assertIn("高阶", bar.note.toolTip())
         bar.sync(dict(em_on=True, source="point", size=48.), False)
         self.assertEqual(bar.note.objectName(), "modelState")
@@ -287,21 +343,27 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertEqual(bar.note.objectName(), "modelWarning")
         self.assertIn("无法评估", bar.note.toolTip())
 
-    def test_rcwa_scroll_does_not_change_order(self):
-        dialog = self.editor(em_on=True, rcwa_order=7)
+    def test_rcwa_scroll_does_not_change_controls(self):
+        dialog = self.editor(em_on=True, rcwa_order=7, rcwa_workers=4, rcwa_eig="cpu")
         dialog.resize(680, 480)
         dialog.tabs.setCurrentIndex(2)
         dialog.show()
         self.app.processEvents()
         page = dialog.tabs.currentWidget()
         self.assertEqual(page.horizontalScrollBar().maximum(), 0)
-        order = dialog.controls["rcwa_order"]
-        order.setFocus()
-        pos = order.mapTo(dialog, order.rect().center())
-        QTest.wheelEvent(dialog.windowHandle(), pos, QPoint(0, -120))
-        self.app.processEvents()
-        self.assertEqual(order.value(), 7)
-        self.assertGreater(page.verticalScrollBar().value(), 0)
+        for key in ("rcwa_order", "rcwa_workers", "rcwa_eig"):
+            control = dialog.controls[key]
+            control.setFocus()
+            page.ensureWidgetVisible(control)
+            self.app.processEvents()
+            scroll = page.verticalScrollBar()
+            before = scroll.value()
+            value = dialog.config()[key]
+            pos = control.mapTo(dialog, control.rect().center())
+            QTest.wheelEvent(dialog.windowHandle(), pos, QPoint(0, -120))
+            self.app.processEvents()
+            self.assertEqual(dialog.config()[key], value)
+            self.assertGreater(scroll.value(), before)
         page.verticalScrollBar().setValue(page.verticalScrollBar().maximum())
         last = dialog.controls["opt_verify_top_k"]
         self.assertTrue(page.viewport().rect().contains(last.mapTo(page.viewport(), last.rect().center())))
@@ -409,12 +471,90 @@ class PrecisionUiTests(unittest.TestCase):
         dialog.fill_template()
         self.assertEqual(len(dialog.config()["source_jones"]), 1)
 
+    def test_dynamic_coating_requires_tmm_and_respects_measured_pupil(self):
+        dialog = self.editor(jones_on=True, tmm_on=False)
+        fields = dialog.controls
+        dynamic = fields["dynamic_coating"]
+        self.assertFalse(dynamic.isChecked())
+        self.assertFalse(dynamic.isEnabled())
+        fields["tmm_on"].click()
+        self.assertTrue(dynamic.isEnabled())
+        dynamic.click()
+        for note in (dialog.coating_note, dialog.optical_note):
+            self.assertIn("动态六镜 TMM", note.text())
+        dialog.fill_template()
+        self.assertFalse(dynamic.isEnabled())
+        self.assertTrue(dialog.config()["dynamic_coating"])
+        self.assertIn("当前投影瞳为实测 Jones 瞳", dialog.coating_note.text())
+        fields["jones_on"].click()
+        self.assertTrue(dynamic.isEnabled())
+        fields["tmm_on"].click()
+        self.assertFalse(dynamic.isEnabled())
+        self.assertTrue(dynamic.isChecked())
+        self.assertIn("单位偏振矩阵", dialog.coating_note.text())
+
+    def test_roughness_and_defect_limits_and_drafts(self):
+        dialog = self.editor()
+        fields = dialog.controls
+        groups = {
+            "edge_roughness_on": (("edge_rms_nm", 0, 1., 100), ("edge_corr_nm", .1, 10., 10000),
+                                  ("edge_seed", 0, 42, 2147483647)),
+            "defect_on": (("defect_x_nm", -32768, 0., 32768), ("defect_y_nm", -32768, 0., 32768),
+                          ("defect_radius_nm", .1, 12., 32768), ("defect_height_nm", -10, .5, 10),
+                          ("defect_depth", 1, 5, 1000)),
+        }
+        for switch, params in groups.items():
+            self.assertFalse(fields[switch].isChecked())
+            self.assertTrue(all(not fields[key].isEnabled() for key, *_ in params))
+            fields[switch].click()
+            for key, low, default, high in params:
+                with self.subTest(key=key):
+                    box = fields[key]
+                    self.assertTrue(box.isEnabled())
+                    self.assertEqual((box.minimum(), box.value(), box.maximum()), (low, default, high))
+                    for value in (low, high):
+                        box.setValue(value)
+                        result = dialog.config()[key]
+                        self.assertEqual(result, value)
+                        self.assertIs(type(result), type(default))
+            fields[switch].click()
+            for key, _, _, high in params:
+                self.assertFalse(fields[key].isEnabled())
+                self.assertEqual(dialog.config()[key], high)
+            fields[switch].click()
+        fields["defect_height_nm"].setValue(-.375)
+        fields["tmm_on"].setChecked(True)
+        fields["dynamic_coating"].click()
+        for mode in ("fast", "high"):
+            dialog.mode_buttons[mode].click()
+            out = dialog.config()
+            self.assertTrue(out["edge_roughness_on"] and out["defect_on"] and out["dynamic_coating"])
+            self.assertEqual(out["defect_height_nm"], -.375)
+        self.assertEqual(self.editor(**out).config(), out)
+
+    def test_coating_and_mask_page(self):
+        dialog = self.editor()
+        last = dialog.tabs.count() - 1
+        self.assertEqual(dialog.tabs.tabText(last), "动态镀膜与掩模缺陷")
+        page = dialog.tabs.widget(last).widget()
+        for key in ("dynamic_coating", "edge_roughness_on", "edge_rms_nm", "edge_corr_nm", "edge_seed",
+                    "defect_on", "defect_x_nm", "defect_y_nm", "defect_radius_nm", "defect_height_nm",
+                    "defect_depth"):
+            self.assertTrue(page.isAncestorOf(dialog.controls[key]))
+            if key.endswith("_nm"):
+                self.assertIn("nm", dialog.controls[key].accessibleName())
+        help_text = "".join(label.text() for label in page.findChildren(Q.QLabel))
+        for term in ("TMM", "动镜", "实测 Jones 瞳优先", "4×", "NA ≤ 0.33", "二值栅格", "局部近似",
+                     "非三维全波", "晶圆侧", "掩模侧", "从表面起算"):
+            self.assertIn(term, help_text)
+
     def test_laptop_layout(self):
         dialog = self.editor(em_on=True, size=512., rcwa_method="hybrid", rcwa_adaptive=True,
-                             rcwa_order=20, compute_backend="auto")
+                             rcwa_order=20, compute_backend="auto", rcwa_eig="gpu", dynamic_coating=True,
+                             tmm_on=True, defect_on=True, edge_roughness_on=True, edge_seed=2147483647)
         dialog.resize(760, 540)
         dialog.show()
-        self.assertEqual(dialog.tabs.count(), 5)
+        self.assertEqual(dialog.tabs.count(), 6)
         for i in range(dialog.tabs.count()):
             dialog.tabs.setCurrentIndex(i)
             self.app.processEvents()
@@ -422,7 +562,20 @@ class PrecisionUiTests(unittest.TestCase):
             self.assertEqual(dialog.height(), 540)
             self.assertEqual(dialog.tabs.currentWidget().horizontalScrollBar().maximum(), 0)
             self.assertTrue(dialog.rect().contains(dialog.apply_button.geometry()))
-            self.assertGreaterEqual(dialog.notice.height(), dialog.notice.heightForWidth(dialog.notice.width()))
+            for label in (dialog.notice, dialog.backend_note):
+                self.assertGreaterEqual(label.height(), label.heightForWidth(label.width()))
+            if i == 2:
+                hint = dialog.eig_note
+                self.assertGreaterEqual(hint.height(), hint.heightForWidth(hint.width()))
+                viewport = dialog.tabs.currentWidget().viewport()
+                for key in ("rcwa_workers", "rcwa_eig"):
+                    widget = dialog.controls[key]
+                    self.assertTrue(viewport.rect().contains(widget.mapTo(viewport, widget.rect().center())))
+            if i == 5:
+                page = dialog.tabs.currentWidget()
+                page.verticalScrollBar().setValue(page.verticalScrollBar().maximum())
+                last = dialog.controls["defect_depth"]
+                self.assertTrue(page.viewport().rect().contains(last.mapTo(page.viewport(), last.rect().center())))
 
 
 if __name__ == "__main__":

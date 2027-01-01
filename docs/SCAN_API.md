@@ -1,6 +1,6 @@
 # 扫描曝光 · 轨迹规划接口
 
-本文保留 V1.96 的基线条件与接口说明。V2.0 新增的精度开关、成像 ETC 和参数示例见[精度与求解](V2_MODELS.md)，物理依据和交叉验证见[算法依据](V2_REFERENCES.md)。
+V2.2 按每场实际匀速行程等分，提供[双台六轴轨迹与系数 CSV](#双台六轴轨迹与系数-csv)。精度开关和成像 ETC 见[精度与求解](V2_MODELS.md)，物理依据见[算法依据](V2_REFERENCES.md)。
 
 ## 规划视图与取值
 
@@ -24,12 +24,14 @@
 
 截面用全片坐标（mm），Z 为指标值（nm）。保留当前场原采样位置，`valid` 为假或指标非有限处断线，不跨场插值。整条无有效值时提示「截面无有效数据」。这些视图只读取规划结果，不生成空中像或 13 × 19 曝光点阵。
 
-### 三维规划视图
+### 扫描轨迹与三维视图
 
-「三维轨迹」与「三维 NCE」复用同一次轨迹规划，无需先运行逐点曝光。拖动旋转、滚轮缩放，双击或点「重置视角」复位。全程图中高亮当前场，可用场号切换。XY 用 mm，Z 用 nm，竖向比例根据当前数据范围放大。
+「二维轨迹」左图始终显示晶圆台名义 XY。右图以本场匀速扫描起点为 0 ms，金色为进入本场的转场，灰色为稳定段，青色为匀速扫描，虚线标记扫描段边界。切换合成面、晶圆台 WS 或掩模台 RS 可分别查看高度和两向斜率，或单台的 −Z、P、R。
 
-- 晶圆台名义坐标为 (场心 X, 场心 Y + 场内 y, −z_ws)。掩模台名义坐标为 (0, 倍率 × 场内 y, −z_rs)。高度从 stage_commands 的第 1、4 列取反，不再做倍率换算。CSV 的台指令仍用原符号。名义轨迹不含完整转角耦合、横向反馈和闭环误差。
-- 规划结果仅提供晶圆侧转场 XY，图中以底面虚线投影表示。稳定段 Z 用扫描起点高度示意。未提供的独立掩模台转场和转场 Z 不做插值。
+「三维轨迹」与「三维 NCE」复用同一次轨迹规划。拖动旋转、滚轮缩放，双击或点「重置视角」复位。全程图中高亮当前场，可用场号切换。
+
+- 三维轨迹可选双台的全程或当前场。当前场包含进入该场的转场和稳定段。匀速扫描时，WS 坐标为 `(场心 X, 场心 Y + 场内 y, −z_ws)`，RS 为 `(0, M × 场内 y, −z_rs)`，M 为缩小倍率。XY 用 mm，高度用 nm，竖向采用独立比例。标题中的峰谷差只统计所选场的扫描段。
+- 两种轨迹图均使用 `stage_path.segments`。**只有单台高度绘图取负**。合成补偿高度与 CSV 中的原始台指令各自保持原符号。名义轨迹不含闭环反馈和实际跟踪误差。
 - 三维 NCE 采用每场 17 × 65 网格的几何残差 MA（光强加权均值，保留正负）及 MSD（加权标准差）。全片默认抽样显示并保留每场极值，勾选「全片全部点」显示所有有效点。统计始终使用全量有效点。单场以场心为 XY 原点，仅连接相邻有效样点，不跨场和缺测区插值。等效离焦另见二维视图。
 
 ## 调用约定
@@ -45,7 +47,7 @@ from litho.core import config
 from litho.scanning import scan
 
 c = config.defaults()
-c["scan12c"] = dict(extent="single", scheme="4", surface="matrix", bow=25.0)
+c["scan12c"] = dict(extent="single", scheme="4", surface="matrix", bow=25.0, segment_mm=4.0)
 planned = scan.run(c)
 exposure = scan.run(c, grid="exposure", planned=planned)
 assert exposure["planning"] is planned
@@ -64,7 +66,9 @@ assert exposure["valid"].shape == (1, 19, 13)
 
 曝光复用面形模型、基准、场序、样条、轨迹和动态指令。每个曝光点按自己的时刻求值，不从规划残差图插值。静态五镜始终以固定 13 列拟合，各网格按自身横坐标计算波前和灵敏度。返回的 `exposure["planning"]` 指向实际采用的规划。两份结果共享对象，请按只读使用。
 
-只有 `grid="exposure"` 会检查 `planned`。省略、传入非规划结果或签名不匹配时，函数自动重新规划。签名包括补齐后的全部扫描设置（除 `focus_step`）及顶层 `mag, na, focus, scan_tilt, aberration_on, coeff, field_coeff, arc_delta, scan_count, drift_x, drift_y`。只改剂量、图形或离焦缓存步长可复用规划，仍需重新成像。修改波前或方案后请重新调用曝光网格接口。
+只有 `grid="exposure"` 会检查 `planned`。省略、传入非规划结果或签名不匹配时，函数自动重新规划。签名涵盖生效的扫描设置（含 `segment_mm`）、面形、物镜矩阵、倍率、波前、焦移、漂移及追迹等输入。`scan12c.focus_step` 控制地图的离焦量化与缓存复用，不参与规划签名。关闭成像 ETC 时，仅改剂量或图形可复用规划。开启 `image_etc_on` 后，固定剂量、版图、源、计量目标和成像模型也参与签名。修改这些输入后请重新调用曝光网格接口。
+
+**几何复核**　以 `scan.run({})` 的默认 96 场 A 为例，规划有 90,744 个片内点，曝光网格有 20,272 个片内点，总时长约 14,541.13 ms。片内点数与[显影后可测点数](IMAGE_API.md#分方向计量与失效摘要)分开统计。
 
 ## 四种 ETC 与无补偿对照
 
@@ -78,7 +82,7 @@ assert exposure["valid"].shape == (1, 19, 13)
 | `"3"` | 双台＋动态五镜 | 在方案 2 上逐场求解 30 个刚体动态增量 |
 | `"4"` | 双台＋动态五镜＋变形镜 | 在方案 3 的求解中加入 16 个变形镜通道（内置为 4 × 4，仅响应 Z4） |
 
-`mode="plane"` 拟合 Z 和两个斜率，`"z"` 只拟合 Z。轴限值为零时该轴停用。`f.limited` 标记台面样条系数裁剪。动态求解考虑等效离焦、Z2/Z3 与漂移、正则化、行程、速率及首尾归零，迭代中的临时调焦量不写回台面。内置五镜灵敏度为教学模型，双台指令由合成平面分配得到。结果不能验证独立伺服跟踪、反馈误差或补偿后整机动力学。
+`mode="plane"` 拟合 Z 和两个斜率，`"z"` 只拟合 Z。轴限值为零时该轴停用。`f.limited` 标记合成面样条控制点发生限幅。动态镜组求解考虑等效离焦、Z2/Z3 与漂移、正则化、行程和速率。首尾回零约束针对镜组动态增量，迭代中的临时调焦量不写回台面。上表为基础方案，开启成像 ETC 后还会按固定剂量的焦面查表结果比较候选轨迹。结果不能验证独立伺服跟踪、反馈误差或补偿后整机动力学。
 
 ## 物镜灵敏度矩阵
 
@@ -123,32 +127,87 @@ planned = scan.run(c)
 - MAT 的实数数组名为 `S`，可附字符串 `units`。NPY 只存数值，物理单位文件应显式调用 `load(path, units="physical")`，以免误读。
 - `objective_matrix.make(values, units="normalized")` 生成经校验的字典，`validate(spec)` 返回原值或抛出 `ValueError`，`matrix(spec)` 读取原单位的 float64 数组。`convert(values, src, dst)` 返回换算后的数组。`CHANNELS` 和 `SCALES` 分别给出 46 个通道名和换算因子。`nominal(dm_gain=.15)` 返回形状为 `(5,13,64,46)` 的归一化内置样本，后 16 列已含所给增益。
 
+## 匀速扫描的等分与外拓
+
+`scan12c.segment_mm` 是单段最大长度，默认 4.0 mm，范围 0.5～40 mm。对 `f = planned["fields"][i]`，取场内 Y 行程 `L = abs(f.exit - f.entry)`，每场独立计算 `k = ceil(L / segment_mm)`，等分后每段长 `L/k`，历时 `f.duration/k`。L 包括裁剪后的曝光范围、两端的弓高与半缝宽、入场和退场匀速缓冲。转场及稳定等待单独计时。总行程可超过 40 mm，段数可超过 10。默认完整场为 39.5 mm，等分 10 段，每段 3.95 mm。
+
+`planned["curves"][i]` 的形状为 `(k, 7, 3)`，按扫描时间、幂次 0～6、合成面分量 `(Z, sx, sy)` 排列。Z 用 nm，斜率用 µrad（数值等于 nm/mm）。对第 j 段（从 0 起），用晶圆侧场内坐标 y 或全程绝对时间 t 求值。
+
+```text
+y_start = f.entry + j × (f.exit − f.entry) / k
+y_end   = f.entry + (j + 1) × (f.exit − f.entry) / k
+t_start = f.start + j × f.duration / k
+t_end   = f.start + (j + 1) × f.duration / k
+τ = (y − y_start) / (y_end − y_start) = (t − t_start) / (t_end − t_start)
+q(τ) = c0 + c1 τ + … + c6 τ⁶
+```
+
+反扫时 `y_end < y_start`，τ 仍从 0 增至 1。整场归一化进度为 `(j + τ)/k`。最后一个出口用末段 τ = 1。系数对应无量纲的 τ，按时间求 d 阶导数时还要除以该段时长的 d 次方。
+
+整场共用六次均匀 B 样条，内部段界保持 C⁵ 连续。按片内正权样本的过缝时刻联合拟合，平滑项惩罚控制点二阶差分。对两端缺少观测的区域，延续相邻控制点的一阶差分向外补齐控制点，再按 `z_limit, x_limit, y_limit` 限幅。扫描入口和出口允许非零速度及高阶导数。为避免欠约束外拓发散，平滑系数设为零时仍保留边缘曲率约束。坡面先验通过中心化坐标估计，仅余一行或一列有效点时，对应不可辨识的倾角取零。缓冲内的值属于模型外拓，不能当作新增测点。
+
 ## 双台调焦与调平分配
 
 `p = scan.options(c)` 中的 `p['share_z']` 对应网页 `shareZ`，表示掩模台（RS）分担合成 Z 和两个斜率的百分比。通过 `c["scan12c"]["share_z"]` 设置，范围 0～100，默认 15。取 0 时全部由晶圆台（WS）承担，取 100 时全部由掩模台承担。
 
-`plan['stage_commands'][i]` 为第 i 场的双台指令数组，形状 `(T,6)`。T 为该场匀速段的轨迹节点数，时间取 `plan['trajectory'][i][:,0]`。六列依次为 `z_ws_nm, P_ws_urad, R_ws_urad, z_rs_nm, P_rs_urad, R_rs_urad`。物镜动态增量另见 `commands[i]`。
+`planned["stage_commands"][i]` 为零基场索引 i 对应的双台指令数组，形状 `(T,6)`。T 为该场匀速段的轨迹节点数，时间取 `planned["trajectory"][i][:,0]`。六列依次为 `z_ws_nm, P_ws_urad, R_ws_urad, z_rs_nm, P_rs_urad, R_rs_urad`。物镜动态增量另见 `commands[i]`。
 
-在同一节点，取轨迹最后三列为合成高度 S（nm）、X 方向斜率 A 和 Y 方向斜率 B（μrad）。令 β = share_z / 100，M 为缩小倍率 `c["mag"]`。按网页 `encode` 的符号约定，两台的指令均按 (Z, P, R) 排列。
+在同一节点，取轨迹最后三列为合成高度 Z（nm）、X 方向斜率 sx 和 Y 方向斜率 sy（μrad）。令 β = share_z / 100，M 为缩小倍率 `c["mag"]`。两台的指令均按 (Z, P, R) 排列，P 绕 X，R 绕 Y。
 
 ```text
-WS = (−(1−β)S, −(1−β)B, +(1−β)A)
-RS = (   M²βS,    MβB,    −MβA)
+WS = (−(1−β)Z, −(1−β)sy, +(1−β)sx)
+RS = (   M²βZ,    Mβsy,    −Mβsx)
 ```
 
-折算到晶圆侧，Z 分量引起的几何离焦变化为 `z_ws_nm − z_rs_nm / M² = −S`。两个斜率也按相同比例互补。只改变 `share_z` 会改变两台各自的指令，合成补偿面和 NCEz 保持不变。
+折算到晶圆侧，Z 分量引起的几何离焦变化为 `z_ws_nm − z_rs_nm / M² = −Z`。由两台指令还原斜率时，`sx = R_ws − R_rs/M`，`sy = P_rs/M − P_ws`。只改变 `share_z` 会改变两台各自的指令，合成补偿面和 NCEz 保持不变。
+
+## 双台六轴轨迹与系数 CSV
+
+```python
+from litho.scanning import stage_path, stage_csv
+
+# 使用上文的 planned，Python 场索引从 0 开始
+parts = stage_path.segments(planned, 0)
+coeff = stage_path.stage_coefficients(planned, 0)
+assert coeff.shape == (len(planned["curves"][0]), 7, 12)
+assert parts["transfer"].shape == (0, 13)
+stage_csv.write_coefficients("scan_coefficients.csv", planned)
+```
+
+`stage_coefficients(r, i)` 返回匀速段的 `(k, 7, 12)` 升幂系数，段界和 τ 与合成面相同。末维先 WS 后 RS，各为 `X, Y, Z, P, R, Yaw`。X、Y 为名义位置（mm），Z 为原始指令 `z_ws, z_rs`（nm），三个角为 µrad。RS 的 X 和两台的 Yaw 为零。即使某台分担比例为零，仍保留其名义 XY 运动。
+
+`segments(r, i)` 按下表返回三个浮点数组，每行先列全程绝对时间 `t_ms`，再列上述 12 轴。各段形状为 `(N, 13)`，空段为 `(0, 13)`。相邻非空段均保留共用端点，拼接为严格递增时间序列时应只保留一次交界节点。
+
+| 键 | 范围与衔接 |
+|---|---|
+| `transfer` | 从上一场扫描出口到本场稳定段起点。首场为空。名义 XY 按九次 Bézier 连接，RS 的 Y 按场内坐标独立连接。Z、P、R 根据两端位置和一至四阶时间导数衔接，必要时缩短端部导数项作用区间并加密采样，保持 C⁴ 连续。 |
+| `settle` | 从本场扫描入口向前推算 `wait` ms。Y 保持匀速，Z、P、R 向前延续最多一个扫描分段的时长，更早部分保持常值。`wait=0` 时为空，转场直接连到扫描入口。 |
+| `scan` | 从 `entry` 到 `exit`，含前后缓冲。沿用 `trajectory[i]` 的时间节点及 `stage_commands[i]` 的双台指令。 |
+
+规划页提供三种 CSV，均使用带 BOM 的 UTF-8。界面在后台写入同目录临时文件，成功后替换目标文件。
+
+- **导出点阵 CSV** 逐点输出规划网格坐标、片内标志、面形高度、几何 NCEz 与等效离焦的 MA、MSD 及方案信息。
+- **导出轨迹 CSV** 按场和阶段输出 `segments` 的全部节点。原 16 列顺序不变，`X_mm, Y_mm` 为 WS 名义坐标，`Z_nm, X斜率_μrad, Y斜率_μrad` 为合成面。转场和稳定段按双台指令折回晶圆侧。原有 `z_ws_nm, P_ws_urad, R_ws_urad, z_rs_nm, P_rs_urad, R_rs_urad` 保留，方案列后追加 `X_ws_mm, Y_ws_mm, Yaw_ws_urad, X_rs_mm, Y_rs_mm, Yaw_rs_urad`，共 22 列。
+- **导出六阶系数** 调用 `stage_csv.write_coefficients(path, result, progress=None, cancel=None)`。仅导出匀速扫描，每段 12 行，按场、段、台、轴排列。`field_id, segment_id` 从 1 起，`y_start_mm, y_end_mm` 为晶圆侧场内 Y，`t_start_ms, t_end_ms` 为绝对时间。按 `unit` 读取 `c0` 至 `c6`。末列 `1/n` 等于本场的 `1/k`，用于换算整场进度，无需乘到段内多项式上。取消抛出 `InterruptedError`，原文件保留。
+
+六阶系数表的 17 列按以下顺序写入，`stage` 取 `WS` 或 `RS`，`axis` 取上述六轴名。
+
+```text
+field_id,segment_id,stage,axis,unit,y_start_mm,y_end_mm,t_start_ms,t_end_ms,c0,c1,c2,c3,c4,c5,c6,1/n
+```
 
 ## 结果字段与符号
 
 晶圆靠近物镜时离焦 f 为正，沿出射光传播方向的轴向位移为 ΔZ = −f。台面补偿已在 NCEz 中扣除。对每个缝内样本，先算传播离焦，再算近轴等效离焦（单位 nm）。
 
 ```text
-NCEz = height − reference − 合成台面高度
+h = sag × (x / 13)² + pos × slit / 2
+NCEz = height − reference − (Z + sx × x + sy × h)
 f = NCEz + c["focus"] + pos × c["scan_tilt"]
 f_eff = f + 4√3 × Z4 / NA²
 ```
 
-Z4 为该位置和时刻的第四项 Fringe 系数（单位 RMS 基底，含所选方案的静态及动态响应）。正 Z4 增大等效离焦。若要抵消这一增量，所需的离焦改变量为负。[晶圆成像](IMAGE_API.md#轴向虚化横向波动与实际成像)用 f 和完整波前传播，等效离焦供补偿和诊断使用。
+x 是场内 X，h 是晶圆点相对弧缝顶点的 Y 偏移，均用 mm。将该点的场内 Y 减去 h，得到曝光时刻的扫描位置，在此求值 `Z, sx, sy`。Z4 为该位置和时刻的第四项 Fringe 系数（单位 RMS 基底，含所选方案的静态及动态响应）。正 Z4 增大等效离焦。若要抵消这一增量，所需的离焦改变量为负。[晶圆成像](IMAGE_API.md#轴向虚化横向波动与实际成像)用 f 和完整波前传播，等效离焦供补偿和诊断使用。
 
 令 `F` 为场数，`R,C` 为当前网格行列数，`S = samples × sub`。默认 96 场 A、5 个缝内样本。`extent` 可选 `"96"/"shift"/"87"/"single"/"custom"`。首场向 +Y，`route="nn"` 可重排后续场。场序按访问顺序，行从 −Y 到 +Y，列从 −X 到 +X，索引从 0 开始。
 
@@ -157,7 +216,7 @@ Z4 为该位置和时刻的第四项 Fringe 系数（单位 RMS 基底，含所�
 - `pos, weights` 为 `(S,)`，按缝内 Y 递增的小区中心归一化位置和中心列的归一化权重。`weights_by_x` 为 `(C,S)`，各列的权重和为 1。计算场内第 k 列的 MA、MSD 和成像时使用 `weights_by_x[k]`。`time, nce` 为 `(F,R,C,S)`，分别是绝对时刻 ms 和几何残差 nm，片外为 NaN。正扫样本时刻递减，反扫递增，无需翻转权重。
 - `ma, msd` 是 NCEz 的曝光加权均值、标准差。`focus_ma, focus_msd` 对逐样本的 `f_eff` 做相同统计。仅一个正权样本时两种标准差均为 NaN。
 - `fields[i]` 给出中心 `x,y`、方向 `sign`、场内起止 Y `entry,exit`、匀速段起止时刻 `start,end` 和此前转场耗时 `transfer`。`path` 为 `(P,3)` 的绝对时间、弧缝顶点全片 X、Y，含转场和稳定段。总时长包括转场、等待、缓冲和扫描。
-- `curves[i]` 为合成台面样条，`trajectory[i]` 为匀速段 `(N,5)`，依次为时间 ms、场内 Y mm、Z nm、X 和 Y 方向斜率 μrad。`commands[i]` 在方案 0～2 为 `None`，方案 3、4 为同时间节点的 `(N,46)` 动态增量。前 30 列按 M1、M2、M3、M4、M6 各 Tx、Ty、Tz、Rx、Ry、Rz 排列，后 16 列仅方案 4 启用。
+- `curves[i]` 为合成台面分段升幂系数 `(k,7,3)`，`trajectory[i]` 为匀速段 `(N,5)`，依次为时间 ms、场内 Y mm、Z nm、X 和 Y 方向斜率 μrad。`commands[i]` 在方案 0～2 为 `None`，方案 3、4 为同时间节点的 `(N,46)` 动态增量。前 30 列按 M1、M2、M3、M4、M6 各 Tx、Ty、Tz、Rx、Ry、Rz 排列，后 16 列仅方案 4 启用。
 - `etc` 在方案 0、1 为 `None`。其余方案的 `etc.static` 为 30 项静态指令，已计入 `etc.wave`，形状 `(C,S,64)`。`etc.sensitivity` 形状为 `(C,S,64,46)`，用于把动态增量映射到波前。
 
 ## 单场镜组时序

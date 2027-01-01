@@ -1,9 +1,13 @@
-"""公开六镜结构的中心场零位镀膜 Jones 瞳，物理参考 NA 0.33。
+"""公开六镜结构的投影镀膜 Jones 瞳，物理参考 NA 0.33。
 
-较小 NA 取对应的实际光线，较大 NA 的归一化瞳映射到参考 NA 0.33。
+参考模式为中心场零位，较小 NA 取内圈，较大 NA 映射到参考 NA 0.33。
+动态模式仅用于四倍缩小、NA ≤ 0.33。入瞳匹配和转心为估计值，缺少
+实际光阑和遮挡数据，超出母面归一化半径按不通光处理。
 默认周期按各镜主光线调谐，固定膜厚，不随光线、场点或位姿调整。
 只积累偏振与镀膜复相位，几何 OPD 由成像器处理。
 """
+import warnings
+
 import numpy as np
 from scipy.ndimage import map_coordinates, spline_filter
 
@@ -48,8 +52,12 @@ def _trace(c, pupil):
         point, d, _, _ = mirror_trace._reflect(i, point, d, np.zeros(3), np.eye(3), None)
         rays.append(d)
 
+    return _transport(c, np.stack(rays))
+
+
+def _transport(c, rays):
+    """按通过六镜的实际方向传输两支横向基，保留偏振耦合与复相位。"""
     # 反射前后单位方向之和为两倍切向分量。
-    rays = np.stack(rays)
     sine = .5*np.linalg.norm(rays[:-1]+rays[1:], axis=-1)
     rs, rp = _reflection(c, sine)
     field = _basis(rays[0])
@@ -72,7 +80,10 @@ def _trace(c, pupil):
         es = s_amp[:, None]*np.einsum("ki,kij->kj", s, field)
         ep = p_amp[:, None]*np.einsum("ki,kij->kj", pin, field)
         field = s[:, :, None]*es[:, None, :] + pout[:, :, None]*ep[:, None, :]
-    return _basis(rays[-1]).transpose(0, 2, 1) @ field
+    result = _basis(rays[-1]).transpose(0, 2, 1) @ field
+    if not np.isfinite(result).all():
+        raise FloatingPointError("六镜镀膜 Jones 矩阵含非有限值")
+    return result
 
 
 def _reference_grid(tuned):
@@ -117,11 +128,12 @@ def _freeze(value):
     return type(value), value
 
 
-def sample(c, x, y):
-    """按有序归一化瞳坐标和膜系复用结果，限制追迹与 TMM 的临时数组。"""
-    na = float(c.get("na", .33))
-    if not 0 < na <= 1:
-        raise ValueError("na 应在 (0, 1] 内")
+def _coating_key(c):
+    return _freeze({k: c[k] for k in ("wavelength", "ml_layers", "ml_pairs",
+                                      "ml_substrate", "tuned_coatings") if k in c})
+
+
+def _reference(c, x, y, na):
     # 只对已验证的默认 Mo/Si 膜系使用固定密度插值。小批量和其他膜系
     # 直接分块计算，以免稀疏级次触发建表或漏掉自定义膜系的窄峰。
     # Optics 清场批量与各源级次数通常不同，按同一视野估算级次数，
@@ -138,8 +150,7 @@ def sample(c, x, y):
         coeff = cached_response(("coating_pupil", "default_grid", tuned),
                                 lambda: _reference_grid(tuned))
     else:
-        coating = _freeze({k: c[k] for k in ("wavelength", "ml_layers", "ml_pairs",
-                                             "ml_substrate") if k in c})
+        coating = _coating_key(c)
     result = np.empty((x.size, 2, 2), complex)
     for start in range(0, x.size, _BLOCK):
         block = slice(start, start + _BLOCK)
@@ -150,6 +161,128 @@ def sample(c, x, y):
         if coeff is not None:
             result[block] = _interpolate(coeff, pupil)
         else:
-            key = ("coating_pupil", tuned, coating, pupil.tobytes())
+            key = ("coating_pupil", "reference", coating, pupil.tobytes())
             result[block] = cached_response(key, lambda: _trace(c, pupil))
     return result
+
+
+class PupilDomainWarning(RuntimeWarning):
+    """有射线超出公开面形的适用范围，投影瞳相应位置已置零。"""
+
+
+def _dynamic_block(c, field, slit, pose, pupil):
+    rays, missed = mirror_trace.pupil_rays(field, slit, pose, pupil)
+    result = np.zeros((len(pupil), 2, 2), complex)
+    if rays.shape[1]:
+        result[missed == 0] = _transport(c, rays)
+    return result, missed
+
+
+def _dynamic(c, x, y, na):
+    if na > _REFERENCE_NA or float(c.get("mag", 4.)) != 4.:
+        raise ValueError("动态镀膜仅支持四倍缩小且 NA ≤ 0.33 的公开六镜处方")
+    field, slit, pose, _ = mirror_trace._key(
+        c, c.get("_field_x_mm", 0.), c.get("_slit_pos", 0.), None)
+    key = ("coating_pupil", "dynamic", field, slit, pose, na, _coating_key(c))
+    result = np.empty((x.size, 2, 2), complex)
+    missed = np.empty(x.size, dtype=np.uint8)
+    for start in range(0, x.size, _BLOCK):
+        block = slice(start, start + _BLOCK)
+        pupil = np.column_stack((x[block], y[block])) / _REFERENCE_NA
+        # 与 Optics 的闭圆盘边缘容差一致，不收缩正缝侧的有效瞳。
+        radius = np.hypot(*pupil.T)
+        limit = na/_REFERENCE_NA
+        if np.any(radius > limit*np.sqrt(1+3e-12) + 4*np.spacing(limit)):
+            raise ValueError("动态镀膜方向余弦超出配置 NA")
+        pupil /= np.maximum(1., radius/limit)[:, None]
+        result[block], missed[block] = cached_response(
+            (*key, pupil.tobytes()), lambda: _dynamic_block(c, field, slit, pose, pupil))
+    return result, missed
+
+
+def _losses(missed):
+    counts = np.bincount(missed, minlength=7)
+    lost = {f"M{i}": int(counts[i]) for i in range(1, 7) if counts[i]}
+    return lost, max(lost, key=lost.get, default=None)
+
+
+def sample(c, x, y):
+    """按像方方向余弦返回 (N,2,2) 镀膜矩阵。实测图优先级由 jones 决定。
+
+    dynamic_coating 时读取 _field_x_mm、_slit_pos、mirror_pose，缺省为零。
+    越界样本置零并告警，含缓存命中。diagnostics 可查询首个越界镜面。
+    """
+    x, y, na = _coordinates(c, x, y)
+    if not c.get("dynamic_coating"):
+        return _reference(c, x, y, na)
+    result, missed = _dynamic(c, x, y, na)
+    if missed.any():
+        lost, main = _losses(missed)
+        warnings.warn(f"动态镀膜有 {sum(lost.values())}/{len(missed)} 条射线超出面形归一化半径，"
+                      f"对应 Jones 瞳已置零，首要限制为 {main}。", PupilDomainWarning,
+                      stacklevel=2)
+    return result
+
+
+def _coordinates(c, x, y):
+    na = float(c.get("na", _REFERENCE_NA))
+    if not 0 < na <= 1:
+        raise ValueError("na 应在 (0, 1] 内")
+    x, y = np.asarray(x), np.asarray(y)
+    if (x.ndim != 1 or x.shape != y.shape or x.dtype.kind not in "iuf"
+            or y.dtype.kind not in "iuf" or not np.isfinite(x).all() or not np.isfinite(y).all()):
+        raise ValueError("瞳坐标须为等长有限一维实数组")
+    return x.astype(float, copy=False), y.astype(float, copy=False), na
+
+
+def diagnostics(c, x=None, y=None):
+    """默认用 36×80 个等面积点，也可传入实际级次的像方方向余弦。
+
+    pass_fraction 是六镜几何通过条数占比，first_miss 按原序记录首个
+    越界镜号（0 通过）。mean_power 是全体样本等权非偏振功率，含零值，
+    在掩模、标量切趾和清场定标之前。实测图、单位瞳和高 NA 映射没有
+    对应的几何通过信息。limiting_mirror 按首个越界点数最多的镜面统计，
+    并列时取光路中靠前者。只有表面归一化半径约束，未建模实际光阑。
+    与 sample 一样，独立调用省略 tmm_on 时按启用镀膜计算。
+    """
+    from . import jones
+
+    if x is None and y is None:
+        r = np.sqrt((np.arange(36)+.5)/36)
+        uv = (r[:, None]*np.exp(2j*np.pi*np.arange(80)/80)).ravel()
+        x, y = float(c.get("na", _REFERENCE_NA))*np.array([uv.real, uv.imag])
+    x, y, na = _coordinates(c, x, y)
+    if not x.size:
+        raise ValueError("通过率诊断至少需要一个瞳点")
+    table = jones._measured_map(c)
+    missed = None
+    if table is not None:
+        mode = "measured"
+        matrix = jones._measured(table, x, y, na)
+    elif not c.get("tmm_on", True):
+        mode = "identity"
+        matrix = np.eye(2)[None]
+    elif c.get("dynamic_coating"):
+        mode = "dynamic"
+        matrix, missed = _dynamic(c, x, y, na)
+    else:
+        mode = "reference"
+        if na <= _REFERENCE_NA and float(c.get("mag", 4.)) == 4.:
+            # 诊断时也按中心场零位实追，不能用插值表是否非零判断几何通过。
+            center = dict(c, _field_x_mm=0., _slit_pos=0., mirror_pose=np.zeros(30))
+            matrix, missed = _dynamic(center, x, y, na)
+        else:
+            matrix = _reference(c, x, y, na)
+    power = np.sum(abs(matrix)**2, axis=(1, 2))/2
+    passed = None if missed is None else int(np.count_nonzero(missed == 0))
+    lost, main = ({}, None) if missed is None else _losses(missed)
+    if missed is None:
+        limitation = "当前投影瞳没有对应的逐射线几何通过数据。"
+    else:
+        limitation = "按公开面形的归一化半径判定，入瞳匹配和转心为估计值，未计实际光阑和遮挡。"
+        if main:
+            limitation = f"首要限制为 {main}，有 {lost[main]} 条射线在此首次越界。" + limitation
+    return dict(mode=mode, total=x.size, passed=passed, limitation=limitation,
+                pass_fraction=None if passed is None else passed/x.size,
+                first_miss=None if missed is None else missed.tolist(),
+                rejected_by_mirror=lost, limiting_mirror=main, mean_power=float(power.mean()))

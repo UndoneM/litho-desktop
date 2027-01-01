@@ -51,8 +51,13 @@ def _measured(table, x, y, na):
     return val[..., 0] + 1j*val[..., 1]
 
 
+def _measured_map(c):
+    table = c.get("jones_map") if c.get("jones_on", True) else None
+    return table if table is not None and len(table) else None
+
+
 def _six_mirrors(c, x, y):
-    """中心场六镜逐面追迹。默认分镜调谐，NA 超过 0.33 时使用参考 NA 0.33。"""
+    """默认中心场零位，dynamic_coating 启用逐场逐姿态六镜 TMM。"""
     from .coating_pupil import sample
 
     return sample(c, x, y)
@@ -78,8 +83,8 @@ def vectors(c, x, y, z, index, mask_jones=None):
             raise ValueError("mask_jones 应为有限的 K×2×2 复矩阵")
         field = mask @ field
 
-    table = c.get("jones_map", []) if c.get("jones_on", True) else None
-    if table is not None and len(table):
+    table = _measured_map(c)
+    if table is not None:
         field = _measured(table, x, y, float(c.get("na", .33))) @ field
     elif c.get("tmm_on", False):
         field = _six_mirrors(c, x, y) @ field

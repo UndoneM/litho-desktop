@@ -1,166 +1,22 @@
-"""CAD 只读栅格计量。所有距离为晶圆侧 nm，数组第 0 行在视场下方。"""
-from dataclasses import dataclass
+"""CAD 只读栅格与矢量计量。所有距离为晶圆侧 nm，数组第 0 行在视场下方。"""
+from pathlib import Path
 
 import numpy as np
-from scipy import ndimage as ndi
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
 from PySide6.QtWidgets import (
-    QAbstractItemView, QDialog, QDoubleSpinBox, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QComboBox, QFileDialog, QGridLayout, QSizePolicy,
+    QDialog, QDoubleSpinBox, QHBoxLayout, QHeaderView,
     QLabel, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget,
 )
 
-import litho.imaging.layout as layout
+from litho.cad.mrc import Rules, check_layout, export_report
 
 
-_LIMIT = 100  # 每类独立限量，防止高频位图挤掉其他检查项。
-
-
-@dataclass(frozen=True)
-class Site:
-    kind: str
-    x: float
-    y: float
-    value: float
-    detail: str
-
-    @property
-    def unit(self):
-        return "nm²" if self.kind in ("孤岛", "亮区") else "nm"
-
-
-def _runs(mask):
-    """水平和垂直逐像素取较短弦长，忽略直通视场外的背景段。"""
-    n = len(mask)
-    spans = np.full(mask.shape, n+1, np.uint16)
-    for bits, out in ((mask, spans), (mask.T, spans.T)):
-        for start in range(0, n, 64):
-            block = bits[start:start+64]
-            cuts = np.ones((len(block), n+1), bool)
-            cuts[:, 1:-1] = block[:, :-1] != block[:, 1:]
-            y, x = np.nonzero(cuts)
-            same = y[:-1] == y[1:]
-            left, right = x[:-1][same], x[1:][same]
-            length = right-left
-            exterior = ((left == 0) | (right == n)) & ~block[y[:-1][same], left]
-            values = np.where(exterior, n+1, length).astype(np.uint16)
-            dest = out[start:start+len(block)]
-            np.minimum(dest, np.repeat(values, length).reshape(block.shape), out=dest)
-    return spans
-
-
-def _clips(c, half):
-    """越界距离按原始包围盒计，定位点落在视场最近边上。"""
-    if c.get("pattern", "HV") != "custom":
-        return
-    data = c.get("layout", [])
-    if isinstance(data, list):
-        data = {"shapes": data}
-
-    def bounds():
-        for i, raw in enumerate(data.get("shapes", []), 1):
-            row = layout.normalize(raw)
-            if isinstance(row, dict):
-                pts = np.asarray(row["points"])
-                l, b = pts.min(axis=0)
-                r, t = pts.max(axis=0)
-            else:
-                x, y, w, h, _ = row
-                l, r, b, t = x-w/2, x+w/2, y-h/2, y+h/2
-            yield f"图元 {i}", l, r, b, t
-        ink = data.get("ink")
-        if ink and float(ink["size"]) > 2*half:
-            axis, size = layout.grid(ink)
-            bits = layout.unpack_ink(ink, axis)
-            if bits.any():
-                x = np.flatnonzero(bits.any(axis=0))
-                y = np.flatnonzero(bits.any(axis=1))
-                d = size/len(axis)/2
-                yield "位图", axis[x[0]]-d, axis[x[-1]]+d, axis[y[0]]-d, axis[y[-1]]+d
-
-    for name, l, r, b, t in bounds():
-        edges = [(-l, l, (b+t)/2), (r, r, (b+t)/2),
-                 (-b, (l+r)/2, b), (t, (l+r)/2, t)]
-        extent, x, y = max(edges)
-        if extent > half:
-            outside = r <= -half or l >= half or t <= -half or b >= half
-            note = "完全在视场外" if outside else "包围盒越界"
-            yield Site("裁切", np.clip(x, -half, half), np.clip(y, -half, half),
-                       extent-half, f"{name} {note}，标记为边界投影，读数为最大越界量")
-
-
-def analyze(c, width=10., gap=10., island=100., margin=5.):
-    """返回全图计量、按类别统计的区域数和有限数量的定位点。"""
-    axis, size = layout.grid(c)
-    n = len(axis)
-    dx = size/n
-    mask = layout.raster(c) >= .5
-    area = int(mask.sum()) * dx**2
-    perimeter = sum(int(np.count_nonzero(np.diff(mask, axis=i))) for i in (0, 1))
-    perimeter += sum(int(edge.sum()) for edge in (mask[0], mask[-1], mask[:, 0], mask[:, -1]))
-    sites, counts = [], {}
-    for i, site in enumerate(_clips(c, size/2)):
-        if i < _LIMIT:
-            sites.append(site)
-        counts["裁切"] = i+1
-
-    def regions(kind, values, selected, note):
-        labels, count = ndi.label(selected)
-        counts[kind] = count
-        if not count:
-            return
-        # 对相邻告警合并，每个区域定位到实际最小值所在像素。
-        for i, box in enumerate(ndi.find_objects(labels, max_label=min(_LIMIT, count)), 1):
-            local = np.where(labels[box] == i, values[box], n+2)
-            y, x = np.unravel_index(local.argmin(), local.shape)
-            sites.append(Site(kind, axis[box[1].start+x], axis[box[0].start+y],
-                              local[y, x]*dx, note))
-
-    spans = _runs(mask)
-    minima = []
-    for kind, fg, limit, note in (
-        ("线宽", mask, width, "亮区水平或垂直最短弦"),
-        ("间距", ~mask, gap, "两侧均有亮区的水平或垂直暗段"),
-    ):
-        value = int(spans.min(where=fg, initial=n+1))
-        minima.append(value*dx if value <= n else None)
-        regions(kind, spans, fg & (spans <= n) & (spans < limit/dx), note)
-    del spans
-    edge = np.minimum(np.arange(n), np.arange(n)[::-1]).astype(np.uint16)
-    distances = np.minimum.outer(edge, edge)
-    nearest = int(distances.min(where=mask, initial=n+1))
-    regions("边界", distances, mask & ((distances < margin/dx) | (distances == 0)),
-            "亮像素外沿到最近视场边界的距离，接触边界始终提示")
-    del distances
-
-    labels, components = ndi.label(mask)
-    pixels = np.bincount(labels.ravel(), minlength=components+1)
-    small = np.flatnonzero(pixels[1:] * dx**2 < island) + 1
-    counts["孤岛"] = len(small)
-    # 先列小孤岛，再列普通亮区。即使孤岛排在大量普通图形之后也能定位。
-    lookup = np.zeros(components+1, np.int32)
-    ids = small[:_LIMIT]
-    lookup[ids] = np.arange(1, len(ids)+1)
-    for kind, subset, index in (
-        ("孤岛", ids, lookup[labels] if len(ids) else None),
-        ("亮区", range(1, min(components, _LIMIT)+1), labels),
-    ):
-        if not len(subset):
-            continue
-        for j, box in enumerate(ndi.find_objects(index, max_label=len(subset)), 1):
-            ident = subset[j-1]
-            if kind == "亮区" and pixels[ident]*dx**2 < island:
-                continue
-            ys, xs = box
-            w, h = xs.stop-xs.start, ys.stop-ys.start
-            y = ys.start
-            x = xs.start + (labels[y, xs] == ident).argmax()
-            sites.append(Site(kind, axis[x], axis[y], pixels[ident]*dx**2,
-                              f"亮区 {ident} · 包围盒 {w*dx:g} × {h*dx:g} nm，定位于首个亮像素"))
-    return dict(mask=mask, size=size, pitch=dx, area=area, perimeter=perimeter*dx,
-                components=components, width=minima[0], gap=minima[1],
-                margin=nearest*dx if nearest <= n else None, counts=counts, sites=sites)
+def analyze(c, width=10., gap=10., island=100., margin=5., **options):
+    """保留原 CAD 调用方式，新增规则用命名参数传入。"""
+    return check_layout(c, Rules(width, gap, island, margin, **options))
 
 
 class Map(QWidget):
@@ -250,11 +106,11 @@ class Dialog(QDialog):
     def __init__(self, parent, c):
         super().__init__(parent)
         self.config = c
-        self.setWindowTitle("计算光刻工具 · 版图几何计量与设计规则检查（DRC）初筛")
-        self.resize(1060, 690)
+        self.setWindowTitle("计算光刻研究工具 · 制造规则检查（MRC / DRC）研究初筛")
+        self.resize(1140, 760)
         self.setStyleSheet("""
             QDialog { background:#f4f9fc; }
-            QLabel, QDoubleSpinBox, QPushButton, QTableWidget { color:#153452; font-size:14px; }
+            QLabel, QComboBox, QDoubleSpinBox, QPushButton, QTableWidget { color:#153452; font-size:14px; }
             QDoubleSpinBox, QPushButton, QTableWidget { background:white; border:1px solid #bfd5e3; }
             QDoubleSpinBox, QPushButton { padding:5px; border-radius:4px; }
             QPushButton:hover, QPushButton#run { background:#007d82; color:white; }
@@ -263,49 +119,74 @@ class Dialog(QDialog):
         """)
         main = QVBoxLayout(self)
         main.setContentsMargins(18, 16, 18, 16)
-        main.setSpacing(12)
-        rules = QHBoxLayout()
+        main.setSpacing(8)
+        rules = QGridLayout()
         self.inputs = []
-        for name, default, tip in (
-            ("最小线宽", 10, "最小线宽（CD）按亮区水平或垂直的最短连续像素长度检查。"),
-            ("最小净间距", 10, "最小净间距（Space）只检查两侧都有亮区的水平或垂直暗段。"),
-            ("孤岛面积", 100, "孤岛面积按四连通亮区计算，面积低于阈值时标记。"),
-            ("边界净距", 5, "边界净距从亮像素外沿量到最近的视场边界。触边始终标记。"),
-        ):
+        self.fields = {}
+        defaults = Rules()
+        for i, (key, name, tip) in enumerate((
+            ("width", "最小线宽", "最小线宽（CD）取亮区水平或垂直最短弦。另查原始矩形短边和椭圆短轴。"),
+            ("gap", "最小净间距", "最小净间距（Space）取两侧都有亮区的水平或垂直暗段。另查原始矩形间的正间隙。"),
+            ("island", "孤岛面积", "低于阈值的四连通亮区，含触边部分。"),
+            ("margin", "边界净距", "从亮像素外沿量到视场边界。零也提示触边。"),
+            ("hole", "孔洞面积", "与视场外不连通的八连通暗区，面积小于阈值时提示。"),
+            ("burr", "毛刺尺度", "方形开运算的核边长向上取整到像素。细桥和斜边也可能命中。"),
+            ("notch", "缺口宽度", "外部暗区中两端属于同一亮区的水平或垂直窄段。"),
+            ("edge", "矢量短边", "矩形、三角形和多边形原始边长，未做并集。"),
+            ("angle", "最小夹角", "原始矢量夹角和栅格轮廓近似夹角，均取较小一侧。"),
+            ("radius", "圆角半径", "栅格三点外接圆估计，另查矢量椭圆最小曲率半径。"),
+            ("grid", "制造格距", "以视场中心为原点，检查轮廓拐点、原始顶点与椭圆轴端。"),
+        )):
             label = QLabel(name)
             label.setToolTip(tip)
-            rules.addWidget(label)
+            row, col = divmod(i, 4)
+            rules.addWidget(label, row, col*2)
             box = QDoubleSpinBox()
             box.setToolTip(tip)
-            box.setDecimals(3)
-            box.setRange(0, 1e9)
-            box.setValue(default)
-            box.setSuffix(" nm²" if name == "孤岛面积" else " nm")
+            box.setDecimals(4)
+            box.setRange(0, 180 if key == "angle" else 1e9)
+            box.setValue(getattr(defaults, key))
+            box.setSuffix(" °" if key == "angle" else " nm²" if key in ("island", "hole") else " nm")
             box.setMinimumWidth(105)
+            box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             box.valueChanged.connect(self._dirty)
-            rules.addWidget(box, 1)
+            rules.addWidget(box, row, col*2+1)
+            rules.setColumnStretch(col*2+1, 1)
+            self.fields[key] = box
             self.inputs.append(box)
         self.run = QPushButton("重新检查")
         self.run.setObjectName("run")
         self.run.clicked.connect(self.refresh)
-        rules.addWidget(self.run)
+        rules.addWidget(self.run, 2, 6, 1, 2)
         main.addLayout(rules)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
-        self.summary.setToolTip("像素步长为晶圆侧每个像素的边长。\n"
-                                "亮区面积占比为全视场内亮像素数与总像素数之比。")
         main.addWidget(self.summary)
         body = QHBoxLayout()
         self.view = Map()
         body.addWidget(self.view, 1)
         right = QVBoxLayout()
+        tools = QHBoxLayout()
+        self.filter = QComboBox()
+        self.filter.setToolTip("按规则筛选表格和地图。可单独导出所选规则。")
+        self.filter.currentIndexChanged.connect(self._filter)
+        tools.addWidget(self.filter, 1)
+        self.export_one = QPushButton("导出本项…")
+        self.export_one.clicked.connect(lambda: self._export(self.filter.currentData()))
+        tools.addWidget(self.export_one)
+        self.export = QPushButton("导出全部…")
+        self.export.clicked.connect(lambda: self._export())
+        tools.addWidget(self.export)
+        right.addLayout(tools)
         self.status = QLabel()
         self.status.setWordWrap(True)
         right.addWidget(self.status)
-        self.table = QTableWidget(0, 5)
-        self.table.setMinimumWidth(460)
-        self.table.setHorizontalHeaderLabels(["项目", "X (nm)", "Y (nm)", "实测值", "单位"])
+        self.table = QTableWidget(0, 6)
+        self.table.setMinimumWidth(500)
+        self.table.setHorizontalHeaderLabels(["项目", "X (nm)", "Y (nm)", "实测值", "单位", "来源"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -321,10 +202,9 @@ class Dialog(QDialog):
         right.addWidget(self.detail)
         body.addLayout(right, 1)
         main.addLayout(body, 1)
-        hint = QLabel("仅作栅格近似初筛，非工业 DRC 规则，不能用于流片签核。线宽和净间距取横纵连续像素长度，"
-                      "斜边与圆角可能误报，斜向间隙和亚像素结构可能漏检。\n"
-                      "亮区按四连通计面积，周长含孔洞及视场截边。低于阈值时提示，触边始终标记。"
-                      "裁切按原始图元和位图亮区包围盒判断。每类最多列 100 处。")
+        hint = QLabel("晶圆侧有限视场 · 研究初筛，不能用于制造签核。零关闭阈值，触边、裁切、点接触和退化仍提示。"
+                      "栅格按横纵弦量宽度和间距，斜向和亚像素结构可能漏检。角度、毛刺与圆角为近似值。"
+                      "矢量按合并前的原始图元计量，位图不支持矢量规则。每类最多列出并导出 100 处，保留总数。")
         hint.setWordWrap(True)
         main.addWidget(hint)
         foot = QHBoxLayout()
@@ -340,25 +220,62 @@ class Dialog(QDialog):
 
     def _dirty(self):
         self.status.setText("阈值已修改，当前仍显示上次结果。请点击「重新检查」。")
+        self.export.setEnabled(False)
+        self.export_one.setEnabled(False)
+
+    def _export(self, kind=None):
+        name = f"MRC-{kind}" if kind else "MRC"
+        path, fmt = QFileDialog.getSaveFileName(
+            self, "计算光刻研究工具 · 导出制造规则报告", name, "JSON 报告 (*.json);;CSV 表格 (*.csv)")
+        if not path:
+            return
+        if not Path(path).suffix:
+            path += ".csv" if "csv" in fmt else ".json"
+        try:
+            export_report(self.result, path, kind=kind)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "计算光刻研究工具 · 导出失败", str(error))
 
     def refresh(self):
-        result = analyze(self.config, *(box.value() for box in self.inputs))
+        result = analyze(self.config, **{k: box.value() for k, box in self.fields.items()})
+        self.result = result
         self.view.load(result)
+        self.export.setEnabled(True)
         self.summary.setText(
-            f"像素步长 {result['pitch']:.5g} nm　亮区 {result['components']} 个　"
-            f"面积 {result['area']:.7g} nm²　亮区面积占比 {result['mask'].mean():.2%}　"
+            f"晶圆侧 · {result['input']}　像素步长 {result['pitch']:.5g} nm　亮区 {result['components']} 个　"
+            f"孔洞 {result['holes']} 个　面积 {result['area']:.7g} nm²　亮区面积占比 {result['mask'].mean():.2%}　"
             f"周长 {result['perimeter']:.7g} nm\n"
             f"最小线宽（CD） {_nm(result['width'])} nm　最小净间距（Space） {_nm(result['gap'])} nm　"
             f"边界净距 {_nm(result['margin'])} nm")
+        self.summary.setToolTip("\n".join(result["notes"]))
         counts = result["counts"]
-        alerts = "　".join(f"{_site_label(key)} {num}" for key, num in counts.items() if num)
-        self.status.setText("热区分布　" + alerts if alerts else "当前阈值下未检出热区")
+        total = sum(counts.values())
+        omitted = sum(result["truncated"].values())
+        tail = " · ".join(result["warnings"]) or "同一点可能命中多项规则"
+        self.status.setText(f"共 {total} 条告警 · 省略 {omitted} 处定位 · {tail}")
+        previous = self.filter.currentData()
+        self.filter.blockSignals(True)
+        self.filter.clear()
+        self.filter.addItem("所有规则与亮区")
+        for kind, count in counts.items():
+            state = result["skipped"].get(kind, f"{count} 处")
+            self.filter.addItem(f"{_site_label(kind)} · {state}", kind)
+        self.filter.addItem("普通亮区", "亮区")
+        self.filter.setCurrentIndex(max(0, self.filter.findData(previous)))
+        self.filter.blockSignals(False)
+        self._filter()
+
+    def _filter(self):
+        key = self.filter.currentData()
+        self.export_one.setEnabled(self.export.isEnabled() and key in self.result["counts"])
+        sites = [s for s in self.result["sites"] if not key or s.kind == key]
+        self.view.sites = sites
         self.table.setRowCount(0)
         self.table.setRowCount(len(self.view.sites))
         for i, site in enumerate(self.view.sites):
             short = _site_label(site.kind)
             term = _site_label(site.kind, full=True)
-            for j, text in enumerate((short, _nm(site.x), _nm(site.y), _nm(site.value), site.unit)):
+            for j, text in enumerate((short, _nm(site.x), _nm(site.y), _nm(site.value), site.unit, site.source)):
                 cell = QTableWidgetItem(text)
                 cell.setTextAlignment(Qt.AlignCenter)
                 cell.setToolTip(f"{term}\n{site.detail}")
@@ -370,8 +287,18 @@ class Dialog(QDialog):
     def home(self):
         self.table.setCurrentCell(-1, -1)
         self.view.focus_site(-1)
-        self.detail.setText("空版图，未采到亮像素。" if not self.view.sites else
-                            "相邻同类告警合并定位。普通亮区列出面积，点击可查看包围盒。")
+        key = self.filter.currentData()
+        if key in self.result["skipped"]:
+            text = self.result["skipped"][key]
+        elif key in self.result["truncated"]:
+            text = f"本规则只列前 {self.result['limit']} 处，省略 {self.result['truncated'][key]} 处。"
+        elif not self.result["components"] and not self.view.sites:
+            text = "空版图，未采到亮像素。"
+        elif not self.view.sites:
+            text = "本项无定位点。"
+        else:
+            text = "选择规则可同步筛选地图和表格。点击一行查看位置和测量方法。"
+        self.detail.setText(text)
 
     def select(self, row):
         self.table.selectRow(row)
@@ -383,7 +310,7 @@ class Dialog(QDialog):
             site = self.view.sites[row]
             self.view.focus_site(row)
             term = _site_label(site.kind, full=True)
-            self.detail.setText(f"{term}　({_nm(site.x)}, {_nm(site.y)}) nm　{site.detail}")
+            self.detail.setText(f"{term} · {site.source}　({_nm(site.x)}, {_nm(site.y)}) nm　{site.detail}")
 
 
 def show_drc(parent, c):
@@ -391,7 +318,7 @@ def show_drc(parent, c):
     try:
         dialog = Dialog(parent, c)
     except (ValueError, TypeError, OverflowError) as error:
-        QMessageBox.warning(parent, "版图无法计量", str(error))
+        QMessageBox.warning(parent, "计算光刻研究工具 · 版图无法计量", str(error))
         return
     try:
         dialog.exec()

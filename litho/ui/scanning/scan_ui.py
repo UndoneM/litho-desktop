@@ -1,5 +1,6 @@
 """扫描规划与成像 ETC。结果只用于预览和导出，接受时仅写入参数。"""
 from copy import deepcopy
+from math import ceil
 from litho.core import precision
 from litho.core.config import snapshot
 import csv
@@ -14,6 +15,7 @@ from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 
 import litho.scanning.scan as scan
+from litho.scanning import stage_path
 import litho.imaging.slit_profile as slit_profile
 import litho.scanning.wafer_inputs as wafer_inputs
 from litho.ui.imaging.slit_map_ui import SlitMapPanel
@@ -42,6 +44,7 @@ QPushButton:hover, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {border
 QPushButton:disabled {color: #859cab; background: #e5edf3}
 QPushButton#primary {background: #007e88; color: white; padding: 7px 18px; border: none}
 QPushButton#primary:hover {background: #00676f}
+QPushButton#primary:disabled {color: #647d91; background: #e5edf3}
 """
 CHOICES = {
     "extent": [("96", "96 场 A · 10 行"), ("shift", "96 场 B · 9 行"), ("87", "87 场 · 9 行"),
@@ -139,7 +142,8 @@ def _rcwa_details(c):
         + ("" if local else "（全域未启用）"),
         f"混合严格块比例 {settings['rcwa_fraction']*100:g}%"
         + ("" if settings["rcwa_method"] == "hybrid" else "（未启用）"),
-        f"FFT、RCWA 矩阵乘与线性方程设置 {str(c.get('compute_backend', 'cpu')).upper()} · 特征分解 CPU",
+        f"FFT、RCWA 矩阵乘与线性方程设置 {str(c.get('compute_backend', 'cpu')).upper()} · "
+        f"特征分解 {str(c.get('rcwa_eig','auto')).upper()} · 光源线程 {c.get('rcwa_workers') or '自动'}",
     ]
     try:
         if local:
@@ -247,6 +251,8 @@ _DM = "变形镜（DM，Deformable Mirror）"
 _PV = "峰谷差（PV，Peak-to-Valley）是最大值与最小值之差。"
 
 _PARAM_TIPS = {
+    "segment_mm": "每场按匀速行程除以最大段长，向上取整后等分。含入场和退场缓冲，不含转场与稳定段。"
+                  "各段按时间顺序编号，正反扫的段内参数 τ 均从 0 到 1。",
     "jerk": "加加速度（Jerk）是加速度随时间的变化率。",
     "samples": "沿像方缝宽等分，每个分区输入一个相对光强值。改变分区数时按原始光强插值。",
     "sub": "在每个分区内细分曝光时间，均分该区权重。时间子采样不改变分区中心间距或输入点数。",
@@ -325,19 +331,61 @@ class Job(QThread):
             self.error = str(exc) or type(exc).__name__
 
 
-def _export_file(path, result, trajectory, progress, cancel):
+def _export_file(path, result, kind, progress, cancel):
     # 在目标目录写临时文件，取消或写入失败时保留原文件。
     dest = Path(path)
     with NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as file:
         temp = Path(file.name)
     try:
-        export_csv(temp, result, trajectory, progress=progress, cancel=cancel)
+        if kind == "coefficients":
+            from litho.scanning.stage_csv import write_coefficients
+            write_coefficients(temp, result, progress=progress, cancel=cancel)
+        else:
+            export_csv(temp, result, kind == "path", progress=progress, cancel=cancel)
         if cancel():
             raise InterruptedError
         temp.replace(dest)
         return dest
     finally:
         temp.unlink(missing_ok=True)
+
+
+_PHASES = (("transfer", "转场", GOLD), ("settle", "稳定", "#657794"), ("scan", "扫描", TEAL))
+
+
+def _compensation(r, i, phase, data):
+    """扫描沿用原始合成值，转场和稳定段按双台分配关系折回晶圆侧。"""
+    if phase == "scan":
+        return r["trajectory"][i][:, 2:5]
+    mag = stage_path._mag(r)
+    z_ws, p_ws, r_ws = data[:, 3:6].T
+    z_rs, p_rs, r_rs = data[:, 9:12].T
+    return np.column_stack((z_rs / mag**2 - z_ws, r_ws - r_rs / mag, p_rs / mag - p_ws))
+
+
+def _write_trajectory(out, r, progress, cancel):
+    # 保留原 16 列的顺序。两台各补 X、Y、Yaw，Z 始终导出指令值。
+    out.writerow(["场号", "阶段", "时间_ms", "X_mm", "Y_mm", "Z_nm", "X斜率_μrad", "Y斜率_μrad",
+                  "z_ws_nm", "P_ws_urad", "R_ws_urad", "z_rs_nm", "P_rs_urad", "R_rs_urad",
+                  "方案编号", "补偿方案", "X_ws_mm", "Y_ws_mm", "Yaw_ws_urad", "X_rs_mm", "Y_rs_mm", "Yaw_rs_urad"])
+    code = r["settings"]["scheme"]
+    total = len(r["fields"])
+    for i in range(total):
+        if cancel and cancel():
+            raise InterruptedError
+        if progress:
+            progress(i / total, f"正在导出轨迹 CSV · 第 {i+1}/{total} 场")
+        parts = stage_path.segments(r, i)
+        for phase, label, _ in _PHASES:
+            data = parts[phase]
+            combined = _compensation(r, i, phase, data)
+            for j, (axes, plane) in enumerate(zip(data, combined, strict=True)):
+                if j % 256 == 0 and cancel and cancel():
+                    raise InterruptedError
+                out.writerow([i+1, label, *axes[:3], *plane, *axes[3:6], *axes[9:12], code, scan.SCHEMES[code],
+                              *axes[1:3], axes[6], *axes[7:9], axes[12]])
+    if progress:
+        progress(1., f"轨迹 CSV · 共 {total} 场")
 
 
 def export_csv(path, result, trajectory=False, *, progress=None, cancel=None):
@@ -347,8 +395,10 @@ def export_csv(path, result, trajectory=False, *, progress=None, cancel=None):
     with open(path, "w", encoding="utf-8-sig", newline="") as file:
         out = csv.writer(file)
 
-        total = (sum(len(f.path)-2 + len(t) for f, t in zip(r["fields"], r["trajectory"]))
-                 if trajectory else r["valid"].size)
+        if trajectory:
+            _write_trajectory(out, r, progress, cancel)
+            return
+        total = r["valid"].size
         written = 0
 
         def row(values):
@@ -361,23 +411,13 @@ def export_csv(path, result, trajectory=False, *, progress=None, cancel=None):
             written += 1
             out.writerow([*values, code, scan.SCHEMES[code]])
 
-        if trajectory:
-            out.writerow(["场号", "阶段", "时间_ms", "X_mm", "Y_mm", "Z_nm", "X斜率_μrad", "Y斜率_μrad",
-                          "z_ws_nm","P_ws_urad","R_ws_urad","z_rs_nm","P_rs_urad","R_rs_urad","方案编号", "补偿方案"])
-            for i, f in enumerate(r["fields"]):
-                for t, x, y in f.path[:-3]:
-                    row([i+1, "转场", t, x, y, *([""]*9)])
-                row([i+1, "稳定", *f.path[-3], *([""]*9)])
-                for (t, y, z, sx, sy), stage in zip(r["trajectory"][i], r["stage_commands"][i]):
-                    row([i+1, "扫描", t, f.x, f.y+y, z, sx, sy, *stage])
-        else:
-            out.writerow(["场号", "行", "列", "X_mm", "Y_mm", "片内", "高度_nm", "NCEz_MA_nm", "NCEz_MSD_nm",
-                          "等效离焦_MA_nm", "等效离焦_MSD_nm", "方案编号", "补偿方案"])
-            for i, j, k in np.ndindex(r["valid"].shape):
-                idx = i, j, k
-                values = (r[key][idx] for key in ("height", "ma", "msd", "focus_ma", "focus_msd"))
-                row([i+1, j+1, k+1, r["x"][idx], r["y"][idx], int(r["valid"][idx]),
-                              *(x if np.isfinite(x) else "" for x in values)])
+        out.writerow(["场号", "行", "列", "X_mm", "Y_mm", "片内", "高度_nm", "NCEz_MA_nm", "NCEz_MSD_nm",
+                      "等效离焦_MA_nm", "等效离焦_MSD_nm", "方案编号", "补偿方案"])
+        for i, j, k in np.ndindex(r["valid"].shape):
+            idx = i, j, k
+            values = (r[key][idx] for key in ("height", "ma", "msd", "focus_ma", "focus_msd"))
+            row([i+1, j+1, k+1, r["x"][idx], r["y"][idx], int(r["valid"][idx]),
+                 *(x if np.isfinite(x) else "" for x in values)])
 
 
 class Editor(Q.QDialog):
@@ -389,7 +429,7 @@ class Editor(Q.QDialog):
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
         self.setObjectName("scan")
         self.setStyleSheet(STYLE)
-        self.setWindowTitle("计算光刻工具 · 扫描轨迹规划")
+        self.setWindowTitle("计算光刻研究工具 · 扫描轨迹规划")
         if not embedded:
             self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint)
         self.resize(1260, 820)
@@ -548,7 +588,11 @@ class Editor(Q.QDialog):
         footer = Q.QHBoxLayout()
         root.addLayout(footer)
         self.exports = [_button(footer, "导出点阵 CSV", lambda: self.export(False)),
-                        _button(footer, "导出轨迹 CSV", lambda: self.export(True))]
+                        _button(footer, "导出轨迹 CSV", lambda: self.export(True)),
+                        _button(footer, "导出六阶系数", lambda: self._save_csv("coefficients"), True)]
+        self.exports[1].setToolTip("导出转场、稳定和扫描各段的双台六轴指令。Z 保留原始指令符号。")
+        self.exports[2].setToolTip("导出各场匀速扫描段的 WS / RS 六轴系数 CSV（含前后缓冲）。"
+                                   "按段内 τ 升幂排列，反扫时 τ 仍从 0 到 1。")
         footer.addStretch()
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
@@ -672,7 +716,7 @@ class Editor(Q.QDialog):
             else:
                 w = Q.QDoubleSpinBox()
                 w.setDecimals(4 if key in ("origin", "bow", "x_limit", "y_limit") else 3)
-                if key in ("slit", "sag", "pre", "post", "smooth"):
+                if key in ("slit", "sag", "pre", "post", "segment_mm", "smooth"):
                     w.setSingleStep(.1)
             w.setRange(*scan.RANGES[key])
             w.setValue(value)
@@ -697,7 +741,13 @@ class Editor(Q.QDialog):
         f = self._page("场序")
         for key, label in (("extent", "曝光范围"), ("route", "扫描策略"),
                            ("edge", "边缘行程"), ("speed", "扫描速度 mm/s"), ("wait", "稳定等待 ms"),
-                           ("pre", "入场缓冲 mm"), ("post", "退场缓冲 mm"), ("vmax", "速度上限 mm/s"),
+                           ("pre", "入场缓冲 mm"), ("post", "退场缓冲 mm")):
+            self._add(f, key, label)
+        self._add(f, "segment_mm", "最大段长 mm")
+        self.segment_info = _label("")
+        self.segment_info.setToolTip(_PARAM_TIPS["segment_mm"])
+        f.addRow(self.segment_info)
+        for key, label in (("vmax", "速度上限 mm/s"),
                            ("aw", "晶圆加速度 m/s²"), ("am", "掩模加速度 m/s²"), ("jerk", "加加速度 m/s³")):
             self._add(f, key, label)
         f.addRow(_label("首场向 +Y。转场用九次 Bézier 曲线，按名义单轴速度、加速度和加加速度上界校验。"
@@ -757,8 +807,8 @@ class Editor(Q.QDialog):
         f.addRow(self.mirrors)
         self.expand.toggled.connect(self._expand)
         self._expand(False)
-        f.addRow(_label("弧缝朝 +Y，反扫保持形状。各区间均分自身权重。整场六次样条联合拟合，限制控制系数。"
-                         "行程含缓冲、缝宽和两倍弓高，最多 40 mm。"))
+        f.addRow(_label("弧缝朝 +Y，反扫保持形状。各区间均分自身权重。"
+                         "按「场序」中的最大段长等分匀速行程，整场联合拟合六阶曲线。"))
         f = self._page("面形")
         for key, label in (("datum", "初始基准"), ("origin", "指定高度 nm"), ("surface", "面形模型"),
                            ("xyz_method", "XYZ 处理"), ("degree", "拟合总阶"), ("bow", "边缘弯曲 nm"),
@@ -983,6 +1033,11 @@ class Editor(Q.QDialog):
         self.xyz_info.setVisible(xyz and self.large_xyz)
         self.inputs["xyz_method"].setEnabled(xyz)
         self._update_slit()
+        length = (33 + self.inputs["slit"].value() + 2*self.inputs["sag"].value()
+                  + self.inputs["pre"].value() + self.inputs["post"].value())
+        count = ceil(length / self.inputs["segment_mm"].value() - 1e-12)
+        self.segment_info.setText(f"完整行程 {length:g} mm，等分 {count} 段（含前后缓冲）。"
+                                  "边缘场按实际行程计算。")
         self.inputs["degree"].setEnabled(get("surface") == "matrix" or (xyz and get("xyz_method") == "fit"))
         self.inputs["bow"].setEnabled(get("surface") == "matrix")
         self.inputs["origin"].setEnabled(get("datum") == "manual")
@@ -1100,11 +1155,14 @@ class Editor(Q.QDialog):
                 Q.QMessageBox.warning(self, "模板保存失败", str(exc))
 
     def export(self, trajectory):
-        name = "scan_path.csv" if trajectory else "scan_nce.csv"
-        path, _ = Q.QFileDialog.getSaveFileName(self, "导出结果", name, "CSV (*.csv)")
+        self._save_csv("path" if trajectory else "nce")
+
+    def _save_csv(self, kind):
+        title = "导出六阶系数" if kind == "coefficients" else "导出结果"
+        path, _ = Q.QFileDialog.getSaveFileName(self, title, f"scan_{kind}.csv", "CSV (*.csv)")
         self.settings_changed()
         if path and self.result is not None:
-            self._start(_export_file, (path, self.result, trajectory))
+            self._start(_export_file, (path, self.result, kind))
 
     def _status(self, text):
         self.summary.setText(text)
@@ -1236,13 +1294,19 @@ class Editor(Q.QDialog):
             weights = np.atleast_2d(r["weights"])
         total = weights.shape[1]
         lit = np.count_nonzero(weights, axis=1)
+        counts = [len(curve) for curve in r.get("curves", ())]
+        segments = ""
+        if counts:
+            low, high = min(counts), max(counts)
+            span = str(low) if low == high else f"{low}～{high}"
+            segments = f" · 每场等分 {span} 段"
         integration = f"狭缝积分 {settings['samples']} 分区 × {settings['sub']} 子采样 = {total} 点"
         if lit.min() < total:
             active = str(lit.min()) if lit.min() == lit.max() else f"每列 {lit.min()}～{lit.max()}"
             integration += f"（{active} 点有光）"
         self._status(f"{self.scheme.currentText()} · {len(r['fields'])} 场 · {inside.sum():,} 个片内点 · "
                      f"总计 {r['total']/1000:.3f} s · 转场 {transfer/1000:.3f} s\n"
-                     + integration + (f" · {limited} 场补偿系数触限" if limited else "")
+                     + integration + segments + (f" · {limited} 场补偿系数触限" if limited else "")
                      + (" · 没有片内点" if not ma.size else
                         " · 单个有效样本无法估计 MSD" if not msd.size else "")
                      + f"\n基准 {r['reference']:.5g} nm · 几何 NCEz 最大 |MA| {peak} nm · 最大 MSD {spread} nm")
@@ -1318,7 +1382,8 @@ class Editor(Q.QDialog):
         self.detail.setToolTip({
             0: _NCE_STATS if interactive else f"{_NCE_STATS}\n{_FOCUS}",
             1: f"{_NCE_STATS}\n{_FOCUS}",
-            2: f"{_WS}\n{_RS}\n{_PV}" if interactive else f"{_WS}\n{_RS}",
+            2: f"{_WS}\n{_RS}\n{_PV}" if interactive else
+               f"{_WS}\n{_RS}\n时间零点为本场匀速扫描起点，负时间为前序转场和稳定段。虚线标记等分边界。",
             3: f"{_PV}\n均方根（RMS，Root Mean Square）用于表示拟合残差的大小。",
             5: f"Tx、Ty、Tz 为平移，Rx、Ry、Rz 为转动。\n{_DM}",
         }.get(tab, ""))
@@ -1615,47 +1680,61 @@ class Editor(Q.QDialog):
         ax = fig.add_subplot(layout[:, 0])
         f = r["fields"][i]
         frame = self._wafer(ax, f)
-        ax.set_title("弧缝轨迹  ·  青色扫描 / 金色转场")
-        for a, b, color in ((0, -3, GOLD), (-3, -1, "#8a9cad"), (-2, None, TEAL)):
-            parts = [g.path[a:b, 1:] for g in r["fields"] if len(g.path[a:b]) > 1]
-            ax.add_collection(LineCollection(parts, colors=color, lw=1.1))
+        ax.set_title("晶圆台名义轨迹 · XY")
+        paths = [stage_path.segments(r, j) for j in range(len(r["fields"]))]
+        for phase, label, color in _PHASES:
+            parts = [p[phase][:, 1:3] for p in paths if len(p[phase]) > 1]
+            ax.add_collection(LineCollection(parts, colors=color, lw=1.2, label=label))
+        # 长转场或较长的稳定等待可能使名义路径越过晶圆图的默认边界。
+        ax.set_xlim(min(-170, ax.dataLim.xmin-5), max(170, ax.dataLim.xmax+5))
+        ax.set_ylim(min(-173, ax.dataLim.ymin-5), max(173, ax.dataLim.ymax+5))
         for number, g in enumerate(r["fields"], 1):
             ax.text(g.x+2, g.y, str(number), fontsize=7, color=INK)
         arrow = ax.annotate("", (f.x, f.y+f.exit), (f.x, f.y+f.entry),
                             arrowprops=dict(arrowstyle="->", color=INK, lw=2))
-        lines = []
+        plots = []
         for j in range(3):
             plot = fig.add_subplot(layout[j, 1])
-            lines.append(plot.plot([], [], color=TEAL)[0])
+            lines = {key: plot.plot([], [], color=color, label=label)[0] for key, label, color in _PHASES}
+            dividers = LineCollection([], transform=plot.get_xaxis_transform(), colors=TEAL,
+                                      lw=.7, alpha=.28, linestyles=":", zorder=1)
+            plot.add_collection(dividers, autolim=False)
             plot.grid(alpha=.2)
-        lines[-1].axes.set_xlabel("场内时间 / ms")
-        self._trajectory_axes = frame, arrow, lines
+            plots.append((plot, lines, dividers))
+        plots[-1][0].set_xlabel("相对扫描起点的时间 / ms")
+        self._trajectory_axes = frame, arrow, plots, paths
         return self._update_trajectory(r, i)
 
     def _update_trajectory(self, r, i):
-        # 路线和场号不随选场变化，保留原坐标轴并重新计算三条曲线的范围。
-        frame, arrow, lines = self._trajectory_axes
+        frame, arrow, plots, paths = self._trajectory_axes
         f = r["fields"][i]
         frame.set_xy((f.x-13, f.y-16.5))
         arrow.xy = f.x, f.y+f.exit
         arrow.set_position((f.x, f.y+f.entry))
-        t, _, z, sx, sy = r["trajectory"][i].T
-        axis = ((z, "Z / nm"), (sx, "X 斜率 / μrad"), (sy, "Y 斜率 / μrad"))
         stage = self.stage_box.currentIndex()
-        if stage:
-            start = (stage-1)*3
-            cmd = r["stage_commands"][i][:,start:start+3]
-            axis = zip(cmd.T, ("Z / nm", "P (X) / μrad", "R (Y) / μrad"))
-        for line, (v, unit) in zip(lines, axis):
-            plot = line.axes
-            line.set_data(t-f.start, v)
+        units = (("−Z / nm", "P (X) / μrad", "R (Y) / μrad") if stage else
+                 ("Z / nm", "X 斜率 / μrad", "Y 斜率 / μrad"))
+        for phase, _, _ in _PHASES:
+            data = paths[i][phase]
+            if stage:
+                start = 3 if stage == 1 else 9
+                values = data[:, start:start+3] * (-1, 1, 1)
+            else:
+                values = _compensation(r, i, phase, data)
+            for (_, lines, _), v in zip(plots, values.T):
+                lines[phase].set_data(data[:, 0] - f.start, v)
+        count = len(r["curves"][i])
+        boundaries = [[(t, 0), (t, 1)] for t in np.linspace(0, f.duration, count+1)[1:-1]]
+        for (plot, _, dividers), unit in zip(plots, units):
+            dividers.set_segments(boundaries)
             plot.relim()
             plot.autoscale_view()
             plot.set_ylabel(unit)
-        lines[0].axes.title.set_text(self.stage_box.currentText() + ("  ·  系数触限" if f.limited else ""))
-        return (f"前序转场 {f.transfer:.2f} ms    扫描行程 {abs(f.exit-f.entry):.3f} mm    "
-                + ("匀速段指令增量，双台 Z 向上为正。掩模台分担 " + f"{r['settings']['share_z']:g}%。"
-                   if stage else "灰色为稳定段。上方可切换 WS 与 RS 的调焦调平指令。"))
+        plots[0][0].title.set_text(self.stage_box.currentText() + ("  ·  系数触限" if f.limited else ""))
+        length = abs(f.exit-f.entry)
+        return (f"金色转场 {f.transfer:.2f} ms · 灰色稳定 {r['settings']['wait']:g} ms · "
+                f"青色扫描 {length:.3f} mm（含缓冲，等分 {count} 段，每段 {length/count:.3f} mm）。"
+                + ("图示高度为 −Z，CSV 保留原始 Z 指令。" if stage else "合成补偿面已折算到晶圆侧。"))
 
     def _surface(self, fig, r):
         a = fig.add_subplot(121)

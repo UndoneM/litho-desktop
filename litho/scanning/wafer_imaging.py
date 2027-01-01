@@ -12,7 +12,8 @@ import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.zernike as zernike
 from litho.scanning.etc_optics import _wave, z4_focus_scale
-from litho.scanning.image_etc import SRAF_LIMIT, measurement_inputs, rcwa_report, sraf_peak
+from litho.scanning.image_etc import SRAF_LIMIT, coating_pose, measurement_inputs, rcwa_report, sraf_peak
+from litho.scanning.objective_matrix import SCALES
 
 
 _log = logging.getLogger(__name__)
@@ -23,13 +24,23 @@ def _check(cancel):
         raise InterruptedError("晶圆曝光已取消")
 
 
-def _corrected_engine(c, mask, cancel, *, batch=True):
-    """一次曝光只建一条光路。各样本只改变相位，狭缝积分后再展开。"""
-    # Optics._path 已含逐源偏振、RCWA 复振幅、Jones 瞳和清场归一化。
-    # 不能随台面位移或动态指令重建掩模、清场和源响应。
-    model = optics.Optics(dict(c, scan_on=False, slit_map_on=False, aberration_on=False,
-                               _trace_applied=True),
-                          mask, cancel=cancel)
+def _corrected_engine(c, mask, cancel, *, batch=True, first_pupil=None):
+    """固定瞳复用整条光路。动态瞳逐样本定标，仍在小网格积分后统一展开。"""
+    cfg = dict(c, scan_on=False, slit_map_on=False, aberration_on=False,
+               _trace_applied=True)
+
+    def build(pupil):
+        if pupil is None:
+            return optics.Optics(cfg, mask, cancel=cancel)
+        x_mm, slit, pose = pupil
+        actual = dict(cfg, _field_x_mm=x_mm, _slit_pos=slit,
+                      mirror_pose=np.frombuffer(pose, dtype=float).tolist())
+        return optics.Optics(actual, mask, cancel=cancel)
+
+    # 第一条实际光路也用于公共的网格展开和 RCWA 诊断。其它镜姿不能沿用
+    # 它的清场功率和矢量瞳。逐源掩模谱仍由电磁响应缓存按掩模参数共享。
+    model = build(first_pupil)
+    batch = batch and first_pupil is None
     m = model.m
     count = len(model.beams)
     # 常规尺寸合并各源的通光级次，一批 FFT。大瞳或密集源退回逐源传播，
@@ -54,21 +65,24 @@ def _corrected_engine(c, mask, cancel, *, batch=True):
         scale = 2*np.pi/model.size
         source_weights = model.beams[:, 2]
 
-    @lru_cache(maxsize=min(2048, (24 << 20)//(8*m*m+1024)))
-    def power(coeff_bytes, dx, dy, focus):
+    overhead = 1408 if first_pupil is not None else 1024
+
+    @lru_cache(maxsize=min(2048, (24 << 20)//(8*m*m+overhead)))
+    def power(coeff_bytes, dx, dy, focus, pupil=None):
         _check(cancel)
         coeff = np.frombuffer(coeff_bytes, dtype=float)
         if not batch:
+            current = model if pupil == first_pupil else build(pupil)
             # 直接调用 _power，不使用仅按焦面索引的 image 缓存。
             params = ((0., *coeff), dx, dy, 0.)
-            if params not in model.fields:
-                model._remaining += sum(a.nbytes+320 for a in model._phases.values())
-                model._phases.clear()
-                model.fields = {params: 1.}
+            if params not in current.fields:
+                current._remaining += sum(a.nbytes+320 for a in current._phases.values())
+                current._phases.clear()
+                current.fields = {params: 1.}
             total = np.zeros((m, m))
             correction = np.zeros_like(total) if count > 16 else None
-            for k, weight in enumerate(model.beams[:, 2]):
-                total = optics._accumulate(total, weight*model._power(k, focus), correction)
+            for k, weight in enumerate(current.beams[:, 2]):
+                total = optics._accumulate(total, weight*current._power(k, focus), correction)
             return total
         phase = np.einsum("i,ij->j", coeff, basis) + slope*focus
         if dx or dy:
@@ -111,7 +125,7 @@ def _command_sampler(plan, shape, nt):
     def sample(index, column, live):
         field, point = divmod(index, shape[1]*shape[2])
         if commands[field] is None:
-            return None
+            return None, None
         t, q, nodes = trajectory(field)
         time = times[field, point//shape[2], column, live]
         if not np.isfinite(time).all():
@@ -120,7 +134,8 @@ def _command_sampler(plan, shape, nt):
         lo = u.astype(int)
         values = q[lo]+(u-lo)[:, None]*(q[np.minimum(lo+1, len(t)-1)]-q[lo])
         response = sensitivity[column] if len(live) == nt else sensitivity[column, live]
-        return np.einsum("sjk,sk->sj", response, values)
+        # 同一次时间插值同时用于波前和刚体姿态。DM 只参与波前。
+        return np.einsum("sjk,sk->sj", response, values), values[:, :30]
 
     return sample
 
@@ -216,12 +231,16 @@ def _expose(c, plan, index, progress, cancel, mask):
     slits = {x: _Slit(weights_by_x[x], offset, tilt, shifts) for x in np.flatnonzero(counts)}
     jobs = sum(int(counts[x])*len(slit.live) for x, slit in slits.items())
     etc = plan.get("etc")
+    static_pose = coating_pose(c, getattr(etc, "static", None))
+    # 曝光点阵为场内 X，不能使用晶圆绝对坐标或规划点阵的列间距。
+    axis = np.linspace(-12., 12., nx) if nx > 1 else np.zeros(1)
+    if nx == 1 and static_pose is not None:
+        axis[0] = c.get("_field_x_mm", 0.)
     dynamic = None
     if etc is None:
         if nx != 13 and c.get("aberration_on", True) and c.get("arc_delta") is not None:
             raise ValueError("弧场增量须对应曝光域 13 列")
-        # 只追迹本次曝光使用的列和亮点。单列局部输入取场中心。
-        axis = np.linspace(-12., 12., nx) if nx > 1 else np.zeros(1)
+        # 只追迹本次曝光使用的列和亮点。
         waves = {x: _wave(c, [axis[x]], pos[slit.live], cancel=cancel)[0]
                  for x, slit in slits.items()}
     else:
@@ -246,17 +265,13 @@ def _expose(c, plan, index, progress, cancel, mask):
     if not local_mode and c.get("pattern") == "custom" and len(points)>1:
         c = dict(c, _target_distances=(measurement_mask, resist._target_distances(measurement_mask)))
         _check(cancel)
-    # 单点精算无需预计算 63 项基底；动态整片曝光则可在各点共用。
-    intensity, model = _corrected_engine(c, mask, cancel, batch=etc is not None and not local_mode)
-    if dynamic:
-        message = (f"动态物镜 {len(points)} 点，共 {jobs} 样本 × {len(model.beams)} 光源方向，"
-                   f"最多 {jobs*len(model.beams)} 次方向传播")
-        _log.info(message)
-        if progress:
-            progress(0., message)
+    # 延迟到第一条正权样本，避免在中心场或未叠加指令的姿态上额外定标。
+    intensity = None
     note = ("逐点精算" if not step else f"规划残差按 {step:g} nm 就近量化，误差为最大离焦偏差，非线宽误差")
     note += "。离焦含设定焦移和扫描倾斜，轴向虚化为加权标准差，单样本不可估计。"
     note += "外加漂移单列。等效横向波动含 Z2/Z3，等效离焦与轴向虚化按 f + 4√3 Z4/NA² 统计。"
+    if static_pose is not None:
+        note += "动态镀膜按场内 X、缝位置和五镜实际姿态逐样本重新计算投影瞳和清场功率。"
     if c.get("stochastic_on", False):
         note += "各点共用随机种子。"
     keys = ("cd", "ler", "lwr", "epe")
@@ -264,6 +279,10 @@ def _expose(c, plan, index, progress, cancel, mask):
         out = {k: np.full(flat.size, np.nan) for k in (*keys, "focus", "blur", "error",
                                                         "motion", "effective_focus","effective_motion","effective_blur")}
         out.update(valid=np.zeros(flat.size, bool), reason=np.full(flat.size, "片外", object))
+        # 与目标汇总共用扁平索引，片外和失印保留 NaN，方向之间不共享数组。
+        directional = out["directional"] = {
+            d: {k: out[k].copy() for k in (*keys, "valid", "reason")} for d in ("H", "V")
+        }
         if guard is not None:
             out["sraf_peak"] = np.full(flat.size, np.nan)
     if etc is not None:
@@ -271,7 +290,8 @@ def _expose(c, plan, index, progress, cancel, mask):
     cache = {} if etc is None else OrderedDict()
     # 动态键含整个缝内波前，仅保留近期测量，局部精算不建立全片状态表。
     max_samples = max(len(slit.live) for slit in slits.values())
-    limit = min(2048, (8 << 20)//(1024+512*max_samples)) if etc is not None else None
+    sample_bytes = 512 + (30*8 if static_pose is not None else 0)
+    limit = min(2048, (8 << 20)//(1024+sample_bytes*max_samples)) if etc is not None else None
     unique = 0
     rows = nce.reshape(-1, len(pos))
     for done, i in enumerate(points, 1):
@@ -301,10 +321,11 @@ def _expose(c, plan, index, progress, cancel, mask):
         else:
             sampled, error = focus, 0.
         coeff = waves[column]
+        rigid = None
         if not dynamic:
             optical_key, correction, z4_trace, lateral = diagnostics[column]
         else:
-            delta_wave = dynamic(i, column, slit.live)
+            delta_wave, rigid = dynamic(i, column, slit.live)
             if delta_wave is not None:
                 coeff = coeff+delta_wave
                 if not np.isfinite(coeff).all():
@@ -313,14 +334,42 @@ def _expose(c, plan, index, progress, cancel, mask):
             # 与 Optics 一样忽略活塞。
             optical_key = coeff[:, 1:].tobytes()
         key = slit.weight_key, optical_key, sampled.tobytes()
+        if static_pose is not None:
+            # 权重键已含暗点位置，故唯一确定实际缝坐标。刚体镜姿可能在
+            # 波前灵敏度的零空间中变化，不能只按波前或量化离焦复用。
+            poses = (np.broadcast_to(static_pose, (len(weights), 30)) if rigid is None
+                     else static_pose + rigid*SCALES[:30])
+            key += (column, None if rigid is None else poses.tobytes())
         delta_eff = delta+(z4_trace-z4_trace[anchor])
         axial = float(np.sqrt(weights@((delta_eff-weights@delta_eff)**2))) if len(weights)>1 else np.nan
         if key not in cache:
             unique += 1
+            pupils = [None]*len(weights)
+            if static_pose is not None:
+                pupils = [(float(axis[column]), float(pos[k]), pose.tobytes())
+                          for k, pose in zip(slit.live, poses)]
+            if intensity is None:
+                intensity, model = _corrected_engine(
+                    c, mask, cancel, batch=etc is not None and not local_mode, first_pupil=pupils[0])
+                if dynamic or static_pose is not None:
+                    beams = len(model.beams)
+                    mode = "动态物镜" if dynamic else "静态物镜"
+                    message = (f"{mode} {len(points)} 点，共 {jobs} 样本 × {beams} 光源方向，"
+                               f"最多 {jobs*beams} 次方向传播")
+                    if static_pose is not None:
+                        message += "，动态镀膜逐样本追迹"
+                    if static_pose is not None and not local_mode:
+                        message += "，全片计算可能耗时较长"
+                        _log.warning(message)
+                    else:
+                        _log.info(message)
+                    if progress:
+                        progress(0., message)
             image = np.zeros((model.m, model.m), float)
             for j, (z, weight) in enumerate(zip(sampled, weights)):
                 _check(cancel)
-                image += weight*intensity(coeff[j, 1:].tobytes(), *slit.shifts[j], float(z))
+                image += weight*intensity(coeff[j, 1:].tobytes(), *slit.shifts[j],
+                                          float(z), pupils[j])
                 if large_map and progress:
                     fraction = (done-1+(j+1)/(len(weights)+1))/len(points)
                     progress(fraction, f"晶圆曝光 {done}/{len(points)} · 狭缝样本 {j+1}/{len(weights)}")
@@ -360,13 +409,24 @@ def _expose(c, plan, index, progress, cancel, mask):
                             motion=slit.motion, effective_focus=mean+correction,
                             effective_motion=lateral, effective_blur=axial,
                             weights=weights_by_x[column], note=note, rcwa_report=report)
-            cache[key] = values
+            # 复用同一次显影、计量及 SRAF 判定，不能用可测方向替代目标判据。
+            cache[key] = values, {d: metrics.get(d) for d in directional}
             if limit and len(cache) > limit:
                 cache.popitem(last=False)
         elif limit:
             cache.move_to_end(key)
-        for k, v in cache[key].items():
+        values, measured = cache[key]
+        for k, v in values.items():
             out[k][i] = v
+        for d, arrays in directional.items():
+            item = measured[d]
+            if item is None:
+                arrays["reason"][i] = "未返回该方向计量"
+                continue
+            for k in keys:
+                arrays[k][i] = item[k]
+            arrays["valid"][i] = item["valid"]
+            arrays["reason"][i] = item.get("reason", "")
         out["effective_motion"][i] = lateral
         out["effective_blur"][i] = axial
         out["motion"][i] = slit.motion
@@ -383,6 +443,24 @@ def _expose(c, plan, index, progress, cancel, mask):
     summary = (f"晶圆曝光完成，片内 {len(points)} 点，测量有效 {out['valid'].sum()} 点，"
                f"独立显影 {unique} 次，光学计算 {stats['images']} 次，"
                f"最大离焦偏差 {stats['max_error']:.6g} nm")
+    for d, arrays in directional.items():
+        valid = arrays["valid"]
+        count = int(valid.sum())
+        message = f"{d} 向有效 {count}/{len(points)} 点"
+        if not count:
+            reasons, counts = np.unique(arrays["reason"][flat], return_counts=True)
+            main = reasons[counts.argmax()] or "未提供原因"
+            message += f"，无有效方向指标（CD、LER、LWR、EPE），主要原因是{main}"
+        else:
+            missing = [k.upper() for k in keys if not np.isfinite(arrays[k][valid]).any()]
+            if missing:
+                message += f"，无可用的 {'、'.join(missing)}"
+        out["note"] += message + "。"
+        summary += " · " + message
+    if not out["valid"].any():
+        message = "所选目标无有效计量，请检查分方向原因及曝光工况。"
+        out["note"] += message
+        summary += " · " + message
     if guard is not None:
         peaks = out["sraf_peak"]
         unsafe = stats["sraf_unsafe"] = int(np.count_nonzero(peaks > SRAF_LIMIT))

@@ -8,12 +8,12 @@ $repo = Split-Path -Parent $PSScriptRoot
 $definition = Get-Content -LiteralPath "$repo\installer.iss" -Raw -Encoding UTF8
 if ($definition -notmatch '(?m)^#define Version "(\d+\.\d+)"') { throw 'Missing version from installer.iss' }
 $version = $Matches[1]
-$product = '计算光刻工具'
+$product = '计算光刻研究工具'
 $app = Join-Path $repo ("dist-v{0}\{1}" -f $version.Replace('.', '').PadRight(3, '0'), $product)
 $output = Join-Path (Split-Path -Parent $repo) "$product-$version"
 $setup = 'LithoDesktop-Setup-x64.exe'
 $portable = 'LithoDesktop-Windows-x64.zip'
-$target = Join-Path $repo "tmp\v210\signing-input\$Stage"
+$target = Join-Path $repo "tmp\v220\signing-input\$Stage"
 if (Test-Path -LiteralPath $target) { throw "Use a clean signing workspace: $target" }
 $files = [ordered]@{}
 if ($Stage -in 'App', 'CheckZip', 'Final') {

@@ -12,6 +12,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
+import numpy as np
+from litho.scanning import stage_csv, stage_path
 import litho.scanning.scan as scan
 import litho.ui.scanning.scan_ui as scan_ui
 import litho.scanning.wafer_inputs as wafer_inputs
@@ -220,6 +222,129 @@ class ScanUiTests(unittest.TestCase):
         d.scheme.setCurrentIndex(0)
         self.assertIsNone(d.result)
         self.assertTrue(all(not b.isEnabled() for b in d.exports))
+
+    def test_segment_length_and_empty_phases(self):
+        d = self.d
+        self.assertIn("计算光刻研究工具", d.windowTitle())
+        length = d.inputs["segment_mm"]
+        self.assertEqual((length.minimum(), length.maximum(), length.value()), (.5, 40., 4.))
+        self.assertIn("等分 10 段", d.segment_info.text())
+        length.setValue(2.)
+        d.inputs["pre"].setValue(3.)
+        d.inputs["wait"].setValue(0.)
+        self.assertIn("等分 21 段", d.segment_info.text())
+        self.assertEqual(d.config()["scan12c"]["segment_mm"], 2.)
+        d.tabs.setCurrentIndex(2)
+        self.assertTrue(d.calculate(), d.summary.text())
+        self.assertEqual(len(d.result["curves"][0]), 21)
+        self.assertIn("等分 21 段", d.summary.text())
+        self.assertIn("等分 21 段", d.detail.text())
+        for plot in d.canvas.figure.axes[1:]:
+            lines = {line.get_label(): line for line in plot.lines}
+            for name in ("转场", "稳定"):
+                self.assertEqual(len(lines[name].get_xdata()), 0)
+            self.assertEqual(len(plot.collections[0].get_segments()), 20)
+        scan_ui.export_csv(self.file, d.result, True)
+        with self.file.open(encoding="utf-8-sig") as stream:
+            self.assertEqual({row["阶段"] for row in csv.DictReader(stream)}, {"扫描"})
+        length.setValue(40.)
+        self.assertIsNone(d.result)
+        self.assertFalse(any(b.isEnabled() for b in d.exports))
+
+    def test_trajectory_phases_and_stage_csv(self):
+        config = dict(mag=5., scan12c=dict(extent="custom", centers=[[26, 33], [-26, 142]],
+                                           route="alternate", surface="poly", segment_mm=3.))
+        d = scan_ui.Editor(self.host, config)
+        d.tabs.setCurrentIndex(2)
+        self.assertTrue(d.calculate(), d.summary.text())
+        r = d.result
+        self.assertLess(r["fields"][1].sign, 0)
+        self.assertIn("等分 11～14 段", d.summary.text())
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(self.file), "")):
+            d.exports[1].click()
+        self.wait_for(lambda: not d.busy)
+        with self.file.open(encoding="utf-8-sig") as stream:
+            header, *rows = csv.reader(stream)
+        self.assertEqual(header[:16], "场号 阶段 时间_ms X_mm Y_mm Z_nm X斜率_μrad Y斜率_μrad z_ws_nm P_ws_urad "
+                         "R_ws_urad z_rs_nm P_rs_urad R_rs_urad 方案编号 补偿方案".split())
+        columns = [header.index(key) for key in (
+            "时间_ms X_ws_mm Y_ws_mm z_ws_nm P_ws_urad R_ws_urad Yaw_ws_urad "
+            "X_rs_mm Y_rs_mm z_rs_nm P_rs_urad R_rs_urad Yaw_rs_urad").split()]
+        offset = 0
+        for i, f in enumerate(r["fields"]):
+            d.field.setValue(i+1)
+            parts = stage_path.segments(r, i)
+            for phase, label in (("transfer", "转场"), ("settle", "稳定"), ("scan", "扫描")):
+                data = parts[phase]
+                if not len(data):
+                    continue
+                block = rows[offset:offset+len(data)]
+                offset += len(data)
+                self.assertTrue(all(row[:2] == [str(i+1), label] for row in block))
+                np.testing.assert_array_equal(np.array(block)[:, columns].astype(float), data)
+                plane = np.column_stack((data[:, 9]/25 - data[:, 3], data[:, 5] - data[:, 11]/5,
+                                         data[:, 10]/5 - data[:, 4]))
+                np.testing.assert_allclose(np.array(block)[:, 3:8].astype(float),
+                                           np.column_stack((data[:, 1:3], plane)), atol=1e-12)
+                for index, expected in enumerate((plane, data[:, 3:6]*(-1, 1, 1), data[:, 9:12]*(-1, 1, 1))):
+                    d.stage_box.setCurrentIndex(index)
+                    d.draw()
+                    self.assertIn(f"等分 {len(r['curves'][i])} 段", d.detail.text())
+                    for plot, values in zip(d.canvas.figure.axes[1:], expected.T):
+                        lines = {line.get_label(): line for line in plot.lines}
+                        self.assertEqual(len({line.get_color() for line in lines.values()}), 3)
+                        np.testing.assert_allclose(lines[label].get_xdata(), data[:, 0]-f.start)
+                        np.testing.assert_allclose(lines[label].get_ydata(), values, atol=1e-12)
+        self.assertEqual(offset, len(rows))
+
+    def test_coefficient_button_atomic_background_export(self):
+        d = self.d
+        button = next(b for b in d.exports if b.text() == "导出六阶系数")
+        self.assertTrue(button.isVisible())
+        self.assertFalse(button.isEnabled())
+        self.assertTrue(d.calculate(), d.summary.text())
+        self.file.write_text("original", encoding="utf8")
+
+        def start():
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(self.file), "")):
+                button.click()
+            self.assertTrue(d.busy)
+            self.assertFalse(any(b.isEnabled() for b in d.exports))
+
+        started = Event()
+        threads = []
+
+        def partial(path, result, progress, cancel):
+            threads.append(get_ident())
+            Path(path).write_text("partial", encoding="utf8")
+            progress(.5, "正在导出系数")
+            started.set()
+            deadline = monotonic()+5
+            while not cancel() and monotonic() < deadline:
+                sleep(.005)
+
+        with patch.object(stage_csv, "write_coefficients", side_effect=partial):
+            start()
+            self.wait_for(started.is_set)
+            self.assertNotEqual(threads[0], get_ident())
+            d.stop_btn.click()
+            self.wait_for(lambda: not d.busy)
+        self.assertIn("已取消", d.summary.text())
+        self.assertEqual(self.file.read_text(encoding="utf8"), "original")
+        with patch.object(stage_csv, "write_coefficients", side_effect=OSError("写入错误")):
+            start()
+            self.wait_for(lambda: not d.busy)
+        self.assertIn("写入错误", d.summary.text())
+        self.assertEqual(self.file.read_text(encoding="utf8"), "original")
+        start()
+        self.wait_for(lambda: not d.busy)
+        self.assertIn("已导出", d.summary.text())
+        with self.file.open(encoding="utf-8-sig") as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual(len(rows), 12*len(d.result["curves"][0]))
+        self.assertEqual({row["stage"] for row in rows}, {"WS", "RS"})
+        self.assertEqual(list(self.file.parent.iterdir()), [self.file])
+        self.assertTrue(button.isEnabled())
 
     def test_direct_surface_and_failed_import(self):
         d = self.d

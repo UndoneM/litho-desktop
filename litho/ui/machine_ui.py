@@ -141,7 +141,7 @@ class Editor(Q.QDialog):
         self.timer.timeout.connect(self.refresh)
         self.setObjectName("machine")
         self.setStyleSheet(_STYLE)
-        self.setWindowTitle("计算光刻工具 · 机台实测数据")
+        self.setWindowTitle("计算光刻研究工具 · 机台实测数据")
         self.resize(1010, 650)
         root = Q.QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 16)

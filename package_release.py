@@ -1,4 +1,4 @@
-"""V2.1 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V2.2 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -11,13 +11,15 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from tools import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])(?:V1\.(?:95|96)|V2\.0)(?![A-Za-z0-9]|\.\d)")
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])(?:V1\.(?:95|96)|V2\.[01])(?![A-Za-z0-9]|\.\d)")
 ROOT = licenses.ROOT
 APP = licenses.APP
-WORK = ROOT / "tmp/v210"
-OUTPUT = ROOT.parent / "计算光刻工具-2.1"
+WORK = ROOT / "tmp/v220"
+OUTPUT = ROOT.parent / "计算光刻研究工具-2.2"
 HELP = ("README.md", "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
-        "docs/V2_REFERENCES.md", "docs/V2_MODELS.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md")
+        "docs/V2_REFERENCES.md", "docs/V2_MODELS.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md",
+        "docs/RESEARCH_22.md", "docs/MASK_PHYSICS.md", "docs/MRC.md",
+        "docs/CHIP_BATCH.md", "docs/ILT.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
 
@@ -47,13 +49,25 @@ def examples():
     tiled = dict(cell, size=128., length=128., count=2, rcwa_adaptive=False,
                  rcwa_tile_nm=96., rcwa_overlap=.2, rcwa_order=2)
     presets = {
-        "20 V2.1 快速标量": precision.preset(config.defaults(), "fast"),
-        "21 V2.1 工程矢量": precision.preset(config.defaults(), "engineering"),
-        "22 V2.1 高精度小窗口": dict(precision.benchmark(), target="V"),
-        "23 V2.1 RCWA 全域自适应": dict(cell, rcwa_method="full", rcwa_adaptive=True,
+        "20 V2.2 快速标量": precision.preset(config.defaults(), "fast"),
+        "21 V2.2 工程矢量": precision.engineering_example(),
+        "26 工程模式 96场双向线条": dict(precision.engineering_example(),
+            scan12c=dict(extent="96", scheme="1", segment_mm=4.)),
+        "27 伴随逆向光刻": dict(precision.engineering_example(), opc_method="ilt",
+            rounds=1, ilt_steps=4, n=128, source_count=9, smo_on=False, sraf_on=False),
+        "28 曲线 OPC": dict(precision.engineering_example(), opc_method="curve",
+            rounds=1, ilt_steps=4, n=128, source_count=9, smo_on=False, sraf_on=False),
+        "29 掩模粗糙度与膜内缺陷": dict(precision.engineering_example(), n=512,
+            edge_roughness_on=True, edge_rms_nm=1.5, defect_on=True, source_count=9),
+        "30 逐场六镜偏振": dict(precision.engineering_example(), dynamic_coating=True,
+            source_count=9, scan_count=3),
+        "31 旧版20nm线条可测对照": dict(precision.preset(config.defaults(),"engineering"),
+            source="quad45", dose=40., focus=-40., scan12c=dict(extent="96", scheme="1")),
+        "22 V2.2 高精度小窗口": dict(precision.benchmark(), target="V"),
+        "23 V2.2 RCWA 全域自适应": dict(cell, rcwa_method="full", rcwa_adaptive=True,
                                       rcwa_tol=.01, rcwa_order=8),
-        "24 V2.1 RCWA 重叠分区": dict(tiled, rcwa_method="tiles"),
-        "25 V2.1 RCWA 混合": dict(tiled, rcwa_method="hybrid", rcwa_fraction=.3),
+        "24 V2.2 RCWA 重叠分区": dict(tiled, rcwa_method="tiles"),
+        "25 V2.2 RCWA 混合": dict(tiled, rcwa_method="hybrid", rcwa_fraction=.3),
         "18 弧形狭缝逐点光强": dict(slit_map_on=True, slit_map=slit, slit_column=7,
             scan_tilt=60., focus=30., scan12c=dict(single, slit_map_on=True, slit_map=slit)),
         "01 规则锤头": {"mask_rule": "regular"},
@@ -175,8 +189,8 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["PYQTGRAPH_QT_LIB"] = "PySide6"
     os.environ["QT_API"] = "pyside6"
-    if APP != ROOT / "dist-v210/计算光刻工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
-        raise SystemExit("许可收集目录与 V2.1 构建目录不一致")
+    if APP != ROOT / "dist-v220/计算光刻研究工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
+        raise SystemExit("许可收集目录与 V2.2 构建目录不一致")
     WORK.mkdir(parents=True, exist_ok=True)
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(WORK)
@@ -191,8 +205,9 @@ def main():
         require(ROOT / name)
     for path in docs:
         require(path)
-    if '#define Version "2.1"' not in (ROOT / "installer.iss").read_text("utf-8-sig").splitlines():
-        raise SystemExit("installer.iss 与 V2.1 发布版本不一致")
+    installer = (ROOT / "installer.iss").read_text("utf-8-sig").splitlines()
+    if f'#define Product "{APP.name}"' not in installer or '#define Version "2.2"' not in installer:
+        raise SystemExit("installer.iss 与 V2.2 发布产品名或版本不一致")
     old = []
     for path in [ROOT / "main.py", *docs]:
         content = path.read_text("utf-8-sig")

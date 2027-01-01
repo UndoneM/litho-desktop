@@ -211,7 +211,7 @@ class PrecisionReport(unittest.TestCase):
             for ui in (scan_ui, wafer_ui):
                 d = self.editor(ui, c)
                 self.assertIn("混合", d.precision.text())
-                for term in ("自适应", "±20", "0.003", "80 nm", "25%", "42%", "特征分解 CPU",
+                for term in ("自适应", "±20", "0.003", "80 nm", "25%", "42%", "特征分解 AUTO",
                              f"局部通光所需阶数 ±{need}", f"{count}×{count} 块",
                              f"{side}×{side} 像素", f"每侧重叠 {overlap} 像素"):
                     self.assertIn(term, d.precision.toolTip())

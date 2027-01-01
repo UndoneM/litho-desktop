@@ -1,4 +1,4 @@
-"""V2.1 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
+"""V2.2 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
 
 函数在调用线程同步执行。progress(fraction, message) 和 stop() 也在该线程调用。
 保存成功时原子替换所选配置，导出始终新建目录。提交之后不再响应取消。
@@ -176,7 +176,7 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         r, opt = record["result"], record["opt"]
         (stage / "run.log").write_text(record.get("log", ""), encoding="utf8")
         digest = _write_json(stage / "settings.json", record["original"], stop, fingerprint=True)
-        summary = dict(version="2.1", mode=record["kind"], settings_sha256=digest,
+        summary = dict(version="2.2", mode=record["kind"], settings_sha256=digest,
                        seconds=record["seconds"], selected_focus_nm=focus, selected_dose=dose,
                        best_indices=[int(x) for x in r["best"]] if r["found"] else None,
                        limits_nm=r["limits"], interpolated_nm=r.get("limits_interp"),

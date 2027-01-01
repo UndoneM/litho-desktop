@@ -22,8 +22,10 @@ def _frozen(v):
 
 _MASK_KEYS = ("size", "mag", "angle", "mask_axis", "na", "wavelength", "mask_height",
               "absorber_n", "absorber_k", "ml_pairs", "ml_layers", "ml_substrate",
-              "compute_backend", "rcwa_order", "rcwa_method", "rcwa_adaptive",
-              "rcwa_tol", "rcwa_tile_nm", "rcwa_overlap", "rcwa_fraction")
+              "compute_backend", "rcwa_eig", "rcwa_order", "rcwa_method", "rcwa_adaptive",
+              "rcwa_tol", "rcwa_tile_nm", "rcwa_overlap", "rcwa_fraction",
+              "defect_on", "defect_x_nm", "defect_y_nm", "defect_radius_nm",
+              "defect_height_nm", "defect_depth")
 
 
 def _solve(c, mask, sx, sy, cancel):
@@ -81,6 +83,10 @@ def _solve(c, mask, sx, sy, cancel):
             if not stats["order"]:
                 stats["min_order"] = 0
         stats["backend"] = " / ".join(sorted(backends)) or "均匀层解析解"
+    if c.get("defect_on"):
+        from .mask_physics import apply_defect
+        matrix = apply_defect(c, mask, sx, sy, matrix, cancel)
+        stats["buried_defect"] = "local multilayer correction"
     stats["spectrum_order"] = matrix.shape[0] // 2
     rcwa._check(cancel)
     return matrix, stats
@@ -98,6 +104,9 @@ def solve_mask(c, mask, sx, sy, cancel=None):
         raise ValueError("RCWA 需要 0/1 二值掩模")
     c = dict(c, n=mask.shape[0])
     precision.check_coverage(c, [[sx, sy]])
+    if c.get("edge_roughness_on"):
+        from .mask_physics import roughen
+        mask = roughen(c, mask)
     return _solve(c, np.ascontiguousarray(mask.real, dtype=np.uint8), sx, sy, cancel)
 
 
@@ -136,7 +145,7 @@ class Electromagnetic:
     """
     def __init__(self, c, mask, beams, cancel):
         self.c = dict(c)
-        for name in ("ml_layers", "ml_substrate", "source_jones"):
+        for name in ("ml_layers", "ml_substrate", "source_jones", "mirror_pose"):
             if name in c:
                 self.c[name] = deepcopy(c[name])
         c = self.c
@@ -147,6 +156,7 @@ class Electromagnetic:
         self.order = c.get("rcwa_order", 3)
         self.reports = {}
         self.on_source = None
+        self.workers = 1
         if c.get("jones_on", True) and c.get("source_jones") is not None:
             states = c["source_jones"]
             self.per_source = len(states) > 0
@@ -161,15 +171,18 @@ class Electromagnetic:
             if not np.all((mask == 0) | (mask == 1)):
                 raise ValueError("RCWA 需要 0/1 二值掩模，请先将灰度图转为二值版图。")
             self.mask = np.ascontiguousarray(mask.real, dtype=np.uint8)
+            from .source_pool import worker_count
+            self.workers = worker_count(c, self.mask, beams)
             self.key = _frozen({k: c[k] for k in _MASK_KEYS if k in c})
             self.mask_id = (self.mask.shape, blake2b(self.mask, digest_size=24).digest())
 
-    def clear_power(self):
+    def clear_power(self, slit_pos=None):
         """Full-open zero order, including relative source throughput."""
+        cfg = self.c if slit_pos is None else dict(self.c, _slit_pos=slit_pos)
         x, y = self.beams[:, :2].T * self.c.get("na", .33)
         z = np.sqrt(np.maximum(0., 1.-x*x-y*y))
         if not self.em and not self.per_source:
-            return jones.clear_power(self.c, x, y, z, 0)
+            return jones.clear_power(cfg, x, y, z, 0)
         power = np.zeros(len(x))
         for k, (sx, sy, _) in enumerate(self.beams):
             if self.cancel is not None and self.cancel():
@@ -179,27 +192,35 @@ class Electromagnetic:
                 from .rcwa import clear as zero
                 clear = cached_response(("open", self.key, sx, sy),
                                         lambda: zero(self.c, sx, sy))[None]
-            power[k] = jones.clear_power(self.c, x[k:k+1], y[k:k+1], z[k:k+1], k, clear)[0]
+            power[k] = jones.clear_power(cfg, x[k:k+1], y[k:k+1], z[k:k+1], k, clear)[0]
         return power
 
-    def vectors(self, index, x, y, z, i, j):
+    def response(self, index, cancel):
+        """只求解或读取掩模谱。工作线程不接触进度回调和逐源报告。"""
+        sx, sy = self.beams[index, :2]
+        key = ("pattern", self.key, self.mask_id, sx, sy)
+
+        def compute():
+            m, info = _solve(self.c, self.mask, sx, sy, cancel)
+            # 谱与诊断一起缓存，命中时保留真实阶数和未收敛警告。
+            raw = json.dumps(info, ensure_ascii=False, allow_nan=False,
+                             default=lambda v: v.tolist()).encode("utf8")
+            return m, np.frombuffer(raw, dtype=np.uint8)
+
+        return cached_response(key, compute, cancel=cancel)
+
+    def vectors(self, index, x, y, z, i, j, *, take=None, slit_pos=None):
         mask_jones = None
         if self.em:
             from .rcwa import _geometry, _check
             sx, sy = self.beams[index, :2]
-            key = ("pattern", self.key, self.mask_id, sx, sy)
-            def compute():
-                m, info = _solve(self.c, self.mask, sx, sy, self.cancel)
-                # 谱与诊断一起缓存，命中时保留真实阶数和未收敛警告。
-                raw = json.dumps(info, ensure_ascii=False, allow_nan=False,
-                                 default=lambda v: v.tolist()).encode("utf8")
-                return m, np.frombuffer(raw, dtype=np.uint8)
             _check(self.cancel)
-            matrix, details = cached_response(key, compute, cancel=self.cancel)
+            matrix, details = self.response(index, self.cancel) if take is None else take(index)
             _check(self.cancel)
             self.reports[int(index)] = json.loads(details.tobytes())
-            if self.on_source is not None:
+            if self.on_source is not None and slit_pos is None:
                 self.on_source(index, len(self.beams), self.reports[int(index)])
+                _check(self.cancel)
             h = matrix.shape[0] // 2
             if np.any(np.maximum(np.abs(i), np.abs(j)) > h):
                 raise ValueError("RCWA 截断不足，无法合成全部通光级次。")
@@ -207,4 +228,5 @@ class Electromagnetic:
             # 倏逝级参与近场耦合，没有向物镜传播的远场功率。
             u, v, step, _ = _geometry(self.c, sx, sy)
             mask_jones[np.hypot(u+step*i, v+step*j) >= 1.] = 0.
-        return jones.vectors(self.c, x, y, z, index, mask_jones)
+        cfg = self.c if slit_pos is None else dict(self.c, _slit_pos=slit_pos)
+        return jones.vectors(cfg, x, y, z, index, mask_jones)

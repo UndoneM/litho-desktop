@@ -140,9 +140,9 @@ class EtcTests(unittest.TestCase):
 
         rigid, focus, image = expose('3')
         active = expose('4')[0]
-        # 正 Z4 增大等效离焦。保持原面形、设定离焦和倾斜，只更新轴向约定后的基准。
+        # V2.2 保持面形、设定离焦和倾斜，使用末端外拓及曲率正则后的基准。
         close([np.linalg.norm(rigid), np.linalg.norm(active)],
-              [5.560820383232089, 8.479407864239759], rtol=1e-10)
+              [5.557926364576036, 8.47325477624071], rtol=1e-10)
         for key in ('dm_gain', 'dm_rate'):
             with self.subTest(disabled=key):
                 q, ma, im = expose('4', **{key: 0})

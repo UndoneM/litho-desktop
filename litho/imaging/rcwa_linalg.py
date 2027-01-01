@@ -1,4 +1,4 @@
-"""稠密模态求解后端。仅在需要时加载 CUDA，CPU 处理一般复数特征问题。"""
+"""稠密模态求解后端。GPU 的一般复数特征求解单独探测与验证。"""
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -24,7 +24,8 @@ class _CPU:
     @staticmethod
     def eig(a):
         # PQ 含损耗，不能换成仅适用于 Hermitian 矩阵的 eigh。
-        return linalg.eig(a, overwrite_a=True)
+        from .rcwa_cpu import eig
+        return eig(a)
 
     @staticmethod
     def solve(a, b):
@@ -38,9 +39,26 @@ class _CPU:
 class _Accelerated(_CPU):
     name = "GPU 矩阵乘与 LU + CPU 特征分解"
 
-    def __init__(self, backend):
+    def __init__(self, backend, choice="auto"):
         self.solve = backend.solve
         self.gemm = backend.gemm
+        self.choice = choice
+
+    def eig(self, a):
+        if self.choice == "gpu" or (self.choice == "auto" and len(a) >= 1024):
+            from . import rcwa_eig
+            try:
+                pair = rcwa_eig.get_backend().eig(a)
+            except InterruptedError:
+                raise
+            except (RuntimeError, AttributeError, OSError) as exc:
+                if self.choice == "gpu":
+                    raise RuntimeError(f"强制 GPU 特征分解失败，{exc}") from exc
+                self.name += f"（Xgeev 回退，{str(exc)[:100]}）"
+            else:
+                self.name = "GPU 矩阵乘与 LU + cuSOLVER Xgeev 混合特征分解"
+                return pair
+        return _CPU.eig(a)
 
 
 def run_backend(c, dim, operation):
@@ -50,19 +68,23 @@ def run_backend(c, dim, operation):
         raise ValueError("未知的 RCWA 计算后端")
     trace = _trace.get()
     label = _CPU.name
-    if mode == "gpu" or (mode == "auto" and dim >= 512):
+    choice = c.get("rcwa_eig", "auto")
+    if choice not in ("auto", "cpu", "gpu"):
+        raise ValueError("未知的特征分解后端")
+    if mode == "gpu" or (mode == "auto" and (dim >= 512 or choice == "gpu")):
         try:
             from .rcwa_cuda import get_backend
-            out = operation(_Accelerated(get_backend()))
+            backend = _Accelerated(get_backend(), choice)
+            out = operation(backend)
         except InterruptedError:
             raise
         except (RuntimeError, OSError, AttributeError) as exc:
-            if mode == "gpu":
+            if mode == "gpu" or choice == "gpu":
                 raise RuntimeError(f"RCWA 无法使用指定的 GPU，{exc}") from exc
             label = f"CPU（CUDA 回退，{str(exc)[:140]}）"
         else:
             if trace is not None:
-                trace.add(_Accelerated.name)
+                trace.add(backend.name)
             return out
     result = operation(_CPU)
     if trace is not None:

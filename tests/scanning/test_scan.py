@@ -129,17 +129,17 @@ class PlanTests(unittest.TestCase):
         self.assertAlmostEqual(m(0, -150), -2)
 
     def test_spline_continuity(self):
-        for k in range(7, 11):
+        for k in (1, 2, 4, 7, 10, 20, 79):
             coeff = scan._basis(k)
             for d in range(6):
                 np.testing.assert_allclose(coeff[:-1].sum(axis=1), coeff[1:, 0], atol=1e-10)
-                if 1 <= d <= 4:
-                    np.testing.assert_allclose(coeff[0, 0], 0, atol=1e-10)
-                    np.testing.assert_allclose(coeff[-1].sum(axis=0), 0, atol=1e-10)
+                if d == 0:
+                    np.testing.assert_allclose(coeff.sum(axis=2)[:, 0], 1, atol=1e-12)
+                    np.testing.assert_allclose(coeff.sum(axis=2)[:, 1:], 0, atol=1e-12)
                 coeff = np.polynomial.polynomial.polyder(coeff, axis=1)
 
     def test_invalid_and_cancel(self):
-        for args in (dict(speed=1300), dict(pre=3), dict(slit=0), dict(sag=np.nan),
+        for args in (dict(speed=1300), dict(segment_mm=0), dict(slit=0), dict(sag=np.nan),
                      dict(surface="poly", poly="1,6,2"), dict(surface="xyz", xyz="1,1,1"),
                      dict(matrix="0,1\n2"), dict(profile="custom", weights="0 0 0 0 0"),
                      dict(extent="custom", centers=[[0, 0], [1, 2]]),
@@ -222,8 +222,8 @@ class DialogTests(unittest.TestCase):
             self.assertTrue(d.job.wait(5000))
             self.app.processEvents()
             self.assertFalse(d.busy)
-            self.assertIsNone(d.result_config)
-            self.assertIn("40 mm", d.summary.text())
+            self.assertIsNotNone(d.result_config)
+            self.assertEqual(d.result_config["scan12c"]["pre"], 9.)
         d.reject()
 
 

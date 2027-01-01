@@ -34,7 +34,7 @@ class Editor(Q.QDialog):
             if "Microsoft YaHei UI" in QFontDatabase.families():
                 self.setFont(QFont("Microsoft YaHei UI", 9))
         self.base = deepcopy(c)
-        self.setWindowTitle("计算光刻工具 · 波像差与视场")
+        self.setWindowTitle("计算光刻研究工具 · 波像差与视场")
         self.resize(1140,790)
         self.na = float(c.get("na",.33))
         self.wl = float(c.get("wavelength",13.5))

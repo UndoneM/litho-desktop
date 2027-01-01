@@ -25,7 +25,7 @@ SCHEMES = {"0":"① 对照 · 不加补偿", "1":"② 仅双台", "2":"③ 双�
 DEFAULTS = dict(scheme="1", share_z=15., xyz_method="direct", mirror_gain=10., mirror_stroke=10.,
                 mirror_rate=2., dm_rate=30., dm_gain=.15, mirror_reg=8.,
                 extent="96", route="dp", edge="clip", mesh=19, speed=500.,
-                wait=5., pre=1., post=1., slit=2.5, sag=1., vmax=1200.,
+                wait=5., pre=1., post=1., segment_mm=4., slit=2.5, sag=1., vmax=1200.,
                 aw=50., am=200., jerk=30000., mode="plane", smooth=1.5,
                 z_limit=1e8, x_limit=10000., y_limit=10000.,
                 profile="gauss", samples=5, weights="", sub=1,
@@ -35,7 +35,7 @@ DEFAULTS = dict(scheme="1", share_z=15., xyz_method="direct", mirror_gain=10., m
 RANGES = dict(share_z=(0,100), mirror_gain=(0,1000), mirror_stroke=(0,100), mirror_rate=(0,200),
               dm_rate=(0,1000), dm_gain=(0,2), mirror_reg=(.001,10000),
               mesh=(2, 101), speed=(10, 2000), wait=(0, 100), pre=(0, 10),
-              post=(0, 10), slit=(.2, 8), sag=(0, 6), vmax=(100, 5000),
+              post=(0, 10), segment_mm=(.5, 40.), slit=(.2, 8), sag=(0, 6), vmax=(100, 5000),
               aw=(1, 500), am=(1, 2000), jerk=(100, 1000000), smooth=(0, 20),
               z_limit=(0, 1e8), x_limit=(0, 1e5), y_limit=(0, 1e5),
               samples=(1, 41), degree=(2, 6), bow=(-300, 300), origin=(-1e8, 1e8))
@@ -246,8 +246,6 @@ def _field(x, y, sign, p):
     entry -= sign*(pad+p["pre"])
     end += sign*(pad+p["post"])
     length = abs(end-entry)
-    if length > 40+1e-12:
-        raise ValueError(f"扫描行程 {length:.3f} mm 超过 10 段共 40 mm，请减小缓冲、缝宽或弓高")
     v = p["speed"]/1000
     return Field(x, y, sign, entry, end, entry-sign*v*p["wait"], length/v)
 
@@ -388,29 +386,44 @@ def route(p, mag=4., cancel=None):
     return order
 
 
-@lru_cache(4)
+@lru_cache(32)
 def _basis(k):
-    """六次等距 B 样条各段幂系数，两端各消去一至四阶导数。"""
+    """六次均匀 B 样条的局部升幂系数，等价于 C5 的六次截断幂展开。"""
     powers = np.zeros((7, 7))
     for d in range(7):
         for i in range(7):
             powers[d, i] = comb(6, d)*sum(
                 (-1)**j*comb(7, j)*(i-j)**(6-d) for j in range(i+1))/720
-    # 六个端点系数的零空间由常数和交替倒二项式两列张成。
-    tail = [1., -.2, .1, -.1, .2, -1.]
-    basis = np.zeros((k, 7, k-2))
-    for segment in range(k):
-        for i in range(7):
-            t = segment-i
-            if t < 0:
-                basis[segment, :, 0] += powers[:, i]
-                basis[segment, :, 1] += powers[:, i]*tail[-1-t]
-            elif t >= k-6:
-                basis[segment, :, -1] += powers[:, i]
-                basis[segment, :, -2] += powers[:, i]*tail[t-k+6]
-            else:
-                basis[segment, :, t+2] += powers[:, i]
+    basis = np.zeros((k, 7, k+6))
+    for j in range(k):
+        basis[j, :, j:j+7] = powers[:, ::-1]
     return basis
+
+
+def _continuation(k, u, weights):
+    """以有剂量时刻附近的控制点拟合，向扫描两端延续末端控制多边形斜率。
+
+    等距六次基第 i 列的 Greville 坐标是 i-2.5（单位为单段）。
+    延伸最外侧相邻控制点的一阶差分，因而不会在无观测的缓冲区
+    拟合无约束高次曲线。全程共用同一基，分段点仍为 C5。
+    """
+    if u.size:
+        live = np.broadcast_to(weights > 0, u.shape)
+        support = u[live]
+    else:
+        support = np.empty(0)
+    lo, hi = (float(support.min()), float(support.max())) if support.size else (0., 1.)
+    left = max(0, int(np.floor(k*lo + 2.5)))
+    right = min(k+5, int(np.ceil(k*hi + 2.5)))
+    right = max(right, left+1)
+    count = right-left+1
+    extension = np.zeros((k+6, count))
+    extension[left:right+1] = np.eye(count)
+    d = np.arange(left, 0, -1)
+    extension[:left, 0], extension[:left, 1] = 1+d, -d
+    d = np.arange(1, k+6-right)
+    extension[right+1:, -1], extension[right+1:, -2] = 1+d, -d
+    return extension
 
 
 def _evaluate(curves, u):
@@ -448,13 +461,14 @@ def _check(cancel):
 def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
     """每个晶圆点按曝光时刻、狭缝权重直接进入六次样条的加权最小二乘。"""
     length = abs(f.exit-f.entry)
-    k = max(7, ceil(length/4-1e-12))
+    k = max(1, ceil(length/p["segment_mm"]))
     n = k*ceil(max(64, f.duration*.96, length*3)/k)
     times = np.linspace(0, 1, n+1)
     y = f.entry+(f.exit-f.entry)*times
-    basis = _basis(k)
-    a = _evaluate(basis, times)
-    m = k-2
+    raw = _basis(k)
+    extension = _continuation(k, u, weights)
+    basis = raw @ extension
+    m = basis.shape[-1]
     bounds = np.array([p["z_limit"], p["x_limit"], p["y_limit"]])
     if p["scheme"] == "0":
         bounds[:] = 0
@@ -462,9 +476,17 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
         bounds[1:] = 0
     coef = np.zeros((3, m))
     if bounds.any() and x.size:
-        diff = np.diff(a, axis=0)
-        system = np.kron(np.diag([1., 56., .6]), diff.T @ diff)*(.08*p["smooth"])
-        system += np.diag(np.repeat([1e-10, 1e-5, 1e-5], m))
+        # 控制多边形二阶差分抑制曲率，直线延续不会产生额外惩罚。
+        diff = np.diff(np.eye(m), n=2, axis=0)
+        # 边界缺少外侧观测，保留末端曲率约束，即使内部平滑设为 0。
+        # 两端斜率仍由测量得到。对任意平面这一项恒为零。
+        end_rows = np.minimum(np.arange(len(diff)), np.arange(len(diff))[::-1]) < 3
+        strengths = np.maximum(.08*p["smooth"], .12*end_rows)
+        system = np.kron(np.diag([1., 56., .6]), diff.T @ (strengths[:,None]*diff))
+        # 将只用于防奇异的微弱先验放在实测最佳平面上。对斜坡不向零位
+        # 拉回，尤其是在很短的边缘场和没有设置平滑时。
+        ridge = np.repeat([1e-7, 1e-5, 1e-5], m)
+        system += np.diag(ridge)
         rhs = np.zeros(3*m)
         root = np.sqrt(weights) if weights.ndim == 1 else None
         # 缝内子采样最多 246 点，按空间点分块，限制临时设计阵的内存。
@@ -474,7 +496,7 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
             sl = slice(first, first+chunk)
             w = root if root is not None else np.sqrt(weights[sl])
             # 同次规划的完整场仅方向不同。只缓存单块设计阵，避免大子采样常驻。
-            key = (f.entry, f.exit)
+            key = (f.entry, f.exit, k, m)
             cached = designs.get(key) if designs is not None and len(x) <= chunk else None
             if cached is None:
                 v = _evaluate(basis, u[sl])*w[..., None]
@@ -487,15 +509,35 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
                 design, gram = cached
             system += gram
             rhs += np.einsum("ij,i->j",design,(target[sl]*w).ravel())
+        # 斜坡解析解 Z=a+b·y_scan, Sx=c, Sy=b。岭项以实测平面为基准，
+        # 减小平滑为零时欠约束边缘控制点的漂移。
+        physical_y = f.entry+(f.exit-f.entry)*u+h
+        # 各缝位置对应同一片上点，均值消除扫向换算中最后一位的舍入差。
+        xy = np.column_stack((x, np.round(physical_y.mean(axis=1), 11)))
+        w0 = np.broadcast_to(weights, target.shape)
+        support = w0.sum(axis=1)
+        origin = np.average(xy, weights=support, axis=0)
+        coords = np.column_stack((np.ones(x.size), xy-origin))
+        plane = np.linalg.lstsq(coords*np.sqrt(support[:,None]),
+                    np.sum(target*w0,axis=1)/np.sqrt(support),rcond=1e-11)[0]
+        plane[0] -= plane[1:] @ origin
+        # 退化成一行或一列时没有横向基线，保持不可辨识的对应倾角为零。
+        bounds[1:][np.ptp(xy, axis=0) < 1e-9] = 0.
+        grid = np.arange(k+6)-2.5
+        center = np.flatnonzero((extension == 1).any(axis=1))
+        ys = f.entry+(f.exit-f.entry)*grid[center]/k
+        anchor = np.repeat(plane[:,None], m, axis=1)
+        anchor[0] += plane[2]*ys
+        rhs += ridge*anchor.ravel()
         active = np.repeat(bounds > 0, m)
-        coef.ravel()[active] = np.linalg.solve(system[np.ix_(active, active)], rhs[active])
-        unconstrained = coef.copy()
-        np.clip(coef, -bounds[:, None], bounds[:, None], out=coef)
-        for end, side in ((0, 1), (-1, -2)):
-            margin = bounds-abs(coef[:, end])
-            coef[:, side] = np.clip(coef[:, side], -margin, margin)
-        f.limited = bool(np.any(coef != unconstrained))
-    return basis @ coef.T, np.column_stack((f.start+f.duration*times, y, a @ coef.T))
+        if active.any():
+            coef.ravel()[active] = np.linalg.solve(system[np.ix_(active, active)], rhs[active])
+    controls = extension @ coef.T
+    # 先外拓再施加控制点行程限幅。非负单位分解使段内轨迹满足同一限幅。
+    clipped = np.clip(controls, -bounds, bounds)
+    f.limited = bool(np.any(controls != clipped))
+    curves = raw @ clipped
+    return curves, np.column_stack((f.start+f.duration*times, y, _evaluate(curves, times)))
 
 
 def _dispatch(etc, residual, column, u, path, weights, cancel):
@@ -560,6 +602,9 @@ def _signature(c,p):
     inputs = {k:c.get(k) for k in keys}
     if c.get("image_etc_on") and c.get("em_on"):
         inputs.update(rcwa_settings(c))
+    if c.get("image_etc_on"):
+        inputs.update({k:c.get(k, v) for k,v in precision.defaults().items()
+                       if k.startswith(("edge_", "defect_")) or k == "dynamic_coating"})
     def freeze(value):
         if isinstance(value,dict):return {k:freeze(v) for k,v in value.items()}
         if isinstance(value,np.ndarray):return freeze(value.tolist())
@@ -691,7 +736,8 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         center = len(ax)//2
         offset = weights @ slit_shift[center]
         objective = Objective(c,wave[center],offset,weights,
-                              lambda v,msg:report(.30+.20*v,msg),cancel)
+                              lambda v,msg:report(.30+.20*v,msg),cancel,
+                              static=etc.static if etc is not None else None)
         start = .50
     nce = np.full((*x.shape,len(weights)),np.nan)
     time = np.full_like(nce,np.nan)

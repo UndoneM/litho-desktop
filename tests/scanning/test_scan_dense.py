@@ -193,8 +193,13 @@ class DenseScan(unittest.TestCase):
             d.field.setValue(stage+5)
             self.assertIs(self.draw(), ax)
             expected = d.result["stage_commands"][stage+4][:, 3*(stage-1):3*stage]
-            for plot, values in zip(d.canvas.figure.axes[1:], expected.T):
-                np.testing.assert_array_equal(plot.lines[0].get_ydata(), values)
+            for plot, values in zip(d.canvas.figure.axes[1:], (expected * (-1, 1, 1)).T):
+                lines = {line.get_label(): line for line in plot.lines}
+                self.assertEqual(set(lines), {"转场", "稳定", "扫描"})
+                np.testing.assert_array_equal(lines["扫描"].get_ydata(), values)
+                for left, right in (("转场", "稳定"), ("稳定", "扫描")):
+                    self.assertAlmostEqual(lines[left].get_ydata()[-1], lines[right].get_ydata()[0])
+                    self.assertAlmostEqual(lines[left].get_xdata()[-1], lines[right].get_xdata()[0])
         d.track_view.setCurrentIndex(1)
         for mode in (0, 1):
             d.track_box.setCurrentIndex(mode)

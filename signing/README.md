@@ -1,6 +1,6 @@
 # Windows 代码签名与验收
 
-[Windows Authenticode](https://github.com/UndoneM/litho-desktop/actions/workflows/windows-sign.yml) 已在 GitHub Actions 中启用。V2.0 的安装包、主程序和 GDS 预览助手尚未正式签名。当前流程不会自动发布或替换下载文件。另见 [Code signing policy](../CODE_SIGNING.md)。
+[Windows Authenticode](https://github.com/UndoneM/litho-desktop/actions/workflows/windows-sign.yml) 已在 GitHub Actions 中启用。计算光刻研究工具 V2.2 的安装包、主程序和 GDS 预览助手尚未正式签名。当前流程不会自动发布或替换下载文件。另见 [Code signing policy](../CODE_SIGNING.md)。
 
 ## 工作流中的脚本
 
@@ -25,7 +25,7 @@
 | `SIGNPATH_ORGANIZATION_ID` | SignPath 组织 ID |
 | `SIGNPATH_PROJECT` | 项目 slug |
 | `SIGNPATH_POLICY` | 含人工批准的正式签名策略 slug |
-| `SIGNPATH_APP_CONFIG` | 第一个 ZIP 只允许 `计算光刻工具.exe` 和 `_internal/gds_preview.exe`，保留路径 |
+| `SIGNPATH_APP_CONFIG` | 第一个 ZIP 只允许 `计算光刻研究工具.exe` 和 `_internal/gds_preview.exe`，保留路径 |
 | `SIGNPATH_SETUP_CONFIG` | 第二个 ZIP 只允许 `LithoDesktop-Setup-x64.exe` |
 | `SIGNPATH_CERT_SHA256` | 从获批服务的独立可信渠道核对的签名证书 SHA-256 指纹，64 个十六进制字符，无空格。换证后重新核对 |
 

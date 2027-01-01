@@ -12,7 +12,7 @@ from PySide6.QtGui import QFontDatabase
 
 from litho.core import config, precision
 from litho.imaging import source
-from litho.ui.model_bar import BACKEND_SCOPE, rcwa_status
+from litho.ui.model_bar import BACKEND_SCOPE, EIG_SCOPE, rcwa_status
 
 
 _STYLE = """
@@ -36,8 +36,8 @@ QTabBar::tab:selected { background:#153f56; color:white; }
 QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit { background:white; color:#19334a;
     border:1px solid #c6d4df; padding:4px; border-radius:4px; }
 QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color:#00887f; }
-QDoubleSpinBox:disabled, QCheckBox:disabled { color:#718496; }
-QDoubleSpinBox:disabled { background:#f1f4f6; }
+QSpinBox:disabled, QDoubleSpinBox:disabled, QCheckBox:disabled { color:#718496; }
+QSpinBox:disabled, QDoubleSpinBox:disabled { background:#f1f4f6; }
 QPlainTextEdit { font-family:Consolas,'Microsoft YaHei UI'; font-size:14px; }
 """
 
@@ -57,9 +57,9 @@ _MODE_HINTS = {
     "high": "加入 RCWA、镜组追迹、动态灵敏度与成像 ETC，适合小窗口验证。",
 }
 _BACKENDS = {
-    "auto": "小矩阵或 GPU 失败时用 CPU。",
-    "cpu": "固定使用 CPU，不探测 GPU。",
-    "gpu": "强制 GPU，不可用时报错。",
+    "auto": "小矩阵优先用 CPU，GPU 失败时回退。",
+    "cpu": "当前不探测 GPU。",
+    "gpu": "已强制使用 GPU 后端，不可用时报错。",
 }
 
 
@@ -148,7 +148,7 @@ class Editor(Q.QDialog):
         self.result_config = None
         self.controls = {}
         self.mode_buttons = {}
-        self.setWindowTitle("计算光刻工具 · 高级模型设置")
+        self.setWindowTitle("计算光刻研究工具 · 高级模型设置")
         self.setObjectName("precision")
         self.setStyleSheet(_STYLE)
         root = Q.QVBoxLayout(self)
@@ -170,6 +170,7 @@ class Editor(Q.QDialog):
             self.mode_buttons[mode] = btn
         backend = self._combo("compute_backend", {"auto": "自动", "cpu": "CPU", "gpu": "GPU"})
         _row(bar, "精度预设", *self.mode_buttons.values(), None, "计算后端", backend)
+        backend.setAccessibleName("计算后端")
         backend.setToolTip(BACKEND_SCOPE)
         self.backend_note = _label("")
         bar.addWidget(self.backend_note)
@@ -180,6 +181,7 @@ class Editor(Q.QDialog):
         self._rcwa()
         self._mirrors()
         self._etc()
+        self._coating_and_mask()
         self.notice = _label("", "alert")
         self.apply_button = _button("应用设置", self.accept)
         self.apply_button.setObjectName("primary")
@@ -273,9 +275,10 @@ class Editor(Q.QDialog):
         _row(page, self._check("tmm_on", "多层膜传输矩阵（TMM）"), None,
              "Si / Mo 周期对数", self._int("ml_pairs", 0, 500))
         page.addWidget(self._check("tuned_coatings", "按各镜的主光线入射角分别调谐参考膜厚"))
-        page.addWidget(_label("使用中心场零位的六镜入射角与 s、p 偏振。调谐只改变物镜的示例膜厚。"
-                             "关闭时六镜与掩模均用 Si 4.17 nm / Mo 2.78 nm。导入自定义层表后以层表为准。"
-                             "光学常数取自 13.5 nm 示例。NA 超过 0.33 时仍使用 0.33 的参考镀膜瞳。"))
+        page.addWidget(_label("默认采用中心场零位的六镜入射角与 s、p 偏振。调谐只改变物镜的示例膜厚。"
+                             "关闭调谐时六镜与掩模均用 Si 4.17 nm / Mo 2.78 nm。导入自定义层表后以层表为准。"
+                             "光学常数取自 13.5 nm 示例。静态镀膜在 NA 超过 0.33 时沿用 0.33 的参考镀膜瞳。"
+                             "逐场计算可在「动态镀膜与掩模缺陷」中设置。"))
         _row(page, _button("编辑 Jones 数据和膜层…", lambda: self.tabs.setCurrentIndex(1)), None)
         page.addStretch()
 
@@ -346,6 +349,19 @@ class Editor(Q.QDialog):
             label.setBuddy(box)
             grid.addWidget(label, row, col)
             grid.addWidget(box, row, col+1)
+        workers = self._int("rcwa_workers", 0, 16)
+        workers.setAccessibleName("CPU 多光源工作线程数")
+        workers.setSpecialValueText("自动")
+        worker_hint = "0 为自动，1 为串行，2–16 为并行线程上限。实际并行数受光源数和工作内存限制。"
+        workers.setToolTip(worker_hint)
+        eig = self._combo("rcwa_eig", {"auto": "自动", "cpu": "CPU", "gpu": "强制 GPU"})
+        eig.setAccessibleName("RCWA 一般特征分解")
+        eig.setToolTip(EIG_SCOPE)
+        _row(page, "CPU 多光源线程数", workers, None, "一般特征分解", eig, None)
+        page.addWidget(_label(worker_hint))
+        self.eig_note = _label("")
+        page.addWidget(self.eig_note)
+
         self.budget = _label("", "info")
         page.addWidget(self.budget)
         self.convergence = _label("")
@@ -415,6 +431,46 @@ class Editor(Q.QDialog):
         page.addWidget(_label("保留原补偿自由度。方案 0 仍不补偿，无有效成像时回退到几何解。"))
         page.addStretch()
 
+    def _coating_and_mask(self):
+        page = self._page("动态镀膜与掩模缺陷")
+        page.setSpacing(7)
+        page.setContentsMargins(18, 12, 18, 12)
+        page.addWidget(self._check("dynamic_coating", "动态镀膜（含动镜）"))
+        self.coating_note = _label("", "info")
+        page.addWidget(self.coating_note)
+
+        def fields(*items):
+            grid = Q.QGridLayout()
+            grid.setColumnStretch(2, 1)
+            grid.setColumnStretch(5, 1)
+            page.addLayout(grid)
+            for i, box in enumerate(items):
+                row, col = divmod(i, 2)
+                label = _label(box.accessibleName(), "caption", False)
+                label.setBuddy(box)
+                grid.addWidget(label, row, col*3)
+                grid.addWidget(box, row, col*3+1, Qt.AlignLeft)
+
+        page.addWidget(self._check("edge_roughness_on", "掩模边缘粗糙度"))
+        page.addWidget(_label("仅适用于二值栅格。均方根和相关长度均按晶圆侧尺寸填写。"))
+        seed = self._int("edge_seed", 0, 2147483647)
+        seed.setAccessibleName("随机种子")
+        seed.setToolTip("随机种子，范围 0 至 2147483647")
+        fields(self._decimal("edge_rms_nm", "均方根 RMS / nm", 0, 100, .1),
+               self._decimal("edge_corr_nm", "相关长度 / nm", .1, 10000, 1), seed)
+
+        page.addWidget(self._check("defect_on", "掩模多层膜缺陷"))
+        page.addWidget(_label("采用局部近似，非三维全波求解。界面层号从表面起算，填 5 表示第 5 层后的界面。"
+                             "所选膜层须存在，缺陷高度不能使相邻膜层交叉。"))
+        depth = self._int("defect_depth", 1, 1000)
+        depth.setAccessibleName("界面层号")
+        depth.setToolTip("从表面起第几层后的界面，范围 1 至 1000")
+        fields(self._decimal("defect_x_nm", "晶圆侧中心 X / nm", -32768, 32768, 1),
+               self._decimal("defect_y_nm", "晶圆侧中心 Y / nm", -32768, 32768, 1),
+               self._decimal("defect_radius_nm", "晶圆侧半径 / nm", .1, 32768, 1),
+               self._decimal("defect_height_nm", "掩模侧高度 / nm", -10, 10, .1), depth)
+        page.addStretch()
+
     def _load_switches(self):
         for mode, btn in self.mode_buttons.items():
             btn.setChecked(mode == self.base["precision_mode"])
@@ -458,15 +514,24 @@ class Editor(Q.QDialog):
         self.summary.setText(precision.describe(c))
         measured = c["jones_on"] and c.get("jones_map")
         states = c["jones_on"] and c.get("source_jones")
-        pupil = "实测 Jones 瞳" if measured else "六镜 TMM" if c["tmm_on"] else "单位偏振矩阵"
+        use_tmm = bool(c["tmm_on"] and not measured)
+        self.controls["dynamic_coating"].setEnabled(use_tmm)
+        pupil = "实测 Jones 瞳" if measured else "单位偏振矩阵"
+        if use_tmm:
+            pupil = "动态六镜 TMM" if c["dynamic_coating"] else "六镜 TMM"
+        self.coating_note.setText("动态镀膜随场点和动镜位姿更新，仅支持 4× 缩小、NA ≤ 0.33 的六镜处方。"
+                                  f"需在「偏振与多层膜」启用 TMM。实测 Jones 瞳优先。当前投影瞳为{pupil}。")
+        for key in ("edge_rms_nm", "edge_corr_nm", "edge_seed"):
+            self.controls[key].setEnabled(c["edge_roughness_on"])
+        for key in ("defect_x_nm", "defect_y_nm", "defect_radius_nm", "defect_height_nm", "defect_depth"):
+            self.controls[key].setEnabled(c["defect_on"])
         layers = "Si / Mo 周期膜" if c["ml_pairs"] else "裸基底"
         if "ml_layers" in c:
             layers = "自定义层表（周期对数不参与）" if len(c["ml_layers"]) else "裸基底"
         self.optical_note.setText(f"偏振输入   {'逐源电场' if states else '全局选择'}     ·     "
                                   f"投影瞳   {pupil}     ·     膜系   {layers}")
         self.controls["ml_pairs"].setEnabled("ml_layers" not in c)
-        self.controls["tuned_coatings"].setEnabled(bool(c["tmm_on"] and not measured
-                and "ml_layers" not in c and c["ml_pairs"]))
+        self.controls["tuned_coatings"].setEnabled(bool(use_tmm and "ml_layers" not in c and c["ml_pairs"]))
         self._refresh_rcwa(c)
 
     def _rcwa_budget(self, c):
@@ -514,6 +579,18 @@ class Editor(Q.QDialog):
         method = c["rcwa_method"]
         local = method != "full"
         adaptive = c["rcwa_adaptive"]
+        backend = c["compute_backend"]
+        if backend == "cpu":
+            hint = "当前后端只用 CPU。"
+            if c["rcwa_eig"] == "gpu":
+                hint += "已保留 GPU 特征分解设置，需将计算后端切换为「自动」或「GPU」才会生效。"
+        elif c["rcwa_eig"] == "cpu":
+            hint = "一般特征分解固定用 CPU，矩阵乘法与线性方程求解仍按计算后端运行。"
+        elif c["rcwa_eig"] == "gpu":
+            hint = "已强制使用 GPU 特征分解，缺少较新版 cuSOLVER Xgeev 时会报错。"
+        else:
+            hint = "一般特征分解跟随计算后端。GPU 缺少 cuSOLVER Xgeev 时，自动使用 CPU 分解。"
+        self.eig_note.setText(hint)
         self.controls["mask3d_on"].setEnabled(not c["em_on"])
         for key in ("rcwa_tile_nm", "rcwa_overlap"):
             self.controls[key].setEnabled(local)

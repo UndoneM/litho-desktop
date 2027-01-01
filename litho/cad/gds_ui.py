@@ -135,7 +135,7 @@ class GdsDialog(QDialog):
         self.timer.setInterval(20)
         self.timer.timeout.connect(self._poll)
         self.result_config = None
-        self.setWindowTitle("计算光刻工具 · GDSII 版图导入与导出")
+        self.setWindowTitle("计算光刻研究工具 · GDSII 版图导入与导出")
         self.setMinimumSize(830, 640)
         self.setStyleSheet("""
             QDialog {background:#f3f8fc}

@@ -10,7 +10,7 @@ $repo = Split-Path -Parent $PSScriptRoot
 $definition = Get-Content -LiteralPath "$repo\installer.iss" -Raw -Encoding UTF8
 if ($definition -notmatch '(?m)^#define Version "(\d+\.\d+)"') { throw 'Cannot determine app version.' }
 $version = $Matches[1]
-$product = '计算光刻工具'
+$product = '计算光刻研究工具'
 if ($Stage -eq 'App') {
     $root = Join-Path $repo ("dist-v{0}\{1}" -f $version.Replace('.', '').PadRight(3, '0'), $product)
     $names = @("$product.exe", '_internal\gds_preview.exe')

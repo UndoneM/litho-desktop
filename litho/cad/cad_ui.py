@@ -588,7 +588,7 @@ class Editor(QDialog):
         ensure_font()
         if os.name == "nt":
             self.setFont(QFont("Microsoft YaHei",9))
-        self.setWindowTitle("计算光刻工具 · 版图编辑器")
+        self.setWindowTitle("计算光刻研究工具 · 版图编辑器")
         self.mask = mask
         self.c = deepcopy(c)
         self.axis,self.size = layout.grid(c)

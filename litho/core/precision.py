@@ -1,4 +1,4 @@
-"""V2.1 opt-in physics presets. Explicit switches are the source of truth.
+"""V2.2 opt-in physics presets. Explicit switches are the source of truth.
 
 The mode is the last preset chosen, not an instruction to overwrite edits at run
 time. Missing switches reproduce the previous desktop engine and CPU numerics.
@@ -17,6 +17,10 @@ def defaults():
     return dict(precision_mode="engineering", compute_backend="cpu",
                 em_on=False, rcwa_order=3, absorber_n=.95, absorber_k=.03,
                 rcwa_method="full", rcwa_adaptive=False, rcwa_tol=.01,
+                rcwa_workers=0, rcwa_eig="auto", dynamic_coating=False,
+                edge_roughness_on=False, edge_rms_nm=1., edge_corr_nm=10., edge_seed=42,
+                defect_on=False, defect_x_nm=0., defect_y_nm=0., defect_radius_nm=12.,
+                defect_height_nm=.5, defect_depth=5,
                 rcwa_tile_nm=96., rcwa_overlap=.2, rcwa_fraction=.3,
                 trace_on=False, dynamic_jacobian=False, mirror_pose=[0.] * 30,
                 jones_on=False, tmm_on=False, tuned_coatings=True, ml_pairs=40, image_etc_on=False,
@@ -42,6 +46,13 @@ def preset(c, mode):
     out["polarization"] = ("scalar" if mode == "fast" else
                            "unpolarized" if pol == "scalar" else pol)
     return out
+
+
+def engineering_example():
+    """新建工程的可测 H/V 标准样片，保留旧文件及显式输入的原始值。"""
+    from .config import defaults as base
+    return dict(preset(base(), "engineering"), cd=32., gap=32., count=2, length=110.,
+                dose=37., target="both")
 
 
 def benchmark(c=None):
@@ -114,6 +125,11 @@ def _table(data, tail, name):
 
 
 def validate_rcwa(c):
+    if c.get("rcwa_eig", "auto") not in ("auto", "cpu", "gpu"):
+        raise ValueError("rcwa_eig 须为 auto、cpu 或 gpu。")
+    workers = c.get("rcwa_workers", 0)
+    if type(workers) is not int or not 0 <= workers <= 16:
+        raise ValueError("rcwa_workers 需要 0 至 16 的整数。")
     method = c.get("rcwa_method", "full")
     if not isinstance(method, str) or method not in RCWA_METHODS:
         raise ValueError("未知的 RCWA 求解方式。")
@@ -130,14 +146,20 @@ def validate_rcwa(c):
 
 def validate(c):
     validate_rcwa(c)
+    for k, lo, hi in (("edge_rms_nm", 0., 100.), ("edge_corr_nm", .1, 1e4),
+                      ("defect_x_nm", -32768., 32768.), ("defect_y_nm", -32768., 32768.),
+                      ("defect_radius_nm", .1, 32768.), ("defect_height_nm", -10., 10.)):
+        if k in c and (type(c[k]) not in (int, float) or not lo <= c[k] <= hi):
+            raise ValueError(f"{k} 必须在 {lo:g} 与 {hi:g} 之间。")
     if c.get("precision_mode", "engineering") not in LABELS:
         raise ValueError("未知的计算精度配置。")
     if c.get("compute_backend", "cpu") not in ("auto", "cpu", "gpu"):
         raise ValueError("计算后端须为自动、CPU 或 GPU。")
-    for k in ("trace_on", "dynamic_jacobian", "em_on", "jones_on", "tmm_on", "tuned_coatings", "image_etc_on"):
+    for k in ("trace_on", "dynamic_jacobian", "em_on", "jones_on", "tmm_on", "tuned_coatings",
+              "image_etc_on", "dynamic_coating", "edge_roughness_on", "defect_on"):
         if k in c and type(c[k]) is not bool:
             raise ValueError(f"{k} 须为布尔值。")
-    for key, lo, hi in (("ml_pairs", 0, 500),
+    for key, lo, hi in (("ml_pairs", 0, 500), ("edge_seed", 0, 2147483647), ("defect_depth", 1, 1000),
                         ("image_etc_steps", 3, 41), ("opt_verify_top_k", 0, 100000)):
         if key in c and (type(c[key]) is not int or not lo <= c[key] <= hi):
             raise ValueError(f"{key} 须为 {lo} 至 {hi} 的整数。")
@@ -179,7 +201,11 @@ def describe(c):
     if measured:
         parts.append("导入 Jones 瞳")
     elif c.get("tmm_on"):
-        parts.append("六镜膜系近似")
+        parts.append("逐场镜姿镀膜" if c.get("dynamic_coating") else "六镜膜系近似")
+    if c.get("edge_roughness_on"):
+        parts.append("掩模边缘粗糙度")
+    if c.get("defect_on"):
+        parts.append("膜内缺陷近似")
     if c.get("em_on"):
         method = RCWA_METHODS[c.get("rcwa_method", "full")]
         order = f"±{c.get('rcwa_order', 3)}"

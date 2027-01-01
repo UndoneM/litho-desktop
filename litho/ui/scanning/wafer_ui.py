@@ -1,4 +1,5 @@
 """全片曝光结果。保存规划和离焦步长设置，曝光数据随窗口释放。"""
+from collections import Counter
 import csv
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -25,7 +26,12 @@ def _exposure_inputs(c, p, step):
                "source scan_tilt drift_x drift_y threshold "
                "precision_mode compute_backend em_on trace_on dynamic_jacobian "
                "jones_on tmm_on image_etc_on".split())
-    if c.get("trace_on") or c.get("dynamic_jacobian"):
+    keys.update(("edge_roughness_on", "defect_on", "dynamic_coating"))
+    if c.get("edge_roughness_on"):
+        keys.update(("edge_rms_nm", "edge_corr_nm", "edge_seed"))
+    if c.get("defect_on"):
+        keys.update("defect_x_nm defect_y_nm defect_radius_nm defect_height_nm defect_depth angle mask_axis ml_pairs ml_layers ml_substrate".split())
+    if c.get("trace_on") or c.get("dynamic_jacobian") or c.get("dynamic_coating"):
         keys.add("mirror_pose")
     if c.get("em_on"):
         keys.update("absorber_n absorber_k mask_height angle mask_axis".split())
@@ -66,7 +72,7 @@ def _exposure_inputs(c, p, step):
     if "arc_delta" in keys and c.get("arc_delta") is not None:
         keys.add("scan_count")
     inputs.update((k, c.get(k)) for k in keys)
-    active = set("scheme extent route edge speed wait pre post slit sag vmax aw am jerk "
+    active = set("scheme extent route edge speed wait pre post segment_mm slit sag vmax aw am jerk "
                  "profile samples sub surface datum".split())
     if p["extent"] == "custom":
         active.add("centers")
@@ -195,6 +201,18 @@ _METRIC_TIPS = {
 }
 
 
+_MEASURED = ("cd", "ler", "lwr", "epe")
+_DIRECTION_KEYS = {f"{d}_{key}": (d, key) for d in ("H", "V") for key in _MEASURED}
+
+
+def _failure(reason):
+    text = str(reason or "").strip()
+    # 各点的峰比不同，按同一失效模式计数。选点和 CSV 仍保留原始原因。
+    if text.startswith("SRAF 辅助区峰比"):
+        return "SRAF 辅助区峰比超限"
+    return text or "未提供原因"
+
+
 def calculate(config, progress, cancel, planned=None):
     import litho.scanning.wafer_imaging as wafer_imaging
     plan = scan.run(config, lambda v, m: progress(.12*v, m), cancel,
@@ -226,12 +244,53 @@ class Results:
             if key not in self.grid:
                 self.grid[key] = np.full(self.inside.shape, np.nan)
 
+        self.directional = {}
+        directions = result.get("directional") or {}
+        for direction in ("H", "V"):
+            raw = directions.get(direction)
+            if raw and "valid" in raw:
+                grid = {k: np.asarray(raw[k]).reshape(self.inside.shape)
+                        for k in (*_MEASURED, "valid", "reason") if k in raw}
+                if "reason" not in grid:
+                    grid["reason"] = np.full(self.inside.shape, "")
+                self.directional[direction] = grid
+        self.total = int(self.inside.sum())
+        self.measurable = {}
+        self.failures = {}
+        for name, grid in [("目标", self.grid), *self.directional.items()]:
+            valid = grid["valid"] = np.asarray(grid["valid"], bool)
+            self.measurable[name] = int(np.count_nonzero(self.inside & valid))
+            missing = self.inside & ~valid
+            self.failures[name] = Counter(map(_failure, grid["reason"][missing]))
+
     def values(self, key):
+        direction, metric = _DIRECTION_KEYS.get(key, (None, key))
+        grid = self.directional[direction] if direction else self.grid
         inside = self.inside
-        if "sraf_peak" in self.grid and key in ("cd", "ler", "lwr", "epe"):
-            # 超限点保留原始计量供选点和导出诊断，但不计入有效地图和场均值。
-            inside = inside & self.grid["valid"]
-        return np.where(inside, self.grid[key], np.nan)
+        if metric in _MEASURED:
+            # 分向图只看本方向的判据。SRAF 超限原始读数仍供选点和导出诊断。
+            inside = inside & grid["valid"]
+        return np.where(inside, grid[metric], np.nan)
+
+    def diagnosis(self, *, full=False):
+        lines = []
+        for name, count in self.measurable.items():
+            scope = "目标" if name == "目标" else f"{name} 向"
+            title = f"{scope}可测 {count}/{self.total}"
+            reasons = self.failures[name].most_common()
+            if name != "目标" and reasons == [("该方向无目标", self.total)]:
+                lines.append(f"{name} 向 · 该方向无目标")
+                continue
+            if full:
+                lines.append(f"{title}　失效 {self.total-count} 点")
+                lines.extend(f"    {reason}　{n} 点" for reason, n in reasons)
+            elif reasons:
+                reason, n = reasons[0]
+                more = f"（另 {len(reasons)-1} 类）" if len(reasons) > 1 else ""
+                lines.append(f"{title}  ·  {reason} {n} 点{more}")
+            else:
+                lines.append(title)
+        return "\n".join(lines)
 
     def nearest(self, field, x, y):
         d = (self.plan["x"][field]-x)**2 + (self.plan["y"][field]-y)**2
@@ -429,6 +488,9 @@ class Map(Q.QWidget):
                 p.fillRect(legend, QColor(COLORS[2] if np.isfinite(self.low) else MISSING))
             p.setPen(QColor(INK))
             label = legend.adjusted(0, 14, 0, 28)
+            if not np.isfinite(self.low):
+                p.drawText(label, Qt.AlignCenter, "全片无可用数值  ·  灰色为缺测")
+                return
             p.drawText(label, Qt.AlignLeft, number(self.low))
             p.drawText(label, Qt.AlignRight, number(self.high))
             p.drawText(label, Qt.AlignCenter, "nm   ·   灰色为缺测")
@@ -467,9 +529,10 @@ class Editor(Q.QDialog):
         self.base = dict(c) if embedded else snapshot(c)
         self.result_config = self.job = self.data = None
         self.map_config = self.map_inputs = None
+        self.local_metrics = None
         self.stale = False
         self.closing = False
-        self.setWindowTitle("计算光刻工具 · 全片曝光结果")
+        self.setWindowTitle("计算光刻研究工具 · 全片曝光结果")
         self.setStyleSheet(STYLE)
         self.resize(1100, 730)
         root = Q.QVBoxLayout(self)
@@ -479,6 +542,8 @@ class Editor(Q.QDialog):
         title.setStyleSheet("font-size:20px; font-weight:bold")
         header.addWidget(title)
         self.summary = Q.QLabel()
+        self.summary.setToolTip("若已在「曝光成像」页运行扫焦，请将选定剂量手动填入「焦面与剂量」，"
+                                "返回晶圆页重新运行曝光。")
         header.addWidget(self.summary, 1)
         self.precision = Q.QLabel()
         header.addWidget(self.precision)
@@ -547,13 +612,34 @@ class Editor(Q.QDialog):
         for k, name in METRICS.items():
             self.metric_box.addItem(name, k)
             self.metric_box.setItemData(self.metric_box.count()-1, _METRIC_TIPS[k], Qt.ToolTipRole)
+        for key, (direction, metric) in _DIRECTION_KEYS.items():
+            self.metric_box.addItem(f"{direction} 向 · {METRICS[metric]}", key)
+            tip = f"{direction} 向独立计量，只用于诊断，原目标判据和 CSV 保持不变。\n" + _METRIC_TIPS[metric]
+            self.metric_box.setItemData(self.metric_box.count()-1, tip, Qt.ToolTipRole)
+            self.metric_box.model().item(self.metric_box.count()-1).setEnabled(False)
         self.view = Q.QComboBox()
         self.view.addItems(["逐点地图", "场均值"])
         bar.addWidget(self.metric_box, 1)
         bar.addWidget(self.view)
+        self.diagnosis = Q.QLabel()
+        self.diagnosis.setTextFormat(Qt.PlainText)
+        self.diagnosis.setWordWrap(True)
+        self.diagnosis.hide()
+        left.addWidget(self.diagnosis)
         self.wafer = Map()
         left.addWidget(self.wafer, 1)
-        left.addWidget(Q.QLabel("点击地图跳转到曝光场    ·    +Y 向上，+X 向右"))
+        actions = Q.QHBoxLayout()
+        left.addLayout(actions)
+        actions.addWidget(Q.QLabel("+Y 向上，+X 向右"), 1)
+        self.diagnose_btn = Q.QPushButton("计量诊断…")
+        self.diagnose_btn.setToolTip("按片内采样点查看目标和各方向的失效原因统计与排查建议")
+        self.diagnose_btn.clicked.connect(self.open_diagnosis)
+        actions.addWidget(self.diagnose_btn)
+        self.dose_btn = Q.QPushButton("焦面与剂量")
+        self.dose_btn.setToolTip("前往「曝光成像」检查固定剂量与焦面，不自动改动配置")
+        self.dose_btn.clicked.connect(self.open_dose)
+        self.dose_btn.setVisible(embedded)
+        actions.addWidget(self.dose_btn)
         self.field = Q.QComboBox()
         self.detail = Map(True)
         mid.addWidget(self.field)
@@ -568,10 +654,12 @@ class Editor(Q.QDialog):
         grid = Q.QGridLayout()
         right.addLayout(grid)
         self.labels = {}
-        for col, name in enumerate(["指标", "地图", "精算"]):
-            grid.addWidget(Q.QLabel(name), 0, col)
+        self.measure_title = Q.QLabel("目标计量")
+        grid.addWidget(self.measure_title, 0, 0)
+        grid.addWidget(Q.QLabel("地图"), 0, 1)
+        grid.addWidget(Q.QLabel("精算"), 0, 2)
         for row, (key, name) in enumerate(METRICS.items(), 1):
-            label = Q.QLabel(key.upper() if key in ("cd", "ler", "lwr", "epe") else name)
+            label = Q.QLabel(key.upper() if key in _MEASURED else name)
             label.setToolTip(_METRIC_TIPS[key])
             grid.addWidget(label, row, 0)
             for col in (1, 2):
@@ -643,12 +731,49 @@ class Editor(Q.QDialog):
     def embed(self, log):
         self.embedded = True
         self.plan_btn.setText("返回规划页设置")
+        self.dose_btn.setVisible(hasattr(self.window(), "nav"))
         self.log = log
         if self.isWindow():
             self.setWindowFlags(Qt.WindowType.Widget)
         self.save.hide()
         self.close_btn.hide()
         return self
+
+    def open_dose(self):
+        # 经主窗口导航切页，沿用其扫描设置同步和任务互斥。
+        window = self.window()
+        if self.job or not hasattr(window, "nav") or not hasattr(window, "settings"):
+            return
+        window.nav.setCurrentIndex(0)
+        if window.nav.currentIndex() == 0:
+            window.settings.expand(1)
+            window.settings.items["dose"].setFocus()
+
+    def open_diagnosis(self):
+        if self.data is None:
+            return
+        data = self.data
+        dose = (self.map_config or self.base).get("dose", 40)
+        lines = [f"本图固定剂量 {dose:g} mJ/cm²  ·  仅统计片内点", data.diagnosis(full=True),
+                 "每个点在每组中只计一次。目标依原判据汇总，记录首个失效原因。"
+                 "H、V 分别计数，不能相加。可测只表示能提取指标，不代表工艺合格。",
+                 "灰色与「—」表示缺测，不按零值参与场均值。圆点等目标可测 CD，但不报告线粗糙度。"]
+        if not data.directional:
+            lines.append("该结果没有分向地图，可逐狭缝精算选点，查看 H、V 计量。")
+        reasons = set().union(*data.failures.values())
+        if reasons:
+            lines.append("先在场内选点，点击「逐狭缝精算选点」，对照空间像和显影结果。")
+            if any("偏离" in r for r in reasons):
+                lines.append("开口偏离时，核对显影边缘是否跨过目标中心，检查版图位置和横向漂移。")
+            if any("未曝光" in r or "断线" in r for r in reasons):
+                lines.append("断线或未曝光时，检查目标截面能否达到显影阈值，并比较不同剂量与焦面的结果。")
+            if any("SRAF" in r for r in reasons):
+                lines.append("辅助区峰比超限时，复核辅助条的位置和尺寸。保留的原始读数不计入地图。")
+            if any("无目标" in r for r in reasons):
+                lines.append("该方向无目标时，核对版图包含的线条方向和计量目标。")
+        lines.append("扫描使用固定剂量，不随「曝光成像」页自动搜索。可在「焦面与剂量」设置范围，"
+                     "运行扫焦查看工艺窗口，手动填入选定的剂量和中心离焦，再返回此页运行曝光。")
+        Q.QMessageBox.information(self, "全片计量诊断", "\n\n".join(lines))
 
     def open_plan(self):
         if self.embedded:
@@ -728,8 +853,8 @@ class Editor(Q.QDialog):
         extent = params.get("extent", "96")
         layout = {"96": "96 场 A", "shift": "96 场 B", "single": "单场",
                   "87": "87 场", "custom": "导入布局"}.get(extent, extent)
-        self.summary.setText(f"  {layout}    ·    {c.get('dose', 40):g} mJ/cm²"
-                             f"    ·    焦面 {c.get('focus', 0):g} nm")
+        self.summary.setText(f"{layout}  ·  固定剂量 {c.get('dose', 40):g} mJ/cm²  ·  焦面 {c.get('focus', 0):g} nm\n"
+                             "扫描剂量不随「曝光成像」页自动搜索。")
 
     def settings_changed(self):
         self.update_scheme()
@@ -745,6 +870,8 @@ class Editor(Q.QDialog):
     def controls(self):
         idle = self.job is None
         self.plan_btn.setEnabled(idle)
+        self.dose_btn.setEnabled(idle and hasattr(self.window(), "nav"))
+        self.diagnose_btn.setEnabled(idle and self.data is not None)
         self.run_btn.setEnabled(idle)
         self.save.setEnabled(idle)
         self.step.setEnabled(idle)
@@ -878,6 +1005,21 @@ class Editor(Q.QDialog):
 
     def show_result(self, data):
         self.data = data
+        self._clear_local()
+        self.metric_box.blockSignals(True)
+        for key, (direction, metric) in _DIRECTION_KEYS.items():
+            index = self.metric_box.findData(key)
+            available = metric in data.directional.get(direction, {})
+            self.metric_box.model().item(index).setEnabled(available)
+            if not available and self.metric_box.currentIndex() == index:
+                self.metric_box.setCurrentIndex(self.metric_box.findData(metric))
+        self.metric_box.blockSignals(False)
+        self.diagnosis.setText(data.diagnosis())
+        self.diagnosis.setToolTip(data.diagnosis(full=True))
+        color = "#96500b" if data.measurable["目标"] < data.total else "#007478"
+        self.diagnosis.setStyleSheet(f"color:{color}; font-weight:bold")
+        self.diagnosis.show()
+        self.diagnose_btn.setEnabled(self.job is None)
         self.field.blockSignals(True)
         self.field.clear()
         for i, f in enumerate(data.fields):
@@ -885,7 +1027,7 @@ class Editor(Q.QDialog):
             if not data.inside[i].any():
                 self.field.model().item(i).setEnabled(False)
         self.field.blockSignals(False)
-        self.refresh()
+        self.refresh(update_point=False)
         fields = np.flatnonzero(data.inside.any(axis=(1, 2)))
         if fields.size:
             self.jump(int(fields[0]))
@@ -905,22 +1047,27 @@ class Editor(Q.QDialog):
         elif live != n:
             counts.append(f"{live} 点有光")
         sampling = ' · '.join(counts)+' · ' if counts else ''
-        self.info.setText(f"{sampling}地图方案 · {data.scheme}   ·   {len(data.fields)} 场   ·   片内 {stats['points']} 点   ·   "
-                          f"测量有效 {np.count_nonzero(data.grid['valid'] & data.inside)} 点   ·   "
+        dose = (self.map_config or self.base).get("dose", 40)
+        self.info.setText(f"{sampling}地图方案 · {data.scheme}   ·   {len(data.fields)} 场   ·   本图剂量 {dose:g} mJ/cm²   ·   "
+                          f"目标可测 {data.measurable['目标']}/{data.total} 点   ·   "
                           f"独立显影 {stats['unique']} 次   ·   光学计算 {stats['images']} 次   ·   "
-                          f"步长 {stats['step']:g} nm   ·   最大离焦偏差 {number(stats['max_error'])} nm\n{data.note}")
+                          f"步长 {stats['step']:g} nm   ·   最大离焦偏差 {number(stats['max_error'])} nm")
         report = _precision_report(self.map_config or self.base, data.scheme_code, p.get("objective_matrix"),
                                    data.plan, data.backend)
         if data.rcwa_report:
             report += "\n晶圆曝光 · " + data.rcwa_report
-        self.info.setToolTip(report)
+        self.info.setToolTip(report + "\n" + data.note)
         if self.log:
             self.log("晶圆曝光 · 地图方案 · " + data.scheme + " · " + report)
         etc = data.plan.get("image_etc")
         outcome = f" · 成像质量 ETC · {_etc_summary(etc)}" if etc else ""
         if stats.get("sraf_unsafe"):
             outcome += f" · SRAF 超限 {stats['sraf_unsafe']} 点"
-        self.status.setText(f"曝光完成{outcome}，点击晶圆地图查看场内分布。")
+        if not data.measurable["目标"]:
+            self.status.setText(f"曝光完成{outcome}。目标无有效计量，CD、LER、LWR 和 EPE 地图缺测。"
+                                "请精算选点检查显影，或打开「计量诊断」查看原因。")
+        else:
+            self.status.setText(f"曝光完成{outcome}，点击晶圆地图查看场内分布。")
 
     def refresh_wafer(self):
         if self.data is None:
@@ -928,13 +1075,27 @@ class Editor(Q.QDialog):
         self.wafer.render_data(self.data, self.metric_box.currentData(),
                                bool(self.view.currentIndex()), shared=self.detail)
 
-    def refresh(self):
+    def refresh(self, *, update_point=True):
         self.metric_box.setToolTip(self.metric_box.currentData(Qt.ToolTipRole))
         if self.data is None:
             return
-        self.detail.render_data(self.data, self.metric_box.currentData(), False)
+        key = self.metric_box.currentData()
+        direction, metric = _DIRECTION_KEYS.get(key, ("目标", key))
+        if direction != "目标" and metric not in self.data.directional.get(direction, {}):
+            self.metric_box.setCurrentIndex(self.metric_box.findData(metric))
+            return
+        self.detail.render_data(self.data, key, False)
         self.refresh_wafer()
-        self.range_label.setText(f"逐点色标 · nm\n{number(self.detail.low)}  —  {number(self.detail.high)}")
+        if np.isfinite(self.detail.low):
+            text = f"逐点色标 · nm\n{number(self.detail.low)}  —  {number(self.detail.high)}"
+        elif metric in _MEASURED:
+            msg = "无有效计量" if not self.data.measurable[direction] else "有效点未报告此指标"
+            text = f"{direction} · {metric.upper()} 缺测\n{msg}"
+        else:
+            text = f"{METRICS[metric]}\n无可用数值"
+        self.range_label.setText(text)
+        if update_point:
+            self._read_point()
 
     def jump(self, i):
         if i >= 0:
@@ -951,16 +1112,32 @@ class Editor(Q.QDialog):
         plan = self.data.plan
         self.position.setText(f"第 {i+1} 场   /   行 {idx[1]+1}   列 {idx[2]+1}\n"
                               f"X {plan['x'][idx]:.3f}    Y {plan['y'][idx]:.3f} mm")
-        for k in METRICS:
-            self.labels[k, 1].setText(number(self.data.grid[k][idx]))
         self._clear_local()
+        self._read_point()
         self.status.setText("点击场内位置可切换采样点，精算结果仅用于对比。")
-        msg = str(self.data.grid["reason"][idx]) or ("测量有效" if self.data.grid["valid"][idx] else "测量无效")
-        if "sraf_peak" in self.data.grid and self.data.grid["valid"][idx]:
+
+    def _read_point(self):
+        idx = self.detail.index
+        direction, _ = _DIRECTION_KEYS.get(self.metric_box.currentData(), (None, None))
+        grid = self.data.directional[direction] if direction else self.data.grid
+        self.measure_title.setText(f"{direction} 向计量" if direction else "目标计量")
+        for k in METRICS:
+            source = grid if k in _MEASURED else self.data.grid
+            self.labels[k, 1].setText(number(source[k][idx]) if k in source else "—")
+            if self.local_metrics is not None:
+                local = self.local_metrics
+                if direction and k in _MEASURED:
+                    local = local["metrics"].get(direction, {})
+                self.labels[k, 2].setText(number(local.get(k, np.nan)))
+        msg = str(grid["reason"][idx] or "")
+        msg = msg or ("测量有效" if grid["valid"][idx] else "测量无效")
+        if "sraf_peak" in self.data.grid and grid["valid"][idx]:
             msg += " · SRAF 辅助区峰比 " + number(self.data.grid["sraf_peak"][idx])
-        self.reason.setText(msg)
+        self.reason.setText(f"地图 · {direction or '目标'}  {msg}")
 
     def _clear_local(self):
+        self.local_metrics = None
+        self.reason.setToolTip("")
         for k in METRICS:
             self.labels[k, 2].setText("—")
         for label in self.previews:
@@ -968,8 +1145,10 @@ class Editor(Q.QDialog):
 
     def show_local(self, result):
         from PySide6.QtGui import QPixmap
-        for k in METRICS:
-            self.labels[k, 2].setText(number(result.get(k, np.nan)))
+        # 保留选点读数以便切换方向，不持有大幅空间像或显影数组。
+        self.local_metrics = {k: result[k] for k in METRICS if k in result}
+        self.local_metrics["metrics"] = result.get("metrics") or {}
+        self._read_point()
         for label, values in zip(self.previews, (result["image"], result["developed"]["resist"])):
             peak = max(float(np.max(values)), 1.)
             pixels = np.ascontiguousarray(np.clip(values/peak, 0, 1)*255, np.uint8)
@@ -979,9 +1158,18 @@ class Editor(Q.QDialog):
         msg = result["reason"] or ("测量有效" if result["valid"] else "测量无效")
         if "sraf_peak" in result and result["valid"]:
             msg += " · SRAF 辅助区峰比 " + number(result["sraf_peak"])
+        details = []
+        for direction in ("H", "V"):
+            item = self.local_metrics["metrics"].get(direction)
+            if item:
+                detail = "可测" if item.get("valid") else _failure(item.get("reason"))
+                msg += f" · {direction} {detail}"
+                values = "  ".join(f"{k.upper()} {number(item.get(k, np.nan))}" for k in _MEASURED)
+                details.append(f"精算 {direction} · {detail}\n{values} nm")
+        self.reason.setToolTip("\n".join(details))
         if result.get("rcwa_report"):
             msg += " · " + result["rcwa_report"]
-        self.status.setText("所选点精算完成 · "+msg)
+        self.status.setText("所选点精算完成 · 目标 "+msg)
 
     def export(self):
         if not self._map_ready():

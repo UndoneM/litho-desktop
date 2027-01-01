@@ -193,7 +193,7 @@ class Editor(Q.QDialog):
         super().__init__(parent)
         if Q.QApplication.platformName() == "offscreen" and "Microsoft YaHei UI" not in QFontDatabase.families():
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
-        self.setWindowTitle("计算光刻工具 · 物镜灵敏度矩阵")
+        self.setWindowTitle("计算光刻研究工具 · 物镜灵敏度矩阵")
         self.setWindowFlag(Qt.WindowMaximizeButtonHint)
         self.setObjectName("objective")
         self.setStyleSheet(STYLE)

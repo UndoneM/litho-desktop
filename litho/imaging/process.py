@@ -469,9 +469,22 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     mode = "自动" if auto else "固定" if nd == 1 else "范围"
     report(0., f"准备工艺窗口计算   {nf} 个焦面 × {nd} 个剂量点（{mode}）")
     engine = Optics(cfg, mask, cancel=cancel)
+    if cfg.get("dynamic_coating") and cfg.get("tmm_on"):
+        if cfg.get("jones_on", True) and cfg.get("jones_map") is not None and len(cfg["jones_map"]):
+            report(0., "采用导入的 Jones 复瞳，动态膜系不重复叠加。")
+        else:
+            from .coating_pupil import diagnostics
+            coordinates = [params[4] for params in engine.fields if len(params) == 5] or [0.]
+            field_x = engine.electromagnetic.c.get("_field_x_mm", 0.)
+            for pos in sorted(set((min(coordinates), max(coordinates)))):
+                info = diagnostics(dict(cfg, _field_x_mm=field_x, _slit_pos=pos))
+                report(0., f"动态镀膜 · X={field_x:g} mm，H={pos:+.3g} · 等面积瞳样本几何通过 "
+                       f"{info['pass_fraction']:.2%} · 非偏振平均功率 {info['mean_power']:.3%} · "
+                       f"{info['limitation']}")
     rcwa_reports = {}
     if cfg.get("em_on"):
         rcwa_reports = engine.electromagnetic.reports
+        report(0., f"RCWA 光源并行度 {engine.electromagnetic.workers} · 按光源原顺序积分")
         def on_source(index, count, info):
             if index == 0 or index+1 == count or (index+1) % max(1, count//10) == 0:
                 report(.55*(index+1)/(nf*count)*.45,

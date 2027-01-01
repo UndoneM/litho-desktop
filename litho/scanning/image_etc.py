@@ -5,10 +5,23 @@
 """
 import numpy as np
 
-from litho.imaging import layout, optics, process, resist
+from litho.imaging import jones, layout, optics, process, resist
+from litho.scanning.objective_matrix import SCALES
 
 
 SRAF_LIMIT = .9
+
+
+def coating_pose(c, static):
+    """动态镀膜的静态工作点。基准为物理量，ETC 指令以标称行程为单位。"""
+    if not (c.get("dynamic_coating") and c.get("tmm_on") and jones._measured_map(c) is None):
+        return None
+    from litho.imaging.mirror_trace import _vector
+
+    pose = _vector(c.get("mirror_pose", np.zeros(30)))
+    if static is not None:
+        pose = _vector(pose + _vector(static)*SCALES[:30])
+    return pose
 
 
 def measurement_inputs(c, mask):
@@ -145,8 +158,16 @@ def _curve(c, wave, offset, weights, report, cancel):
 class Objective:
     """按片内点等权汇总，比较时只保留当前场的两组可行解。"""
 
-    def __init__(self, c, wave, offset, weights, report, cancel):
+    def __init__(self, c, wave, offset, weights, report, cancel, *, static=None):
+        # wave 已含静态指令的几何响应。仅将实际镜姿传给中心列的镀膜瞳，
+        # 各正权缝内位置由 Optics 积分。此时尚未求解各场动态指令。
+        pose = coating_pose(c, static)
+        if pose is not None:
+            c = dict(c, mirror_pose=pose.tolist(), _field_x_mm=0.)
+            c.pop("_slit_pos", None)
         self.table = _curve(c, wave, offset, weights, report, cancel)
+        if pose is not None:
+            self.table["note"] += "中心列镀膜按静态镜姿查表，逐场动态镜姿留待晶圆曝光复核。"
         self.target = self.table["target_focus_nm"] if self.table["valid"].any() else None
         self.totals = np.zeros((2, 3))
         self.count = self.changed = self.rejected = 0

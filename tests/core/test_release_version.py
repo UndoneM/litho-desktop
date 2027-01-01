@@ -15,7 +15,9 @@ class ReleaseVersion(unittest.TestCase):
         fields = dict(re.findall(r'^#define (Product|Version) "([^"]+)"', installer, re.M))
         version = fields["Version"]
         product = fields["Product"]
-        self.assertEqual(version, "2.1")
+        self.assertEqual(version, "2.2")
+        self.assertEqual(product, "计算光刻研究工具")
+        self.assertIn('#define ExeName Product + ".exe"', installer.splitlines())
         # 签名脚本用同样的规则从 installer.iss 推导目录名。
         tag = "v" + version.replace(".", "").ljust(3, "0")
         self.assertEqual(release.APP, root / f"dist-{tag}" / product)
@@ -38,9 +40,32 @@ class ReleaseVersion(unittest.TestCase):
                 self.assertIn(f"tmp/{tag}/{folder}", script)
                 self.assertEqual(set(re.findall(r"(?:tmp/|dist-)(v[0-9]+)", script)), {tag})
 
+    def test_distribution_names(self):
+        root = release.ROOT
+        installer = (root / "installer.iss").read_text("utf-8-sig").splitlines()
+        self.assertIn("AppId={{1EED47D0-101A-4B9E-8AE4-460EE471C321}", installer)
+        self.assertIn(r"OutputDir=..\{#Product}-{#Version}", installer)
+        self.assertIn("OutputBaseFilename=LithoDesktop-Setup-x64", installer)
+        setup = "LithoDesktop-Setup-x64.exe"
+        self.assertEqual(release.ARCHIVE, release.OUTPUT / "LithoDesktop-Windows-x64.zip")
+        exe = release.APP.name + ".exe"
+        for name in ("build.ps1", "build-installer.ps1"):
+            with self.subTest(file=name):
+                script = (root / name).read_text("utf-8-sig").replace("\\", "/")
+                self.assertIn((release.APP / exe).relative_to(root).as_posix(), script)
+                if name == "build-installer.ps1":
+                    self.assertIn(f"../{release.OUTPUT.name}/{setup}", script)
+        for name in ("signing/stage.ps1", "signing/accept-signed.ps1"):
+            with self.subTest(file=name):
+                script = (root / name).read_text("utf-8-sig")
+                self.assertIn(f"$product = '{release.APP.name}'", script)
+                self.assertIn(setup, script)
+        self.assertIn(release.ARCHIVE.name, (root / "signing/stage.ps1").read_text("utf-8-sig"))
+        self.assertIn(exe, (root / "signing/check_verifier.py").read_text("utf-8"))
+
     def test_required_docs(self):
         spec = (release.ROOT / "LithoDesktop.spec").read_text("utf-8")
-        for name in ("docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md"):
+        for name in ("docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md", "docs/RESEARCH_22.md"):
             self.assertIn(name, release.HELP)
             self.assertIn(name, spec)
             src = release.ROOT / name
@@ -52,7 +77,7 @@ class ReleaseVersion(unittest.TestCase):
         from main import calculate
 
         samples = [json.loads(text) for dest, text in release.examples()
-                   if "V2.1 RCWA" in dest.stem]
+                   if "V2.2 RCWA" in dest.stem]
         self.assertCountEqual([c["rcwa_method"] for c in samples], ["full", "tiles", "hybrid"])
         for c in samples:
             with self.subTest(method=c["rcwa_method"]):

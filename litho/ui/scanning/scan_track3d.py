@@ -1,32 +1,33 @@
-"""扫描规划双台轨迹。XY 为名义台坐标 (mm)，高度为台读数的负值 (nm)。"""
+"""扫描规划双台轨迹。XY 为名义台坐标 (mm)，高度为台 Z 指令的负值 (nm)。"""
 import numpy as np
 from matplotlib.ticker import MaxNLocator
+from matplotlib.transforms import Bbox
 from mpl_toolkits.mplot3d.art3d import Line3DCollection
+
+from litho.scanning import stage_path
 
 _INK = "#153858"
 _FONT = ["Microsoft YaHei", "DejaVu Sans"]
 
 
 def _paths(r, i, rs, local):
-    """按 CSV 的稳定、扫描与转场节点分段。单场从稳定段开始。"""
-    fields = r["fields"]
-    # scan.run 只在规划签名中保留物镜倍率。即使 RS 分担为零也有名义行程。
-    mag = float(r["_signature"][0]["mag"] or 4.) if rs else 1.
-    scans, transfers, settles = {}, [], []
-    for j in ([i] if local else range(len(fields))):
-        f = fields[j]
-        y = r["trajectory"][j][:, 1]
-        z = -r["stage_commands"][j][:, 3 if rs else 0]
-        x = 0. if rs else f.x
-        scans[j] = np.column_stack((np.full_like(y, x), mag*y if rs else f.y+y, z))
-        if f.start > f.path[-3, 0]:
-            settles.append(np.array([[x, mag*f.settle if rs else f.path[-3, 2], z[0]],
-                                     scans[j][0]]))
-        if not local and not rs and j:
-            # CSV 只给出晶圆转场 XY，独立投影到底面，不补造 Z 或掩模台回程。
-            transfers.append(f.path[:-3, 1:3])
-    current = scans.pop(i)
-    return current, list(scans.values()), transfers, settles
+    """当前场包含进入该场的转场。保持各段的时间顺序，绘图时只反转 Z。"""
+    xyz = slice(7, 10) if rs else slice(1, 4)
+    scans, transfers, settles = [], [], []
+    for j in ([i] if local else range(len(r["fields"]))):
+        parts = stage_path.segments(r, j)
+        for name, paths in (("transfer", transfers), ("settle", settles), ("scan", scans)):
+            rows = parts[name]
+            if name == "scan" or len(rows):
+                paths.append(rows[:, xyz] * (1., 1., -1.))
+    current = scans.pop(0 if local else i)
+    return current, scans, transfers, settles
+
+
+def _axes_box(ax, renderer):
+    """按物理尺寸为轴名、标题和图例留白，窗口缩放后仍有效。"""
+    w, h = ax.figure.get_size_inches()
+    return Bbox.from_extents(.55/w, .76/h, 1-.85/w, 1-.30/h)
 
 
 def _navigate(event):
@@ -35,7 +36,7 @@ def _navigate(event):
         return
     aspect, elev, azim = ax._track_home
     if event.name == "scroll_event":
-        ax._track_zoom = np.clip(ax._track_zoom * 1.13**event.step, .45, 5.)
+        ax._track_zoom = np.clip(ax._track_zoom * 1.13**np.clip(event.step, -20, 20), .45, 5.)
     elif event.dblclick:
         ax.view_init(elev, azim)
         ax._track_zoom = 1.
@@ -53,25 +54,26 @@ def draw(fig, r, i, mode):
         raise IndexError("场号越界")
     rs, local = mode.startswith("rs"), mode.endswith("_field")
     current, scans, transfers, settles = _paths(r, i, rs, local)
-    points = np.vstack([current, *scans, *settles])
+    points = np.vstack([current, *scans, *transfers, *settles])
     lo, hi = points.min(axis=0), points.max(axis=0)
-    if transfers:
-        xy = np.vstack(transfers)
-        lo[:2] = np.minimum(lo[:2], xy.min(axis=0))
-        hi[:2] = np.maximum(hi[:2], xy.max(axis=0))
     span = hi-lo
-    padding = np.where(span > 0, span*.055, .5)
+    # 同列转场的 X 可能因浮点运算略有变化，不能放大为横向运动。
+    flat = span <= (1e-10, 1e-10, 1e-7)
+    padding = np.where(flat, .5, span*.055)
     # 恒高面拟合的舍入误差不应被放大成可见起伏，最小显示范围为 1 pm。
-    padding[2] = max(padding[2], (.001-span[2])/2)
-    floor = lo[2]-padding[2]
-    projections = [np.column_stack((xy, np.full(len(xy), floor))) for xy in transfers]
+    padding[2] = max(span[2]*.055, (.001-span[2])/2)
     if fig.axes:
         fig.clear()
-    ax = fig.add_axes([.035, .085, .93, .81], projection="3d",
-                      proj_type="ortho", computed_zorder=False)
-    flat_x = span[0] == 0
-    aspect = (.32 if flat_x else 1., 1.35 if flat_x else 1.1, .84)
-    elev, azim = (18, -24) if flat_x else (29, -55)
+    compact = min(fig.get_size_inches()) < 4.5
+    ax = fig.add_axes([0, 0, 1, 1], projection="3d", proj_type="ortho", computed_zorder=False)
+    ax.set_axes_locator(_axes_box)
+    # XY 按行程比例显示，短轴留出刻度空间。Z 使用独立的 nm 量程。
+    if flat[0]:
+        aspect, elev, azim = (.25, 1., .65), 18, -24
+    else:
+        xy = span[:2] / max(span[:2])
+        aspect = (*np.maximum(xy, .45), .8)
+        elev, azim = 26, -48 if xy[0] < 1 else -42
     ax.view_init(elev, azim)
     ax.set_box_aspect(aspect)
     ax.mouse_init(pan_btn=[], zoom_btn=[])
@@ -90,41 +92,48 @@ def draw(fig, r, i, mode):
             return lines
 
     background = layer(scans, "扫描", "#007e83", 1.1, "-", .48 if rs else .8, 2)
-    layer(projections, "转场 XY 投影", "#cb792f", 1., "--", .78, 1)
-    layer(settles, "稳定示意", "#657794", 1.7, "--", .9, 3)
+    layer(transfers, "转场", "#c5681d", 1.25, "--", .55 if rs and not local else .9, 1)
+    layer(settles, "稳定", "#8a49ac", 1.9, "-", .95, 3)
     ax.plot(*current.T, color="#3155ce", lw=2.6, label=f"第 {i+1} 场", zorder=4)
-    for point, marker, color, label in ((current[0], "o", "#009772", "起点"),
-                                         (current[-1], "s", "#cf4761", "终点")):
-        ax.plot(*point, marker=marker, ms=7, color=color, mec="white",
-                linestyle="none", label=label, zorder=5)
+    # 空心起点避免遮住短稳定段。
+    ax.plot(*current[0], marker="o", ms=7, color="#008766", mfc="none", mew=1.6,
+            linestyle="none", label="扫描起点", zorder=5)
+    ax.plot(*current[-1], marker="s", ms=7, color="#cf4761", mec="white",
+            linestyle="none", label="扫描终点", zorder=5)
 
+    # 三维轴的科学计数偏移文字会覆盖轴名，直接标注绝对坐标。
+    ax.ticklabel_format(axis="both", style="plain", useOffset=False)
     for k, axis in enumerate((ax.xaxis, ax.yaxis, ax.zaxis)):
         set_limits = (ax.set_xlim, ax.set_ylim, ax.set_zlim)[k]
         set_limits(lo[k]-padding[k], hi[k]+padding[k])
-        if span[k]:
-            axis.set_major_locator(MaxNLocator(nbins=5, min_n_ticks=3))
+        if not flat[k]:
+            bins = 2 if aspect[k] < .6 else (3 if compact else 5)
+            axis.set_major_locator(MaxNLocator(nbins=bins, min_n_ticks=2))
         else:
-            axis.set_ticks([lo[k]])
+            axis.set_ticks([(lo[k]+hi[k]) / 2])
         axis.set_pane_color((.94, .97, .99, .55))
         axis.line.set_color("#88a3bb")
-        axis.set_label_text(("X / mm", "Y / mm", "−Z / nm")[k], color=_INK, fontsize=10)
-    ax.tick_params(labelsize=8, colors=_INK, pad=1)
+        axis.set_label_text(("X / mm", "Y / mm", "−Z / nm")[k], color=_INK,
+                            fontsize=9 if compact else 10)
+        axis.labelpad = 0 if compact else 4
+    ax.tick_params(labelsize=7 if compact else 8, colors=_INK, pad=0 if compact else 1)
+    # 大基准下长刻度向外让位，避免压住轨迹或轴名。
+    longest = max(len(t.get_text()) for t in ax.get_zticklabels())
+    extra = max(0, longest-4)
+    ax.tick_params(axis="z", pad=extra * 1.2)
+    ax.zaxis.labelpad += extra * 2.5
+
     stage = "掩模台 RS" if rs else "晶圆台 WS"
     scope = "当前场" if local else "全程"
-    def title(index, path):
-        return f"{stage} · {scope} · 第 {index+1} 场  −Z PV {np.ptp(path[:, 2]):.4g} nm"
 
-    heading = fig.suptitle(title(i, current), y=.98, fontfamily=_FONT, fontsize=11, color=_INK)
-    columns = 3 if fig.get_figwidth() < 6.7 and len(ax.collections) > 1 else 6
-    legend = fig.legend(loc="lower center", ncol=columns, frameon=False, labelcolor=_INK,
-               prop={"family": _FONT, "size": 9}, columnspacing=1.1, handlelength=1.7)
-    notes = [f"{stage} · 高度 = −z_{'rs' if rs else 'ws'}（nm）"]
-    if not local and len(r["fields"]) > 1:
-        notes.append("RS 转场省略" if rs else "转场仅投影 XY，Z 缺失")
-    if settles:
-        notes.append("稳定段 Z 按入场值示意")
-    notes.append("双击复位")
-    note = " · ".join(notes)
+    def title(index, path):
+        return f"{stage} · {scope} · 第 {index+1} 场扫描  −Z PV {np.ptp(path[:, 2]):.4g} nm"
+
+    heading = fig.suptitle(title(i, current), y=.98, fontfamily=_FONT, fontsize=10, color=_INK)
+    legend = fig.legend(loc="lower center", ncol=6, frameon=False, labelcolor=_INK,
+                        prop={"family": _FONT, "size": 8},
+                        columnspacing=.65, handlelength=1.25, handletextpad=.36)
+    note = f"{stage} · 高度 = −z_{'rs' if rs else 'ws'}（nm） · 扫描含前后缓冲 · 双击复位"
     if background is not None:
         # 全程坐标范围和转场与场号无关。复用原始节点，保持扫描顺序及当前视角。
         paths = scans[:i] + [current] + scans[i:]

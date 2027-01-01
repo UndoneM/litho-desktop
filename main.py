@@ -1,4 +1,4 @@
-"""计算光刻工具 · desktop entry point."""
+"""计算光刻研究工具 · desktop entry point."""
 # 在加载 Qt 和仿真模块前接管打包程序的 GDS 子进程入口。
 if __name__ == '__main__':
     import multiprocessing
@@ -274,6 +274,9 @@ class Settings(W.QScrollArea):
                     b.setToolTip(desc+'保留版图、剂量、焦面、轮数、算法开关与尺寸输入。')
                     presets.addWidget(b)
                 form.addRow(presets)
+                mrc=button("检查制造规则（MRC）…",lambda:window.check_mask_rules() if window else None)
+                mrc.setToolTip("有未过期的联合优化结果时检查最终掩模，否则检查当前版图。阈值按晶圆侧输入。")
+                form.addRow(mrc)
             for key,desc,d,*p in fields:
                 if isinstance(d,bool):
                     w=W.QCheckBox(desc);w.toggled.connect(self.touch)
@@ -413,7 +416,7 @@ class Settings(W.QScrollArea):
         self.sync();self.changed.emit()
     def optimization_preset(self,legacy):
         c=self.get()
-        c.update(smo_mode='legacy' if legacy else 'grid',smo_expand=True,
+        c.update(smo_mode='legacy' if legacy else 'grid',smo_expand=True,opc_method='classic',
                  mask_rule='free' if legacy else 'regular',smo_seed='preset' if legacy else 'uniform')
         self.load(c)
     def choose_reference(self):
@@ -438,6 +441,12 @@ class Settings(W.QScrollArea):
         self.nxe_key=key
 
     def sync_rules(self,c):
+        method=c.get('opc_method','classic')
+        for k in ('ilt_steps','ilt_step','curve_radius'):
+            self.items[k].setEnabled(c['opc_on'] and (method=='curve' if k=='curve_radius' else method!='classic'))
+        self.items['opc_method'].setEnabled(bool(c['opc_on']))
+        self.items['opc_method'].setToolTip('先勾选 OPC。ILT 用连续薄掩模伴随梯度提出二值候选，曲线 OPC 再平滑轮廓。按选定成像模型复核。')
+        self.items['curve_radius'].setToolTip('晶圆侧平滑尺度。最终曲率和最小宽度仍需做制造规则检查。')
         free=c['mask_rule']=='free'
         # 按输入的十进制值换算，避免整格边界因二进制浮点误差多取一格。
         mag=Fraction(str(c['mag']))
@@ -620,7 +629,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V2.1');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.2');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -691,7 +700,7 @@ class Window(W.QMainWindow):
         self.export_btn=next(x for x in top.findChildren(W.QPushButton) if x.text()=='导出结果')
         splitter=W.QSplitter();row.addWidget(splitter)
         self.settings=Settings(self)
-        self.settings.load(precision.preset(config.defaults(),'engineering'))
+        self.settings.load(precision.engineering_example())
         splitter.addWidget(self.settings);self.settings.changed.connect(self.mark)
         right=W.QWidget();panel=line(right,0,True);splitter.addWidget(right)
         splitter.setChildrenCollapsible(False);splitter.setSizes([337,1080]);splitter.setStretchFactor(1,1)
@@ -771,6 +780,10 @@ class Window(W.QMainWindow):
         self.light_only=button('只采用优化光源',self.adopt_source)
         self.light_only.setToolTip('保留当前版图与计量目标，把优化后的照明用于曝光。')
         tools.addWidget(self.light_only);tools.addStretch()
+        self.chip_btn=button('全芯片分块…',self.chip_batch)
+        self.chip_btn.setToolTip('以当前成像参数为快照，按 GDS 层级和重叠窗口生成共享目录任务。')
+        tools.insertWidget(tools.count()-1,self.chip_btn)
+        self.editables.append(self.chip_btn)
         self.opt=button('运行联合优化',lambda:self.start('opt'),'primary')
         run=W.QFrame();run.setObjectName('panel');runrow=line(run,8)
         v=W.QVBoxLayout();self.status=label('就绪');self.status.setWordWrap(True);v.addWidget(self.status)
@@ -794,6 +807,28 @@ class Window(W.QMainWindow):
         self.precision_bar.requested.connect(self.configure_precision)
         outer.insertWidget(1,self.precision_bar)
         self.switch(0);self.mark()
+    def chip_batch(self):
+        from litho.ui.chip_batch import open_dialog
+        try:
+            self.settings.check_slit()
+            self._batch_dialog=open_dialog(self, config.validate(self.settings.get()))
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.error(str(exc))
+
+    def check_mask_rules(self):
+        from litho.cad.drc_ui import Dialog
+        if self.worker or self.file_task or self.scan_busy():
+            return
+        optimized = self.mode==1 and self.record and self.record.get("opt") is not None and not self.stale
+        cfg = layout.replay(self.record) if optimized else self.settings.get()
+        try:
+            dlg = Dialog(self, cfg)
+        except (ValueError, TypeError, OverflowError) as exc:
+            return self.error(str(exc))
+        dlg.setWindowTitle("制造规则研究检查 · " + ("优化后的二值掩模（含辅助条）" if optimized else "当前版图"))
+        dlg.exec()
+        dlg.deleteLater()
+
     def configure_precision(self, choice):
         if self.worker or self.file_task or self.scan_busy() or self.closing:
             self.precision_bar.sync(self.settings.get(),self.pre_case is not None)
@@ -975,7 +1010,8 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻工具 V2.1    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻研究工具 V2.2    ·    '+self.nav.tabText(i))
+        self.chip_btn.setVisible(i==0)
         if i==2:
             self._open_scan()
             return
@@ -1018,7 +1054,7 @@ class Window(W.QMainWindow):
         self.settings.load(c)
     def example(self):
         self.pre_case=None
-        self.settings.load(precision.preset(config.defaults(),'engineering'));self.reset_scan()
+        self.settings.load(precision.engineering_example());self.reset_scan()
     def ideal(self):
         c=self.settings.get()
         for key in ['mask3d_on','pupil_on','apo_on','flare_on','oob_on','stochastic_on','scan_on','aberration_on','jitter_on','resist_on']:c[key]=False
@@ -1200,7 +1236,13 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),('精度与求解','docs/V2_MODELS.md'),('模型与计量','docs/HANDBOOK.md'),('V2.1 依据','docs/V2_REFERENCES.md'),('桌面与网页对照','docs/AUDIT.md'),('参考资料','docs/references.md')]:
+        for name,file in [('使用说明','README.md'),('V2.2 研究功能','docs/RESEARCH_22.md'),
+                          ('掩模缺陷','docs/MASK_PHYSICS.md'),('制造规则','docs/MRC.md'),
+                          ('逆向光刻','docs/ILT.md'),('全芯片分块','docs/CHIP_BATCH.md'),
+                          ('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),
+                          ('精度与求解','docs/V2_MODELS.md'),('模型与计量','docs/HANDBOOK.md'),
+                          ('模型依据','docs/V2_REFERENCES.md'),('桌面与网页对照','docs/AUDIT.md'),
+                          ('参考资料','docs/references.md')]:
             view=W.QTextBrowser();view.setOpenExternalLinks(True);view.document().setDocumentMargin(22)
             view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
         dlg.exec();dlg.deleteLater()
@@ -1491,7 +1533,18 @@ class Window(W.QMainWindow):
     def closeEvent(self,event):
         if self.tour is not None:self.tour.finish()
         self._scan_timer.stop()
-        if self.scan_busy() and not self.closing:
+        from litho.ui.chip_batch import ChipBatchDialog
+        active_batches = self.findChildren(ChipBatchDialog)
+        if any(dialog.job is not None for dialog in active_batches):
+            for dialog in active_batches:
+                if dialog.job is not None:
+                    dialog.reject()
+            event.ignore()
+            C.QTimer.singleShot(150,self._finish_close)
+            self.closing=True
+            return
+        if self.scan_busy() and not getattr(self, '_waiting_scan', False):
+            self._waiting_scan=True
             for panel in (self.plan,self.wafer):
                 if panel.job is not None:
                     panel.job.finished.connect(self.close,Qt.QueuedConnection)
@@ -1525,7 +1578,7 @@ class Window(W.QMainWindow):
 def app():
     q=W.QApplication.instance() or W.QApplication(sys.argv)
     q.styleHints().setColorScheme(Qt.ColorScheme.Light)
-    q.setFont(G.QFont('Microsoft YaHei UI',10));q.setApplicationName('计算光刻工具');q.setStyle('Fusion');q.setStyleSheet(STYLE)
+    q.setFont(G.QFont('Microsoft YaHei UI',10));q.setApplicationName('计算光刻研究工具');q.setStyle('Fusion');q.setStyleSheet(STYLE)
     import litho.ui.window_chrome as window_chrome
     window_chrome.install(q)
     return q
@@ -1562,7 +1615,7 @@ def smoke(q,w):
     from litho.ui.precision_ui import Editor as ModelEditor
     from litho.imaging.mirror_trace import wave_delta, jacobian
     from litho.scanning import scan
-    for f in ('docs/V2_REFERENCES.md','docs/V2_MODELS.md','docs/RCWA_21.md','docs/ENGINEERING_GAPS.md'):
+    for f in ('docs/V2_REFERENCES.md','docs/V2_MODELS.md','docs/RCWA_21.md','docs/ENGINEERING_GAPS.md','docs/RESEARCH_22.md','docs/MASK_PHYSICS.md','docs/MRC.md'):
         assert (ROOT/f).is_file()
     sample = precision.benchmark()
     panel = ModelEditor(None, sample)
@@ -1582,6 +1635,14 @@ def smoke(q,w):
         if method != 'full':
             assert 0 < detail['strict_tiles'] <= detail['total_tiles']
     assert np.isfinite(jacobian(sample)).all()
+    from litho.ui.chip_batch import ChipBatchDialog
+    batch_window = ChipBatchDialog(None, sample)
+    batch_window.close()
+    if '--smoke-eig' in sys.argv:
+        gpu_case = dict(sample, compute_backend='gpu', rcwa_eig='gpu',
+                        pattern='H', length=48., rcwa_order=3)
+        checked = calculate(gpu_case, 'single', lambda *_: None, lambda: False)
+        assert 'Xgeev' in checked['result']['rcwa_reports'][0]['backend']
     assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
     assert scan.run(sample)['image_etc']['changed_fields'] == 1
     # A packaged calibration must survive a MAT round trip and reach ETC.
@@ -1624,7 +1685,7 @@ def smoke(q,w):
         w.tour.finish();q.processEvents()
         assert w.tour is None and w.record is None and not w.scan_busy()
     w.nav.setCurrentIndex(0)
-    assert '节距（Pitch） 44 nm' in w.settings.pitch_hint.text()
+    assert '节距（Pitch） 64 nm' in w.settings.pitch_hint.text()
     w.settings.sections[3][0].setChecked(True)
     profile=w.settings.items['profile']
     profile.setCurrentIndex(profile.findData('custom'));q.processEvents()

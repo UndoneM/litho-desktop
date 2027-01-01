@@ -135,7 +135,7 @@ class _Histogram(QWidget):
 class StatsDialog(QDialog):
     def __init__(self, parent, c, mask, image, dose):
         super().__init__(parent)
-        self.setWindowTitle("计算光刻工具 · 显影计量与随机性分析")
+        self.setWindowTitle("计算光刻研究工具 · 显影计量与随机性分析")
         self.resize(860, 660)
         self.c, self.mask, self.image = dict(c), mask, image
         self.dose = dose if dose is not None else c.get("dose", 40)

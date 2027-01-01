@@ -19,8 +19,13 @@ class Spectrum:
     def __init__(self, c, mask, progress=None, cancel=None):
         # 频带统计要求所有源共用一个掩模谱。独立求解时才能引入逐源 Jones 矩阵。
         diagnostic = dict(c, polarization="scalar", em_on=False, jones_on=False,
-                          tmm_on=False, trace_on=False, source_jones=[], jones_map=[])
+                          tmm_on=False, trace_on=False, source_jones=[], jones_map=[],
+                          defect_on=False)
         self.shadow_note = "已启用几何阴影" if diagnostic.get("mask3d_on", True) else "未启用几何阴影"
+        if c.get("defect_on"):
+            self.shadow_note += " · 标量共用谱不含逐源膜内缺陷"
+        if c.get("edge_roughness_on"):
+            self.shadow_note += " · 含粗糙边缘"
         op = self.op = optics.Optics(diagnostic, mask, cancel=cancel, collect_power=True)
         self.rcwa_input = None
         if c.get("em_on", False):
@@ -335,7 +340,7 @@ class OrdersDialog(Q.QDialog):
             QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
         self.data = d = data if data is not None else Spectrum(c, mask)
         op = d.op
-        self.setWindowTitle("计算光刻工具 · 衍射级次与瞳面通光分析 · "+source.MODES.get(c.get("source","disk"),"当前照明"))
+        self.setWindowTitle("计算光刻研究工具 · 衍射级次与瞳面通光分析 · "+source.MODES.get(c.get("source","disk"),"当前照明"))
         self.setObjectName("orders")
         self.setStyleSheet(STYLE)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)

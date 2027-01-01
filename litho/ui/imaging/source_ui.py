@@ -92,7 +92,7 @@ class Editor(QDialog):
         self.original = {}
         self.history = []
         self.points = np.empty((0, 3))
-        self.setWindowTitle("计算光刻工具 · 照明瞳编辑器")
+        self.setWindowTitle("计算光刻研究工具 · 照明瞳编辑器")
         self.resize(890, 650)
         root = QVBoxLayout(self)
         row = QHBoxLayout()

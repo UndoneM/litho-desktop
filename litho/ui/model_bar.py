@@ -5,7 +5,9 @@ from PySide6.QtCore import Qt
 from litho.core import precision
 
 
-BACKEND_SCOPE = "GPU 可加速 FFT、RCWA 矩阵乘法与线性方程求解。特征分解始终用 CPU。"
+EIG_SCOPE = ("CPU 模式只用 CPU。GPU 一般特征分解需「自动」或「GPU」后端及较新版 cuSOLVER Xgeev。"
+             "强制 GPU 分解时缺少该接口会报错。")
+BACKEND_SCOPE = "GPU 可加速 FFT、RCWA 矩阵乘法与线性方程求解。" + EIG_SCOPE
 # 从 h = 8 起，单次稠密分解的立方规模超过 h = 3 的 200 倍。
 HIGH_ORDER = 8
 
@@ -86,14 +88,14 @@ class ModelBar(W.QFrame):
         self.backend.installEventFilter(self)
         for key,text in [('cpu','CPU'),('auto','自动'),('gpu','GPU')]:
             self.backend.addItem(text,key)
-        self.backend.setToolTip(BACKEND_SCOPE + '\n自动模式下小矩阵使用 CPU，GPU 失败时回退。强制 GPU 不可用时会报错。')
+        self.backend.setToolTip(BACKEND_SCOPE + '\n自动模式下小矩阵优先用 CPU，GPU 失败时回退。强制 GPU 后端不可用时报错。')
         self.backend.setAccessibleName('FFT 和 RCWA 计算后端')
         self.backend.activated.connect(lambda _:self.requested.emit('backend'))
         row.addWidget(W.QLabel("计算后端"))
         row.addWidget(self.backend)
         details=control('模型设置…','details')
         details.setObjectName('details')
-        details.setToolTip('选择 RCWA 方法、检查阶数和成本，编辑膜层、偏振、五镜位姿和成像质量权重')
+        details.setToolTip('设置 RCWA 方法、CPU 多光源线程数与一般特征分解，检查阶数和成本。\n编辑膜层、偏振、五镜位姿和成像质量权重。')
         self.case=control('小窗口算例','case')
         self.case.setToolTip('切换到独立的高精度曝光算例，可一键恢复切换前的配置。')
 

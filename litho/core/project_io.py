@@ -23,7 +23,8 @@ _LEGACY = frozenset("""
     layout source_points
 """.split())
 _V14 = _LEGACY | {"mask_rule", "mask_min_width", "mask_min_gap", "mask_min_bar"}
-_OPTIONAL = precision.OPTIONAL | {"slit_map_on", "slit_map", "slit_column", "slit_width", "scan12c", "reticle", "pupil_map", "arc_delta", "mask_reference"}
+_OPTIONAL = precision.OPTIONAL | {"slit_map_on", "slit_map", "slit_column", "slit_width", "scan12c", "reticle", "pupil_map", "arc_delta", "mask_reference",
+                                   "opc_method", "ilt_steps", "ilt_step", "curve_radius"}
 _MAX_BYTES = 256 * 1024**2
 
 

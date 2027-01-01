@@ -3,7 +3,8 @@
 目标固定为输入振幅 >= 0.5。仅 HV 预设有明确的左右分组，其他图形
 整幅评分。自由照明在全瞳方格或参考环带上重分配能量。旧接口兼容扩展和仅调权。
 自定义源全暗时按给定方向等权起步，空列表用默认圆盘。
-OPC 试移边、锤头和角点补偿，SRAF 试加独立平行条和轮廓段。启发式搜索不保证全局最优或满足掩模制造规则。默认只检查
+OPC 默认试移边、锤头和角点补偿，也可选 ilt 或 curve 的薄掩模伴随提议。
+SRAF 试加独立平行条和轮廓段。启发式搜索不保证全局最优或满足掩模制造规则。默认只检查
 标称工况，opt_df (nm)、opt_de (相对剂量半幅，0~1 不含1) 可扩展
 到九点。sraf_peak 为辅助区及一像素邻域有效剂量与阈值之比的峰值，上限 0.9。
 辅助区安全性仅针对这些离散工况的确定性显影。
@@ -332,6 +333,22 @@ def run(c, mask, progress, cancel):
         report(0.,f"掩模侧采样 {pitch:g} nm/px · 主图宽度 ≥ {width} px · 间距 ≥ {gap} px · 辅助宽度 ≥ {bar} px")
         if not np.array_equal(main,goal) or not mask_rules.valid(main,bars,width,gap,bar):
             raise ValueError("输入版图不满足所选的二值掩模宽度或间距要求，请检查版图、缩小倍率及网格采样。")
+    opc = c.get("opc_method", "classic")
+    if opc not in ("classic", "ilt", "curve"):
+        raise ValueError("opc_method 须为 classic、ilt 或 curve")
+    if opc != "classic" and c.get("opc_on"):
+        for key in ("ilt_steps", "ilt_step", "curve_radius"):
+            if key == "curve_radius" and opc != "curve":
+                continue
+            if key in c and (isinstance(c[key], bool) or not isinstance(c[key], (int, float, np.integer, np.floating))):
+                raise ValueError(f"{key} 须为实数")
+        steps = _number(c, "ilt_steps", 6)
+        if not steps.is_integer() or not 1 <= steps <= 100:
+            raise ValueError("ilt_steps 须为 1 至 100 的整数")
+        if not .001 <= _number(c, "ilt_step", .15) <= 1:
+            raise ValueError("ilt_step 须在 [0.001, 1] 内")
+        if opc == "curve" and not .1 <= _number(c, "curve_radius", 4.) <= 200:
+            raise ValueError("curve_radius 须在 [0.1, 200] 晶圆 nm 内")
     solving = bool(rounds and c.get("smo_on"))
     # API callers without a search mode retain V1.4 semantics.
     mode=c.get("smo_mode","legacy")
@@ -482,13 +499,20 @@ def run(c, mask, progress, cancel):
             changed = False
         name = stages[j]
         label = f"第 {i+1}/{rounds} 轮 · {name}优化"
+        inverse = name == "边缘" and opc != "classic"
+        if inverse:
+            from . import ilt
+            original = main >= .5
+            label += " · " + ("ILT" if opc == "ilt" else "曲线OPC")
         report(.05+.94*step/total, label)
+
+        def info(t):
+            report(.05+.94*step/total, label+" · "+t)
 
         def proposals():
             if name == "光源":
                 combined = np.maximum(main, bars)
                 if pool is not None:
-                    def info(t):report(.05+.94*step/total,label+" · "+t)
                     yield from illum.proposals(cfg, pool, points, combined, goal, roi, make,
                                                focuses, doses, check, info, diagnose if em else None)
                     return
@@ -498,6 +522,12 @@ def run(c, mask, progress, cancel):
                     for p in _expand_trials(points, dark):
                         yield "扩展光源", p
             elif name == "边缘":
+                if inverse:
+                    working = dict(cfg, source="custom", source_points=points.tolist())
+                    yield from ilt.proposals(working, main, goal, roi, bars, px, scale,
+                                             check, info, stop,
+                                             shoulder=min(width, bar) if constrained else 1)
+                    return
                 if constrained:
                     if rule=="regular":
                         yield from segment_opc.proposals(main,goal,residual,roi,px,scale,width,gap,bar,bars)
@@ -517,10 +547,11 @@ def run(c, mask, progress, cancel):
         best = None
         tested = rejected = unsafe = dominated = screened = uncovered = 0
 
+        unchanged_mask = duplicates = blocked = detached = worse_area = 0
         screening = top_k > 0 and name != "光源"
 
         def candidates():
-            nonlocal rejected, uncovered
+            nonlocal rejected, uncovered, unchanged_mask, duplicates, blocked, detached
             seen = set()
             for kind, trial in proposals():
                 check()
@@ -539,21 +570,27 @@ def run(c, mask, progress, cancel):
                         a = main.copy()
                         a[roi] = trial[roi]
                     if np.array_equal(a, main):
+                        unchanged_mask += 1
                         continue
                     if bars.any() and ndi.maximum_filter(bars, 5, mode="wrap")[a > 0].any():
+                        blocked += 1
                         continue
                 else:
                     b = bars.copy()
                     b[roi] = trial[roi]
                     if np.array_equal(b, bars):
                         continue
-                if constrained or em:
+                if constrained or em or inverse:
                     signature = np.packbits(a > 0 if name == "边缘" else b).tobytes()
                     if signature in seen:
+                        duplicates += 1
                         continue
                     seen.add(signature)
                     if constrained and not mask_rules.valid(a,b,width,gap,bar):
                         rejected += 1
+                        continue
+                    if inverse and not ilt.anchored(original, a >= .5):
+                        detached += 1
                         continue
                     if screening:
                         # 直接复用去重用的二值层，避免同时保留多张全分辨率浮点图。
@@ -613,6 +650,8 @@ def run(c, mask, progress, cancel):
                     best = score, err, preview_base, a, p, b, kind
             else:
                 dominated+=1
+                if inverse and any(score[k] > current[k] for k in keys):
+                    worse_area += 1
         method = ""
         if best is not None:
             current, residual, nominal, main, points, bars, method = best
@@ -625,6 +664,18 @@ def run(c, mask, progress, cancel):
                             no_gain=dominated, active_directions=len(points), added_nm2=added*area,
                             removed_nm2=removed*area, sraf_nm2=int(bars.sum())*area, **current))
         decision = f"采纳{method}" if best else "保留原方案"
+        if inverse:
+            counts = {"二值化未改变主图": unchanged_mask, "重复": duplicates,
+                      "主图断连、合并或新增孤岛孔洞": detached, "辅助条净空不足": blocked, "掩模规则不符": rejected,
+                      "未进入预筛前列": max(0, screened-tested), "辅助区显影或剂量超限": unsafe,
+                      "标称或最坏错印增加": worse_area, "损失未下降": dominated-worse_area,
+                      "其他候选损失更低或相同": tested-unsafe-dominated-int(bool(best))}
+            reasons = {key: value for key, value in counts.items() if value}
+            if not reasons and not best:
+                reasons["无可移动边缘、有效梯度或可行投影"] = 1
+            history[-1].update(opc_method=opc, rejection_reasons=reasons)
+            if reasons:
+                decision += " · 未采纳原因 " + "，".join(f"{k} {v}" for k, v in reasons.items())
         if uncovered:
             decision += f" · {solver} {truncation} 排除 {uncovered} 个未覆盖的扩展方案"
         if screened:

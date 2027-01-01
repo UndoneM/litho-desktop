@@ -5,6 +5,7 @@
 矢量模型可选逐源偏振、Jones 瞳及周期吸收层 RCWA。未模拟胶内驻波。
 散射和带外响应是等效卷积，无法替代光谱、材料和设备标定。
 """
+from contextlib import nullcontext
 from math import fsum
 
 import numpy as np
@@ -110,10 +111,19 @@ class Optics:
         h = int(np.floor(2*self.F + 1e-10))
         self.m = fft.next_fast_len(2*h+1)
         self.freq = np.arange(-h, h+1)
+        if c.get("edge_roughness_on"):
+            from .mask_physics import roughen
+            a = roughen(c, a)
         # RCWA 已解吸收层几何，再做阴影卷积会重复计算。
         if not c.get("em_on") and c.get("mask3d_on", True):
             self._check()
             a = _shadow(a, c, size/n)
+        self._thin_defect = None
+        if c.get("defect_on") and not c.get("em_on") and c.get("defect_height_nm", .5):
+            from copy import deepcopy
+            self._thin_defect = (deepcopy({k:v for k,v in c.items()
+                if k.startswith(("defect_", "ml_")) or k in
+                ("mag","na","wavelength","angle","size","mask_height","mask_axis")}), a.copy())
         # 样点振幅的傅里叶级数。输入、输出共用同一个首像素中心，原点相位抵消。
         self._check()
         spectrum = compute_backend.fft2(a, self._backend, inverse=True)
@@ -137,6 +147,15 @@ class Optics:
                     raise ValueError("瞳振幅须为非负有限二维表")
                 self.pupil = p
         self.beams = np.array(source.samples(c), dtype=float, copy=True)
+        # 显式传入场点的扫描引擎只算该点。普通曝光按正权狭缝位置分别追迹。
+        self._field_resolved = bool(c.get("dynamic_coating") and c.get("tmm_on")
+                and c.get("scan_on", True) and "_slit_pos" not in c
+                and not (c.get("jones_on", True) and c.get("jones_map") is not None
+                         and len(c["jones_map"])))
+        self._field_vectors = {}
+        if self._field_resolved:
+            c = dict(c, _field_x_mm=c.get("_field_x_mm", (c.get("slit_column",7)-7)*2.
+                     if c.get("slit_map_on") else 0.))
         x, y, w = self.beams.T
         self.clear_by_source = self._amp(x, y)**2
         if (c.get("em_on") or c.get("jones_on") or c.get("tmm_on") or
@@ -160,10 +179,25 @@ class Optics:
                     coeff = np.asarray(coeff) + wave_delta(c, xmm, pos)
                 # 除活塞外其余系数相同且漂移相同的视场可合并。
                 key = ((0., *coeff[1:]), *tuple(pos*drift))
+                if self._field_resolved:
+                    key += (float(pos),)
                 groups.setdefault(key, []).append(weight)
         self.fields = {key: fsum(weights) for key, weights in groups.items()}
         if not self.fields:
             raise ValueError("扫描权重为空")
+        self._field_scale = {}
+        if self._field_resolved:
+            # 强度按实际扫描权重积分。每个缝位置以同一镜姿、该处清场为 1，
+            # 与晶圆逐点曝光和成像 ETC 的定标约定一致。
+            apo = self._amp(x, y)**2
+            for key in self.fields:
+                self._check()
+                pos = key[4]
+                clear = (self.clear if not pos else
+                         fsum(w * apo * self.electromagnetic.clear_power(pos)))
+                if not np.isfinite(clear) or clear <= np.finfo(float).eps**2*1024:
+                    raise ValueError(f"狭缝位置 {pos:g} 的清场功率过小，无法归一化。")
+                self._field_scale[pos] = self.clear/clear
         f = self.freq / size
         r = 2*np.pi**2 * (f[:, None]**2 + f**2)
         jitter = _number(c.get("jitter", 0), "jitter", 0) if c.get("jitter_on", True) else 0
@@ -192,10 +226,35 @@ class Optics:
                                  order=1, mode="nearest")
         return a
 
+    def _prefetch(self, indices):
+        em = self.electromagnetic
+        if em is None or em.workers == 1 or len(self._cache) == len(self.beams):
+            return nullcontext(None)
+        from .source_pool import prefetch
+        missing = (k for k in indices if k not in self._cache)
+        return prefetch(missing, em.workers, em.response, self.cancel)
 
-    def _path(self, index):
+    def _path(self, index, *, take=None):
         if index in self._cache:
             return self._cache[index]
+        em = self.electromagnetic
+        if take is None and em is not None and em.workers > 1 and index >= 0:
+            # 晶圆扫描和自由照明 SMO 直接逐个调用 _path / _power。
+            # 一批仅准备能放进原光路缓存的项，不持有跨调用的线程池或额外谱表。
+            cost = 1500 + 168*(int(2*self.F)+2)**2
+            count = min(em.workers, self._remaining//cost, len(self.beams)-index)
+            if count > 1:
+                indices = range(index, index+count)
+                with self._prefetch(indices) as batch:
+                    path = self._build_path(index, batch)
+                    for k in indices[1:]:
+                        if k not in self._cache:
+                            self._check()
+                            self._build_path(k, batch)
+                    return path
+        return self._build_path(index, take)
+
+    def _build_path(self, index, take):
         sx, sy, _ = self.beams[index]
         u = self.freq / self.F
         ix, iy = sx + u, sy + u
@@ -212,9 +271,14 @@ class Optics:
         if self.electromagnetic is None:
             vec = _vectors(self.na*x, self.na*y, z, self.pol)
         else:
-            vec = self.electromagnetic.vectors(index, self.na*x, self.na*y, z, i, j)
+            vec = self.electromagnetic.vectors(index, self.na*x, self.na*y, z, i, j, take=take)
         # RCWA 已包含复衍射振幅，不重复乘薄掩模频谱。
         amplitude = 1. if self.electromagnetic and self.electromagnetic.em else self.spec[row, col]
+        if self._thin_defect is not None:
+            from .mask_physics import thin_defect
+            cfg, mask = self._thin_defect
+            modified = thin_defect(cfg, mask, sx, sy, self.cancel)
+            amplitude = compute_backend.fft2(modified, self._backend, inverse=True)[j, i]
         amp = amplitude * self._amp(x, y) / np.sqrt(self.clear)
         path = (j % self.m, i % self.m, i, j, rho, theta, slope, vec, amp)
         cost = sum(a.nbytes for a in path) + 1500
@@ -223,9 +287,10 @@ class Optics:
             self._remaining -= cost
         return path
 
-    def _power(self, index, focus):
+    def _power(self, index, focus, *, take=None):
         self._check()
-        row, col, i, j, rho, theta, slope, vec, amp = self._path(index)
+        row, col, i, j, rho, theta, slope, vec, amp = self._path(index, take=take)
+        reference_vec = vec
         self._check()
         power = np.zeros((self.m, self.m))
         # 限制大网格下同时分配的偏振通道数
@@ -236,9 +301,23 @@ class Optics:
         correction = np.zeros_like(power) if len(self.fields) > 16 else None
         defocus = np.exp(1j*slope*focus)
         for field_id, (params, weight) in enumerate(self.fields.items()):
-            coeff, dx, dy, dz = params
+            coeff, dx, dy, dz = params[:4]
             self._check()
             key = index, field_id
+            if self._field_resolved and len(params) == 5 and params[4] != 0.:
+                weight *= self._field_scale[params[4]]
+                if key not in self._field_vectors:
+                    sx, sy = self.beams[index, :2]
+                    vec = self.electromagnetic.vectors(index, self.na*(sx+i/self.F),
+                            self.na*(sy+j/self.F), np.sqrt(1-(self.na*rho)**2), i, j,
+                            slit_pos=params[4])
+                    if vec.nbytes+160 <= self._remaining:
+                        self._field_vectors[key] = vec
+                        self._remaining -= vec.nbytes+160
+                else:
+                    vec = self._field_vectors[key]
+            else:
+                vec = reference_vec
             base = self._phases.get(key)
             if base is None:
                 base = amp
@@ -290,8 +369,10 @@ class Optics:
         focus = _number(focus, "focus")
         self._check()
         out = np.empty((len(self.beams), self.n, self.n))
-        for index in range(len(self.beams)):
-            out[index] = self._expand(self._power(index, focus))
+        indices = range(len(self.beams))
+        with self._prefetch(indices) as take:
+            for index in indices:
+                out[index] = self._expand(self._power(index, focus, take=take))
         return out
 
     def image(self, focus=0.0):
@@ -303,8 +384,9 @@ class Optics:
             return last[1].copy()
         total = np.zeros((self.m, self.m))
         correction = np.zeros_like(total) if len(self.beams) > 16 else None
-        for index, weight in enumerate(self.beams[:, 2]):
-            total = _accumulate(total, weight*self._power(index, focus), correction)
+        with self._prefetch(range(len(self.beams))) as take:
+            for index, weight in enumerate(self.beams[:, 2]):
+                total = _accumulate(total, weight*self._power(index, focus, take=take), correction)
         result = self._expand(total)
         self._last = focus, result.copy()
         return result

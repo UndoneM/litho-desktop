@@ -88,11 +88,11 @@ def trace_na(slit):
     return ref.NA*(1-.30*max(slit, 0.))
 
 
-def _launch(x_mm, slit, pupil=None):
+def _launch(x_mm, slit, pupil=None, *, pupil_na=None):
     """返回掩模点 (3,)、出射单位方向 (N,3)、理想像点 (3,)，坐标为 mm。
 
     pupil 各行为单位圆内的 (px, py)，按输入顺序发射，原点为主光线。
-    单位半径对应 trace_na(slit)。省略时使用波前拟合的面积求积节点。
+    单位半径默认对应波前拟合的 trace_na(slit)，镀膜追迹显式给定 pupil_na。
     """
     x_mm, slit = _field(x_mm, slit)
     if pupil is None:
@@ -110,7 +110,9 @@ def _launch(x_mm, slit, pupil=None):
     start = np.array([x_mm, y, 0.])/ref.MAG
     chief = -start[:2]/np.sqrt(ref.PUPIL_DZ**2 + start @ start)
     # 正瞳坐标在像方对应负方向余弦，使正线性 OPD 对应正像移。
-    xy = chief - trace_na(slit)*ref.MAG*pupil
+    if pupil_na is None:
+        pupil_na = trace_na(slit)
+    xy = chief - pupil_na*ref.MAG*pupil
     d = np.column_stack((xy, np.sqrt(1-_dot(xy, xy))))
     return start, d, image
 
@@ -124,7 +126,7 @@ def _check(valid, where):
         raise ValueError(f'{where} 有 {np.count_nonzero(~valid)} 条无效射线')
 
 
-def _reflect(i, point, d, translation, rotation, seed):
+def _reflect(i, point, d, translation, rotation, seed, *, return_domain=False):
     """批量进入零位母面坐标，牛顿求交，再将反射方向变回全局。"""
     p = (point-translation-_PIVOT[i]) @ rotation + _PIVOT[i]
     v = d @ rotation
@@ -149,7 +151,9 @@ def _reflect(i, point, d, translation, rotation, seed):
         _check(np.abs(residual) < 1e-12, f'M{i+1} 求交未收敛')
     length = (dz+h)/v[..., 2]
     _check(length > 0, f'M{i+1} 非前向交点')
-    _check(r2 <= ref.RHO[i]**2, f'M{i+1} 超出面形归一化半径')
+    inside = r2 <= ref.RHO[i]**2
+    if not return_domain:
+        _check(inside, f'M{i+1} 超出面形归一化半径')
     normal = np.empty_like(v)
     normal[..., :2] = -factor[..., None]*xy
     normal[..., 2] = 1.
@@ -158,7 +162,8 @@ def _reflect(i, point, d, translation, rotation, seed):
     _check((-1)**i*incidence > 1e-10, f'M{i+1} 掠射或背面')
     out = d - (2*incidence/_dot(normal, normal))[..., None]*normal
     out /= np.sqrt(_dot(out, out))[..., None]
-    return point+length[..., None]*d, out, length, h
+    result = point+length[..., None]*d, out, length, h
+    return (*result, inside) if return_domain else result
 
 
 def _sphere(point, d, image):
@@ -172,20 +177,53 @@ def _sphere(point, d, image):
     return length
 
 
+def _transforms(poses):
+    """全局平移和绕各自固定转心的旋转。M5 始终在零位。"""
+    motion = np.zeros((len(poses), 6, 6))
+    motion[:, _MOVING] = poses.reshape(-1, 5, 6)*1e-6
+    rot = Rotation.from_rotvec(motion[..., 3:].reshape(-1, 3)).as_matrix()
+    rot = rot.reshape(-1, 6, 3, 3)
+    return motion[..., :3], rot
+
+
+def pupil_rays(x_mm, slit, pose, pupil):
+    """按 NA 0.33 为单位发射，返回通过射线的七段方向及原序首个越界镜号。
+
+    镜号 0 表示通过。仅允许剔除已收敛但超出母面归一化半径的点，
+    不将其外推方向传给下一镜。其余几何错误同波前追迹一样报错。
+    """
+    point, d, image = _launch(x_mm, slit, pupil, pupil_na=ref.NA)
+    shift, rot = _transforms(_vector(pose)[None])
+    missed = np.zeros(len(d), dtype=np.uint8)
+    active = np.arange(len(d))
+    rays = [d]
+    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        for i in range(6):
+            point, d, _, _, inside = _reflect(
+                i, point, d, shift[0, i], rot[0, i], None, return_domain=True)
+            if not inside.all():
+                missed[active[~inside]] = i+1
+                active = active[inside]
+                if not len(active):
+                    return np.empty((7, 0, 3)), missed
+                point, d = point[inside], d[inside]
+                rays = [ray[inside] for ray in rays]
+            rays.append(d)
+        _sphere(point, d, image)
+    return np.stack(rays), missed
+
+
 def _trace(x, slit, poses, seeds=None, *, na=ref.NA):
     """在位姿和瞳点两维上并行。返回七段长度及六面交点局部高度。"""
     limit = trace_na(slit)
     uv = _pupil()[0]*(na/limit) if na < limit else None
     point, d, image = _launch(x, slit, uv)
-    motion = np.zeros((len(poses), 6, 6))
-    motion[:, _MOVING] = poses.reshape(-1, 5, 6)*1e-6
-    rot = Rotation.from_rotvec(motion[..., 3:].reshape(-1, 3)).as_matrix()
-    rot = rot.reshape(-1, 6, 3, 3)
+    shift, rot = _transforms(poses)
     lengths, heights = [], []
     with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
         for i in range(6):
             point, d, length, h = _reflect(
-                i, point, d, motion[:, i, None, :3], rot[:, i],
+                i, point, d, shift[:, i, None], rot[:, i],
                 None if seeds is None else seeds[i])
             lengths.append(length)
             heights.append(h)
