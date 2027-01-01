@@ -1,4 +1,4 @@
-"""V1.93 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V1.94 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -10,10 +10,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.92(?![A-Za-z0-9]|\.\d)")
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.93(?![A-Za-z0-9]|\.\d)")
 ROOT = licenses.ROOT
 APP = licenses.APP
-OUTPUT = ROOT.parent / "计算光刻工具-1.93"
+OUTPUT = ROOT.parent / "计算光刻工具-1.94"
 HELP = ("README.md", "HANDBOOK.md", "references.md", "AUDIT.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
@@ -129,9 +129,11 @@ def main():
 
     sys.path.insert(0, str(ROOT / ".deps"))
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    os.environ["PYQTGRAPH_QT_LIB"] = "PySide6"
+    os.environ["QT_API"] = "pyside6"
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(ROOT / "tmp")
-    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v193"))
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v194"))
     docs = [*sorted(ROOT.glob("*.md")), ROOT / "LICENSE"]
     for name in ("README.md", "HANDBOOK.md", "references.md", "THIRD_PARTY.md",
                  "requirements.txt", "app.ico", "LithoDesktop.spec", "main.py"):
@@ -144,7 +146,7 @@ def main():
         if OLD_VERSION.search(content if path.name == "main.py" else content.partition("\n")[0]):
             old.append(path.name)
     if old:
-        print("请核对旧版标识 V1.92：" + "、".join(old))
+        print("请核对旧版标识 V1.93：" + "、".join(old))
     samples = dict(examples())
     if not (args.prepare or args.verify or args.zip):
         print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")

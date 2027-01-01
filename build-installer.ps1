@@ -1,9 +1,9 @@
-﻿# 运行 .\build-installer.ps1 只打包当前 dist-v193。更新应用请先运行 .\build.ps1。
+﻿# 运行 .\build-installer.ps1 只打包当前 dist-v194。更新应用请先运行 .\build.ps1。
 [CmdletBinding()]
 param([string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $PSScriptRoot 'tmp\installer-v193'
-$app = Join-Path $PSScriptRoot 'dist-v193\计算光刻工具\计算光刻工具.exe'
+$work = Join-Path $PSScriptRoot 'tmp\installer-v194'
+$app = Join-Path $PSScriptRoot 'dist-v194\计算光刻工具\计算光刻工具.exe'
 $scriptFile = Join-Path $PSScriptRoot 'installer.iss'
 $package = Join-Path $work 'innosetup-7.1.1-x64.exe'
 $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'

@@ -124,7 +124,7 @@ class DesktopIO(unittest.TestCase):
         self.assertEqual({p.name for p in out.iterdir()}, {"window.csv", "arrays.npz",
                          "settings.json", "exposure.json", "summary.json", "overview.png", "run.log"})
         summary = json.loads((out / "summary.json").read_bytes())
-        self.assertEqual(summary, dict(version="1.93", mode="process", seconds=2.125,
+        self.assertEqual(summary, dict(version="1.94", mode="process", seconds=2.125,
                          selected_focus_nm=1e5, selected_dose=29.3, best_indices=[1, 0],
                          limits_nm=[-1e5, 1e5], interpolated_nm=[-99999.99, 99999.9],
                          clipped=True, settings_sha256=hashlib.sha256((out / "settings.json").read_bytes()).hexdigest()))

@@ -32,6 +32,9 @@ QFrame#bar{background:#112d43;border:0}
 #bar QPushButton:hover{background:#274b62;color:white;border-color:#42677e}
 #bar QPushButton:pressed{background:#0e2132}
 #bar QPushButton:disabled{color:#7692a5}
+#bar QPushButton#tourButton{color:#aff7ea;background:#174c58;border-color:#32757b;font-weight:600;padding:5px 10px}
+#bar QPushButton#tourButton:hover{background:#17616a;color:white;border-color:#66ddca}
+#bar QPushButton#tourButton:disabled{background:transparent;color:#7692a5;border-color:transparent}
 #bar QFrame#divider{background:#3b596d;border:none}
 QPushButton {background:#fff;color:#173e56;border:1px solid #c3d2de;padding:6px 10px;border-radius:5px}
 QPushButton:hover{background:#e3f6f3;border-color:#28a397}
@@ -205,6 +208,8 @@ class Settings(W.QScrollArea):
         super().__init__();self.setObjectName('left');self.host=window
         self.setWidgetResizable(True);self.setMinimumWidth(317);self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.params={};self.items={};self.sections=[]
+        self.scroll_timer=C.QTimer(self,singleShot=True)
+        self.scroll_timer.timeout.connect(lambda:self.ensureWidgetVisible(self.scroll_target,5,20))
         self.filling=True
         box=W.QWidget();box.setObjectName('fields');self.setWidget(box);v=line(box,9,True)
         v.addWidget(label('模型配置','caption'))
@@ -325,7 +330,8 @@ class Settings(W.QScrollArea):
         self.load(config.defaults())
     def expand(self,i):
         fold,panel=self.sections[i];fold.setChecked(True)
-        C.QTimer.singleShot(25,lambda:self.ensureWidgetVisible(panel,5,20))
+        self.scroll_target=panel
+        self.scroll_timer.start(25)
     def touch(self,*args):
         if self.filling:return
         self.sync();self.changed.emit()
@@ -458,7 +464,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.93');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.94');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -514,6 +520,18 @@ class Window(W.QMainWindow):
         bar.addWidget(button('保存日志',self.save_log))
         divider()
         bar.addWidget(button('使用说明',self.help))
+        self.tour=None
+        self.tour_btn=button('示教',self.start_tour,'tourButton')
+        # Draw the play symbol independently of Windows' available text glyphs.
+        play=G.QPixmap(48,48);play.fill(Qt.transparent)
+        pen=G.QPainter(play);pen.setRenderHint(G.QPainter.Antialiasing)
+        pen.setPen(Qt.NoPen);pen.setBrush(G.QColor('#74e9cf'))
+        pen.drawPolygon(G.QPolygon([C.QPoint(8,4),C.QPoint(43,24),C.QPoint(8,44)]));pen.end()
+        self.tour_btn.setIcon(G.QIcon(play));self.tour_btn.setIconSize(C.QSize(12,12))
+        self.tour_btn.setAccessibleName('当前界面示教')
+        # A mouse press must not commit an unfinished scan edit and drop its result.
+        self.tour_btn.setFocusPolicy(Qt.TabFocus)
+        bar.addWidget(self.tour_btn)
         self.export_btn=next(x for x in top.findChildren(W.QPushButton) if x.text()=='导出结果')
         splitter=W.QSplitter();row.addWidget(splitter)
         self.settings=Settings(self);splitter.addWidget(self.settings);self.settings.changed.connect(self.mark)
@@ -599,6 +617,23 @@ class Window(W.QMainWindow):
         self._scan_timer = C.QTimer(self, singleShot=True)
         self._scan_timer.timeout.connect(self._prepare_scan)
         self.switch(0);self.mark()
+    def start_tour(self):
+        if self.tour is not None or self.closing:return
+        if self.worker or self.scan_busy() or self.file_task or self.refreshing:
+            W.QToolTip.showText(self.tour_btn.mapToGlobal(self.tour_btn.rect().bottomLeft()),
+                                '当前任务结束后即可开始示教。',self.tour_btn)
+            return
+        focus=self.focusWidget()
+        if isinstance(focus,W.QAbstractSpinBox) and self.isAncestorOf(focus):
+            edit=focus.findChild(W.QLineEdit)
+            if edit is not None and edit.isModified() and focus.cleanText()!=focus.textFromValue(focus.value()):
+                W.QToolTip.showText(focus.mapToGlobal(focus.rect().bottomLeft()),
+                                    '此处还有未确认的输入。请先按回车确认，或改回原值后再打开示教。',focus)
+                return
+        from guided_tour import Guide
+        self.settings.scroll_timer.stop()
+        self.tour=Guide(self)
+        self.tour.begin()
     def comparison_mode(self,index):
         for w in (self.browse,self.stats_box,self.summary):
             w.setVisible(index!=2 and self.record is not None)
@@ -698,6 +733,7 @@ class Window(W.QMainWindow):
     def scan_busy(self):
         return self.wafer is not None and (self.wafer.job is not None or self.plan.busy)
     def switch(self,i):
+        if self.tour is not None:self.tour.finish()
         if self.worker or self.scan_busy():
             with C.QSignalBlocker(self.nav):self.nav.setCurrentIndex(self.mode)
             return
@@ -710,7 +746,8 @@ class Window(W.QMainWindow):
         self.refreshing=self.refresh_failed=False
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
-        self.setWindowTitle('计算光刻工具 V1.93    ·    '+self.nav.tabText(i))
+        self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
+        self.setWindowTitle('计算光刻工具 V1.94    ·    '+self.nav.tabText(i))
         if i==2:
             self._open_scan()
             return
@@ -829,6 +866,7 @@ class Window(W.QMainWindow):
             if self.mode==2:self.capture_scan()
             self._start_file('载入配置',desktop_io.load_config,Path(f),self.settings.get())
     def _clear_scan_pages(self):
+        if self.mode==2 and self.tour is not None:self.tour.finish()
         self.plan = self.wafer = None
         with C.QSignalBlocker(self.scanTabs):
             while self.scanTabs.count():
@@ -925,6 +963,7 @@ class Window(W.QMainWindow):
     def enable(self,on):
         for w in [self.settings,self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
         self.nav.setEnabled(on);self.stop.setEnabled(not on)
+        self.tour_btn.setEnabled(on)
         self.analysis.setEnabled(on)
         self.view.compute.setEnabled(on)
         self.browse.setEnabled(on and self.record is not None)
@@ -1186,6 +1225,7 @@ class Window(W.QMainWindow):
     def _finish_close(self):
         if self.closing and self.isVisible():self.close()
     def closeEvent(self,event):
+        if self.tour is not None:self.tour.finish()
         self._scan_timer.stop()
         if self.scan_busy() and not self.closing:
             for panel in (self.plan,self.wafer):
@@ -1257,6 +1297,16 @@ def smoke(q,w):
         finally:
             dialog.reject()
     assert w.worker is None and w.record is None and w.progress.value()==0
+    assert w.tour is None
+    for page in (0,1,2):
+        w.nav.setCurrentIndex(page);w.tour_btn.click();q.processEvents()
+        assert w.tour is not None and w.tour.isVisible()
+        for step in range(len(w.tour.steps)):
+            w.tour.go(step);q.processEvents()
+            assert not w.tour.spot.isEmpty(), (page,step)
+        w.tour.finish();q.processEvents()
+        assert w.tour is None and w.record is None and not w.scan_busy()
+    w.nav.setCurrentIndex(0)
     assert '节距（Pitch） 44 nm' in w.settings.pitch_hint.text()
     assert 'Edge Placement Error' in w.view.metrics.horizontalHeaderItem(2).toolTip()
     import reticle_cad

@@ -1,8 +1,10 @@
-# 计算光刻工具 V1.93 · Windows
+# 计算光刻工具 V1.94 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单点曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
+
+V1.94 新增三套示教，分别对应「曝光成像」「光源与掩模优化」和「扫描曝光」。点按「使用说明」右侧的「▶ 示教」，即可跟随当前主界面的引导。点按「上一步」「下一步」或用方向键手动切换步骤，也可开启自动播放。点按「退出」或按 Esc 键可结束示教并恢复原来的视图。示教不会自动启动计算。
 
 V1.93 在版图、衍射、计量与扫描界面标注常用专业术语。鼠标停在参数名、缩写或计量表头上可查看释义。规则线组的节距（Pitch）等于目标线宽（CD）加净间距（Space）。例如线宽 20 nm、净间距 24 nm 时，节距为 44 nm，占空比为 45.45%。圆点阵列按直径计算中心距，自定义版图不推算统一节距。
 
