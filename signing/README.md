@@ -2,6 +2,14 @@
 
 [Windows Authenticode](https://github.com/UndoneM/litho-desktop/actions/workflows/windows-sign.yml) 已在 GitHub Actions 中启用。V1.96 的安装包、主程序和 GDS 预览助手尚未正式签名。当前流程不会自动发布或替换下载文件。另见 [Code signing policy](../CODE_SIGNING.md)。
 
+## 工作流中的脚本
+
+[Windows 构建与签名工作流](../.github/workflows/windows-sign.yml) 按以下阶段调用本目录的脚本。
+
+- **准备文件**　[stage.ps1](stage.ps1) 在 `App` 和 `Setup` 阶段分别检查并暂存应用和安装包。`CheckZip` 核对未签名便携包中的两个程序，`Final` 复核签名和便携包内容并生成 `SHA256SUMS.txt`。
+- **请求签名前**　[check_verifier.py](check_verifier.py) 检查验签工具能否正确拒绝未签名的主程序和预览助手。
+- **收到签名文件后**　[accept-signed.ps1](accept-signed.ps1) 核对证书、时间戳和产品信息，并调用 [compare_payload.py](compare_payload.py) 比对签名前后的程序内容。同一批文件全部通过后才替换本地构建产物。
+
 ## 申请前
 
 - 仓库为 `UndoneM/litho-desktop`，许可证为 MIT。请项目维护者本人核实 [SignPath Foundation 的项目要求](https://signpath.org/terms) 并完成[申请](https://signpath.org/apply)。不要将私钥、令牌或身份证件提交到这个仓库。
