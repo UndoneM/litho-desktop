@@ -37,7 +37,7 @@
 |目的|操作|核对内容|
 |---|---|---|
 |只比较照明|点击「只采用优化光源」，再运行曝光|使用优化后的源点，保留当前版图。|
-|手改优化掩模|点击「编辑优化版图」，在 CAD 中确认，再「单点曝光」或「运行扫焦」|界面提示「固定原目标」。先做一次无修改复测，再改图比较。|
+|手改优化掩模|点击「编辑优化版图」，在 CAD 中确认，再「单焦面曝光」或「运行扫焦」|界面提示「固定原目标」。先做一次无修改复测，再改图比较。|
 |在新会话复算|导出优化结果，重新载入同批 `exposure.json` 或 `optimized_layout.json`|两者均保存实际掩模、优化源和计量参考。使用相同网格、焦面、剂量及随机开关。|
 |从原始输入重跑|载入 `settings.json`，再次优化|恢复该次运行的输入。自由模式的实际起始源可在 `illumination.csv` 核对。|
 |把修正图作为新设计|点击「改用当前图为目标」|解除参考锁定，之后可重新优化。原辅助条可能成为新目标的一部分。|
@@ -106,7 +106,7 @@ with np.load("arrays.npz", allow_pickle=False) as data:
 
 从对应版本的 `config.defaults()` 开始。用 `numpy` 创建 128 × 128 零数组 `a`，设 `a[30:98, 58:70] = 1`，以 `layout={"ink": layout.pack_ink(a, 256)}` 输入。设 `n=128`、`size=256`、`pattern="custom"`、三项全开、`rounds=2`、`focus=0`、`focus_span=0`、`focus_steps=1`、`dose_mode="fixed"`、`dose=40`。分别使用 `mask_rule="regular"` 和 `"free"`。V1.5 本次对照另设 `smo_mode="legacy"`、`epe_limit=0`。
 
-运行联合优化。V1.4 通过「编辑优化版图」原样确认后单点曝光。V1.5 用 `layout.replay` 生成配置，经 JSON 序列化和反序列化后调用 `main.calculate` 的 `single` 模式。对同一显影二值图，分别取优化记录和复测记录中的目标。每格 4 nm²，错印面积为 `4 * np.count_nonzero(binary != goal)`。
+运行联合优化。V1.4 通过「编辑优化版图」原样确认后单焦面曝光。V1.5 用 `layout.replay` 生成配置，经 JSON 序列化和反序列化后调用 `main.calculate` 的 `single` 模式。对同一显影二值图，分别取优化记录和复测记录中的目标。每格 4 nm²，错印面积为 `4 * np.count_nonzero(binary != goal)`。
 
 |版本与规则|辅助像素|目标变化像素|优化时错印 nm²|复测时错印 nm²|名义光强最大绝对差|
 |---|---:|---:|---:|---:|---:|

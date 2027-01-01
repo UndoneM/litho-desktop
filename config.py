@@ -21,7 +21,7 @@ groups=[
 ('source','照明模式','ring',source.MODES),('source_count','目标光源点数',49,1,4096),('outer','外半径 σ',.8,.001,1),('inner','内半径 σ',.45,0,1),
 ('pole','极心半径 σ',.65,0,1),('radius','单极半径 σ',.18,0,1)]),
 ('波像差与扫描积分',[
-('aberration_on','启用波像差',True),('scan_on','沿狭缝积分',True),('scan_count','积分点数',5,1,257),
+('aberration_on','启用波像差',True),('scan_on','沿狭缝积分',True),('slit_width','像方缝宽 / mm',2.5,.2,8),('scan_count','积分点数',5,1,257),
 ('profile','光强分布','gauss',{'gauss':'高斯','flat':'均匀','trap':'梯形','custom':'自定义'}),
 ('drift_x','横向漂移半幅 / nm',0.,-500,500),('drift_y','纵向漂移半幅 / nm',0.,-500,500),('scan_tilt','焦移半幅 / nm',0.,-1000,1000),
 ('jitter_on','叠加高斯振动',True),('jitter','抖动均方根（RMS）/ nm',.6,0,200)]),
@@ -79,5 +79,14 @@ def validate(c):
                 ok=type(a) in (int,float) and math.isfinite(a) and p[0]<=a<=p[1] and (type(v)!=int or int(a)==a)
                 if ok:out[k]=type(v)(a)
             if not ok:raise ValueError(f'{title} 的值不受支持，请检查配置')
+    if type(out.get('slit_map_on', False)) is not bool:
+        raise ValueError('逐点光强开关须为布尔值。')
+    col=out.get('slit_column',7)
+    if type(col) is not int or not 1 <= col <= 13:
+        raise ValueError('曝光列号须为 1 至 13 的整数。')
+    rows=out.get('slit_map')
+    if out.get('slit_map_on') or rows is not None and not (isinstance(rows,list) and not rows):
+        from slit_profile import validate_map
+        out['slit_map']=validate_map(rows,out['scan_count']).tolist()
     return out
 

@@ -77,7 +77,10 @@ class Page(Q.QWidget):
         _button(row, "恢复当前配置", editor.restore)
         layout.addWidget(_note(_HELP[kind]))
         if kind in ("wave", "scan"):
-            layout.addWidget(_note("y 为 −1 到 +1 等分区间的中心。波像差和光强的多场数据须逐行对应。"))
+            layout.addWidget(_note(f"CSV 的 y 列填 H = 2ΔY / 缝宽，ΔY 从弧形中线量起。当前像方缝宽 {editor.base.get('slit_width',2.5):g} mm。"
+                                   "取等分区间中心，波像差和光强数据按 −Y 到 +Y 逐行对应，最多 257 点。"))
+        if kind == "scan" and editor.base.get("slit_map_on"):
+            layout.addWidget(_note(f"此处预览第 {editor.base.get('slit_column',7)} 列。应用本页会把逐点光强替换成各列共用的一组光强。"))
         if kind == "wave":
             layout.addWidget(_note(f"当前波长 {editor.base.get('wavelength', 13.5)} nm，系数统一换算到 nm。"))
         row = Q.QHBoxLayout()
@@ -309,13 +312,15 @@ class Editor(Q.QDialog):
         for edge in ax.spines.values():
             edge.set_color("#a6c0d0")
         if kind == "scan":
-            y = (2*np.arange(len(a))+1-len(a))/len(a)
+            width = self.base.get("slit_width", 2.5)
+            y = (2*np.arange(len(a))+1-len(a))/len(a)*(width/2)
             if len(a) <= 100:
-                ax.bar(y, a*100, width=1.6/len(a), color=_TEAL)
+                ax.bar(y, a*100, width=.8*width/len(a), color=_TEAL)
             else:
                 ax.fill_between(y, a*100, step="mid", color=_TEAL)
                 ax.set_ylim(bottom=0)
-            ax.set(xlim=(-1, 1), xlabel="Y", ylabel="%")
+            ax.set(xlim=(-width/2, width/2), xlabel="Y / mm", ylabel="%")
+            if len(a) <= 7: ax.set_xticks(y)
             ax.grid(axis="y", alpha=.2)
             return f"{len(a)} 个积分点   ·   最大权重 {a.max():.3%}   ·   总权重 100%"
         ax.set(xlim=(-1.07, 1.07), ylim=(-1.07, 1.07), aspect="equal", xlabel="X", ylabel="Y")
@@ -349,6 +354,8 @@ class Editor(Q.QDialog):
             if page.use.isChecked():
                 try:
                     data[k] = page.read(self.base.get("wavelength", 13.5))
+                    if k in ('wave', 'scan') and len(data[k]) > 257:
+                        raise ValueError(f'当前有 {len(data[k])} 个场点，局部成像最多支持 257 点。请先沿 Y 重采样。')
                 except ValueError as exc:
                     self.tabs.setCurrentWidget(page)
                     raise ValueError(f"「{machine.NAMES[k]}」{exc}") from exc

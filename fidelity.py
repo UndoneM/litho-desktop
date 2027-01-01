@@ -66,7 +66,10 @@ def _refinements(c, counts):
         yield "扫描加密", {}, "扫描已关闭"
     else:
         change = {"scan_count": scans * 2}
-        if scans * 2 <= 65 and c.get("profile") == "custom":
+        if c.get('slit_map_on'):
+            from slit_profile import resize_map
+            change['slit_map'] = resize_map(c['slit_map'], scans * 2)
+        elif scans * 2 <= 65 and c.get("profile") == "custom":
             weights = np.asarray(c["weights"])[:, None]
             change["weights"] = zernike.resample(weights, scans * 2)[:, 0].tolist()
         yield "扫描加密", change, ""

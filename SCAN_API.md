@@ -1,8 +1,14 @@
-# 扫描曝光 V1.94 · 轨迹规划接口
+# 扫描曝光 V1.95 · 轨迹规划接口
 
 ## 规划视图与取值
 
 「全片点阵」下拉切换「二维点阵 / 三维 NCE」，「扫描轨迹」下拉切换「二维轨迹 / 三维轨迹」。二维点阵和「单点曝光」共用 NCEz MA、NCEz MSD、等效离焦 MA、等效离焦 MSD，依次取 `ma, msd, focus_ma, focus_msd`。「单点曝光」另可选晶圆面形高度 `height`。MA 和高度保留正负，MSD 非负。
+
+### 狭缝光强矩阵
+
+在 `scan12c` 中设置 `slit_map_on=true`，`slit_map` 填 `samples` 行、13 列的非负相对光强。每行内从 X = −12 mm 到 +12 mm，间隔 2 mm。行序沿缝内 −Y 到 +Y，每列至少一个正值。每个 X 列只沿 Y 归一化，使本列权重之和为 1。17 列规划网格线性插值的是这些权重，任何一整列乘以正数都不会影响相邻列。各分区权重平分给 `sub` 个子采样。未启用矩阵时，所有列使用 `profile` 和 `weights` 给出的一维分布。
+
+局部成像的同名字段位于顶层，行数取 `scan_count`，缝宽 `slit_width` 的单位为 mm，`slit_column` 从 1 编号，默认 7。两组参数独立保存。
 
 ### 单点曝光
 
@@ -136,7 +142,7 @@ RS = (   M²βS,    MβB,    −MβA)
 
 - `grid, scheme, settings, model, reference, total` 分别为网格名、方案码、扫描设置副本、可调用面形模型、基准高度 nm、总时长 ms。`datum="center"/"zero"/"manual"` 分别取模型中心高度、零、`origin`。
 - `x, y, valid, height, ma, msd, focus_ma, focus_msd` 形状均为 `(F,R,C)`。全片坐标单位 mm，`valid` 表示半径 150 mm 内含边界。高度和离焦统计单位 nm，片外为 NaN。可选 `grid_dx, grid_dy` 是各场中心偏移，形状 `(F,)`。
-- `pos, weights` 为 `(S,)`，按缝内 Y 递增的小区中心归一化位置和归一化权重。`time, nce` 为 `(F,R,C,S)`，分别是绝对时刻 ms 和几何残差 nm，片外为 NaN。正扫样本时刻递减，反扫递增，无需翻转权重。
+- `pos, weights` 为 `(S,)`，按缝内 Y 递增的小区中心归一化位置和中心列的归一化权重。`weights_by_x` 为 `(C,S)`，各列的权重和为 1。计算场内第 k 列的 MA、MSD 和成像时使用 `weights_by_x[k]`。`time, nce` 为 `(F,R,C,S)`，分别是绝对时刻 ms 和几何残差 nm，片外为 NaN。正扫样本时刻递减，反扫递增，无需翻转权重。
 - `NCEz = height − reference − 合成台面高度`，向上、向物镜为正。`ma, msd` 是 NCEz 的曝光加权均值、标准差。`focus_ma, focus_msd` 对逐样本的 `NCEz + focus + pos × scan_tilt − 4√3 × Z4 / NA²` 做相同统计，Z4 含该方案的静态及动态响应。仅一个正权样本时两种标准差均为 NaN。
 - `fields[i]` 给出中心 `x,y`、方向 `sign`、场内起止 Y `entry,exit`、匀速段起止时刻 `start,end` 和此前转场耗时 `transfer`。`path` 为 `(P,3)` 的绝对时间、弧缝顶点全片 X、Y，含转场和稳定段。总时长包括转场、等待、缓冲和扫描。
 - `curves[i]` 为合成台面样条，`trajectory[i]` 为匀速段 `(N,5)`，依次为时间 ms、场内 Y mm、Z nm、X 和 Y 方向斜率 μrad。`commands[i]` 在方案 0～2 为 `None`，方案 3、4 为同时间节点的 `(N,46)` 动态增量。前 30 列按 M1、M2、M3、M4、M6 各 Tx、Ty、Tz、Rx、Ry、Rz 排列，后 16 列仅方案 4 启用。

@@ -11,6 +11,7 @@ from copy import deepcopy
 import re
 
 import numpy as np
+from slit_profile import column_weights, parse_weights, validate_map
 
 
 _log = logging.getLogger(__name__)
@@ -64,6 +65,10 @@ def options(c):
     for key, choices in CHOICES.items():
         if p[key] not in choices:
             raise ValueError(f"{key} 选项无效")
+    if type(p.get("slit_map_on", False)) is not bool:
+        raise ValueError("slit_map_on 须为布尔值")
+    if p.get("slit_map_on", False):
+        validate_map(p.get("slit_map"), p["samples"])
     if p.get("objective_matrix") is not None:
         from objective_matrix import validate
         validate(p["objective_matrix"])
@@ -188,13 +193,16 @@ def surface(p, cancel=None, progress=None):
     return model
 
 
-def illumination(p):
+def illumination(p, x_mm=None):
+    """按 −Y 到 +Y 返回采样偏移及权重。省略场内 X 时取中心列。"""
     n, sub = p["samples"], p["sub"]
+    offsets = (2*np.arange(n*sub)+1-n*sub)/(n*sub)*(p["slit"]/2)
+    if p.get("slit_map_on", False):
+        w = column_weights(p, [0.] if x_mm is None else x_mm)
+        return offsets, w[0] if x_mm is None else w
     h = (2*np.arange(n)+1-n)/n
     if p["profile"] == "custom":
-        w = _table(p["weights"]).ravel()
-        if len(w) != n or w.min() < 0 or w.max() <= 0:
-            raise ValueError(f"请输入 {n} 个非负权重，至少一项为正")
+        w = np.asarray(parse_weights(p["weights"], n), float)
         w /= w.max()
     elif p["profile"] == "gauss":
         w = np.exp(-2*h*h)
@@ -202,8 +210,10 @@ def illumination(p):
         w = np.minimum(1, 2-2*abs(h))
     else:
         w = np.ones(n)
-    offsets = (2*np.arange(n*sub)+1-n*sub)/(n*sub)*(p["slit"]/2)
-    return offsets, np.repeat(w/w.sum()/sub, sub)
+    weights = np.repeat(w/w.sum()/sub, sub)
+    if x_mm is not None:
+        weights = np.broadcast_to(weights, (len(x_mm), len(weights))).copy()
+    return offsets, weights
 
 
 @dataclass
@@ -455,17 +465,18 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
         system = np.kron(np.diag([1., 56., .6]), diff.T @ diff)*(.08*p["smooth"])
         system += np.diag(np.repeat([1e-10, 1e-5, 1e-5], m))
         rhs = np.zeros(3*m)
-        root = np.sqrt(weights)[None, :, None]
+        root = np.sqrt(weights) if weights.ndim == 1 else None
         # 缝内子采样最多 246 点，按空间点分块，限制临时设计阵的内存。
-        chunk = max(1, 16384//len(weights))
+        chunk = max(1, 16384//weights.shape[-1])
         for first in range(0, len(x), chunk):
             _check(cancel)
             sl = slice(first, first+chunk)
+            w = root if root is not None else np.sqrt(weights[sl])
             # 同次规划的完整场仅方向不同。只缓存单块设计阵，避免大子采样常驻。
             key = (f.entry, f.exit)
             cached = designs.get(key) if designs is not None and len(x) <= chunk else None
             if cached is None:
-                v = _evaluate(basis, u[sl])*root
+                v = _evaluate(basis, u[sl])*w[..., None]
                 design = np.concatenate((v, v*x[sl, None, None], v*h[sl,:,None]), axis=2)
                 design = design.reshape(-1, 3*m)
                 gram = design.T @ design
@@ -474,7 +485,7 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
             else:
                 design, gram = cached
             system += gram
-            rhs += np.einsum("ij,i->j",design,(target[sl]*root[:,:,0]).ravel())
+            rhs += np.einsum("ij,i->j",design,(target[sl]*w).ravel())
         active = np.repeat(bounds > 0, m)
         coef.ravel()[active] = np.linalg.solve(system[np.ix_(active, active)], rhs[active])
         unconstrained = coef.copy()
@@ -488,17 +499,20 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
 
 def _dispatch(etc, residual, column, u, path, weights, cancel):
     """将每个曝光样本的剂量按线性插值权重分到相邻的两个物镜时间节点。"""
+    if not len(column):  # 场与晶圆相交，但没有网格点落在片内。
+        return np.zeros((len(path), etc.sensitivity.shape[-1]))
     n = len(path)-1
-    size = len(path)*etc.wave.shape[0]*len(weights)
+    nx, nt = etc.wave.shape[:2]
+    stride = nx*nt
+    size = len(path)*stride
     t = np.clip(u*n,0,n)
     i = np.minimum(t.astype(int),n-1)
     r = t-i
-    stride = etc.wave.shape[0]*len(weights)
-    idx = (i*stride + column[:, None]*len(weights) + np.arange(len(weights))).ravel()
+    idx = (i*stride + column[:, None]*nt + np.arange(nt)).ravel()
     def deposit(field):
         return (np.bincount(idx, ((1-r)*field).ravel(), minlength=size)
                 + np.bincount(idx+stride, (r*field).ravel(), minlength=size)).reshape(
-                    len(path), etc.wave.shape[0], len(weights))
+                    len(path), nx, nt)
     lit = deposit(weights)
     err = deposit(weights*residual)
     np.divide(err, lit, where=lit>0, out=err)
@@ -534,6 +548,13 @@ def _signature(c,p):
         if isinstance(value,(list,tuple)):return tuple(map(freeze,value))
         return value
     params = {k:v for k,v in p.items() if k not in ("focus_step", "objective_matrix")}
+    # 隐藏的另一种光强输入不参与规划，也不使已求解的轨迹失效。
+    if p.get("slit_map_on", False):
+        params.pop("profile", None)
+        params.pop("weights", None)
+    else:
+        params.pop("slit_map_on", None)
+        params.pop("slit_map", None)
     spec = p.get("objective_matrix")
     if spec is not None:
         # A fixed-size signature avoids freezing 191,360 Python numbers
@@ -546,12 +567,17 @@ def _signature(c,p):
 
 def _stats(values, weights):
     # 相对最大权重点求矩，以保留大基准高度上的极小波动。
-    anchor = values[:, np.argmax(weights)]
+    if weights.ndim == 1:
+        anchor = values[:, np.argmax(weights)]
+    else:
+        anchor = values[np.arange(len(values)), np.argmax(weights, axis=1)]
     delta = values-anchor[:,None]
     mean = np.sum(delta*weights, axis=1)
-    msd = np.full_like(mean,np.nan)
-    if np.count_nonzero(weights)>1:
-        msd = np.sqrt(np.sum(weights*(delta-mean[:,None])**2,axis=1))
+    if weights.ndim == 1 and np.count_nonzero(weights) <= 1:
+        return anchor+mean, np.full_like(mean, np.nan)
+    msd = np.sqrt(np.sum(weights*(delta-mean[:,None])**2,axis=1))
+    if weights.ndim == 2:
+        msd[np.count_nonzero(weights, axis=1) <= 1] = np.nan
     return anchor+mean,msd
 
 
@@ -595,7 +621,9 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         ref = {"center":float(model(0,0)),"zero":0.,"manual":p["origin"]}[p["datum"]]
         report(.15,"规划场序和转场")
         fs = route(p,float(c.get("mag",4)),cancel)
-    offsets,weights = illumination(p)
+    offsets, weights_by_x = illumination(p, ax)
+    weights = weights_by_x[len(ax)//2].copy()
+    mapped = p.get("slit_map_on", False)
     pos = offsets*2/p["slit"]
     lx,ly = np.meshgrid(ax,ay)
     x = np.array([f.x+lx for f in fs])
@@ -621,7 +649,11 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         import etc_optics
         from objective_matrix import describe
         report(.29, title+" · "+describe(p.get("objective_matrix"))+" · 计算五镜静态修正")
-        etc = etc_optics.prepare(c,p,ax,pos,weights)
+        # 静态五镜始终拟合原始 13 列，不能从 17 列反插值。
+        static_weights = weights
+        if mapped:
+            static_weights = weights_by_x if reuse else column_weights(p, _axes("exposure")[0])
+        etc = etc_optics.prepare(c,p,ax,pos,static_weights)
     z4 = etc.wave[:,:,3] if etc is not None else _uncorrected_z4(c,pos,ax)
     correction = float(c.get("focus",0)) + pos*float(c.get("scan_tilt",0)) - factor*z4
     if not np.isfinite(correction).all():raise ValueError("曝光离焦或 Z4 非有限")
@@ -635,6 +667,8 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         _check(cancel)
         use = valid[i]
         column = np.nonzero(use)[1]
+        # 仅展开当前场片内点。正反扫改变时刻，不改变缝内样本或场内列号。
+        point_weights = weights_by_x[column] if mapped else weights
         dy = slit_y[use]
         u = (ly[use,None]-dy-f.entry)/(f.exit-f.entry)
         time[i,use] = f.start+f.duration*u
@@ -643,7 +677,7 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
             curve,path,cmd = (planned[k][i] for k in ("curves","trajectory","commands"))
         else:
             target = deviation[i,use,None] + (optical if etc is not None else np.zeros_like(u))
-            curve,path = _fit(f,p,lx[use],dy,u,target,weights,cancel,
+            curve,path = _fit(f,p,lx[use],dy,u,target,point_weights,cancel,
                               designs if use.all() else None)
             cmd = None
         trajectory.append(path)
@@ -652,17 +686,17 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         compensation = z+sx*lx[use,None]+sy*dy
         geom = deviation[i,use,None]-compensation
         nce[i,use]=geom
-        ma[i,use],msd[i,use]=_stats(geom,weights)
+        ma[i,use],msd[i,use]=_stats(geom,point_weights)
         effective = geom+optical
         if int(scheme)>=3:
             if not reuse:
-                cmd = _dispatch(etc,effective,column,u,path,weights,cancel)
+                cmd = _dispatch(etc,effective,column,u,path,point_weights,cancel)
             effective -= factor*_dynamic_z4(etc,cmd,column,u)
         commands.append(cmd)
-        focus_ma[i,use],focus_msd[i,use]=_stats(effective,weights)
+        focus_ma[i,use],focus_msd[i,use]=_stats(effective,point_weights)
         report(.30+.69*(i+1)/len(fs),f"{title} · 第 {i+1}/{len(fs)} 场 · {use.sum()} 个片内点")
     result = dict(fields=fs,settings=deepcopy(p),x=x,y=y,valid=valid,height=height,
-                  nce=nce,time=time,ma=ma,msd=msd,weights=weights,pos=pos,
+                  nce=nce,time=time,ma=ma,msd=msd,weights=weights,weights_by_x=weights_by_x,pos=pos,
                   focus_ma=focus_ma,focus_msd=focus_msd,reference=ref,total=fs[-1].end,
                   trajectory=trajectory,curves=curves,model=model,commands=commands,etc=etc,
                   grid=grid,scheme=scheme,_signature=signature)

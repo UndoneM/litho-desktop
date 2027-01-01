@@ -50,7 +50,10 @@ def _exposure_inputs(c, p, step):
                  "profile samples sub surface datum".split())
     if p["extent"] == "custom":
         active.add("centers")
-    if p["profile"] == "custom":
+    if p.get('slit_map_on'):
+        active.discard('profile')
+        active.update(('slit_map_on', 'slit_map'))
+    elif p["profile"] == "custom":
         active.add("weights")
     if p["datum"] == "manual":
         active.add("origin")
@@ -831,7 +834,22 @@ class Editor(Q.QDialog):
         if fields.size:
             self.jump(int(fields[0]))
         stats = data.stats
-        self.info.setText(f"地图方案 · {data.scheme}   ·   {len(data.fields)} 场   ·   片内 {stats['points']} 点   ·   "
+        weights = data.plan.get("weights", [])
+        n = len(weights)
+        live = np.count_nonzero(weights)
+        p = data.plan.get("settings", {})
+        parts = f"{p['samples']} 区 × {p['sub']} 次" if p.get('sub', 1) > 1 else ""
+        counts = [f"狭缝积分 {n} 点"] if n else []
+        if parts:
+            counts.append(parts)
+        if p.get('slit_map_on') and data.plan.get('weights_by_x') is not None:
+            lit = np.count_nonzero(data.plan['weights_by_x'], axis=1)
+            span = str(lit.min()) if lit.min()==lit.max() else f"{lit.min()}–{lit.max()}"
+            counts.append(f"逐列 {span} 点有光")
+        elif live != n:
+            counts.append(f"{live} 点有光")
+        sampling = ' · '.join(counts)+' · ' if counts else ''
+        self.info.setText(f"{sampling}地图方案 · {data.scheme}   ·   {len(data.fields)} 场   ·   片内 {stats['points']} 点   ·   "
                           f"测量有效 {np.count_nonzero(data.grid['valid'] & data.inside)} 点   ·   "
                           f"独立显影 {stats['unique']} 次   ·   光学计算 {stats['images']} 次   ·   "
                           f"步长 {stats['step']:g} nm   ·   最大离焦偏差 {number(stats['max_error'])} nm\n{data.note}")

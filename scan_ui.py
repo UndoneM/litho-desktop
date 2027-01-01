@@ -13,7 +13,9 @@ from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 
 import scan
+import slit_profile
 import wafer_inputs
+from slit_map_ui import SlitMapPanel
 
 
 INK, TEAL, GOLD = "#153858", "#007e88", "#c9771e"
@@ -25,6 +27,9 @@ QDialog#scan QLabel#title {font-size: 19px; font-weight: 600}
 QDialog#scan QComboBox#scheme {font-size: 15px; font-weight: 600; color: #005961;
   background: #ddf6f3; border: 2px solid #008992; padding: 6px 12px}
 QLabel#note {color: #486984}
+QLabel#weightsError {color: #a63818}
+QComboBox#slitProfile:disabled {color: #647d91; background: #e5edf3}
+QPlainTextEdit#slitWeights:focus {border-color: #008e9a}
 QLabel#summary {color: #006975; background: #e0f5f5; border-radius: 5px; padding: 8px}
 QTabWidget::pane, QScrollArea {background: white; border: 1px solid #ccdee9}
 QTabBar::tab {background: #e6eff6; color: #335573; padding: 8px 12px}
@@ -45,7 +50,7 @@ CHOICES = {
     "edge": [("clip", "按晶圆交集裁剪"), ("full", "保留完整行程")],
     "mode": [("plane", "高度 + 双轴调平"), ("z", "仅高度")],
     "profile": [("gauss", "高斯"), ("flat", "均匀"), ("trap", "梯形"), ("custom", "自定义")],
-    "sub": [(1, "不细分"), (3, "每区间 3 点"), (6, "每区间 6 点")],
+    "sub": [(1, "每区 1 点（不细分）"), (3, "每区 3 点"), (6, "每区 6 点")],
     "surface": [("matrix", "碗形 + 残差矩阵"), ("poly", "多项式系数"),
                 ("xyz", "XYZ 实测点"), ("flat", "零高度平面")],
     "xyz_method": [("direct", "直接使用测点"), ("fit", "多项式拟合")],
@@ -109,6 +114,8 @@ _PV = "峰谷差（PV，Peak-to-Valley）是最大值与最小值之差。"
 
 _PARAM_TIPS = {
     "jerk": "加加速度（Jerk）是加速度随时间的变化率。",
+    "samples": "沿像方缝宽等分，每个分区输入一个相对光强值。改变分区数时按原始光强插值。",
+    "sub": "在每个分区内细分曝光时间，均分该区权重。时间子采样不改变分区中心间距或输入点数。",
     "sag": "弓高（Sag）是弧形狭缝两端相对中心沿 Y 方向的偏移量。",
     "mode": f"{_WS}\n{_RS}\n双台共同调焦，可同时校正两个方向的倾斜。",
     "share_z": f"{_RS}\n调焦与调平按晶圆等效量分担。掩模台的实际 Z 位移按倍率平方折算。",
@@ -256,6 +263,9 @@ class Editor(Q.QDialog):
         self.result_config = self.result = None
         saved = self.base.get("scan12c", {})
         self.params = scan.DEFAULTS | saved
+        self.params.setdefault("slit_map_on", False)
+        self.params.setdefault("slit_map", [])
+        self._map_source = self.params["slit_map"]
         if (saved.get("surface") == "xyz" and "mesh" in saved and "degree" in saved
                 and "scheme" not in saved and "xyz_method" not in saved):
             self.params["xyz_method"] = "fit"
@@ -467,7 +477,7 @@ class Editor(Q.QDialog):
         else:
             w = Q.QPlainTextEdit("" if key == "xyz" else value)
             w.setLineWrapMode(Q.QPlainTextEdit.LineWrapMode.NoWrap)
-            w.setMaximumHeight(82 if key == "weights" else 152)
+            w.setMaximumHeight(152)
             w.textChanged.connect(self.changed)
             w.setPlaceholderText(label)
             form.addRow(w)
@@ -495,9 +505,36 @@ class Editor(Q.QDialog):
         f.addRow(self.matrix_btn)
         self.matrix_info = _label("")
         f.addRow(self.matrix_info)
-        for key, label in (("slit", "缝宽 mm"), ("sag", "弓高 mm"), ("profile", "相对光强"),
-                           ("samples", "沿 Y 分区"), ("sub", "时间子采样"),
-                           ("weights", "从 −Y 至 +Y，逗号分隔"), ("mode", "双台调平"), ("share_z", "掩模台分担 %"),
+        for key, label in (("slit", "像方缝宽 mm"), ("sag", "弓高 mm"), ("samples", "沿 Y 分区")):
+            self._add(f, key, label)
+        self.slit_info = _label("")
+        self.slit_info.setWordWrap(False)
+        self.slit_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        f.addRow(self.slit_info)
+        self._add(f, "profile", "相对光强")
+        self.inputs["profile"].setObjectName("slitProfile")
+        weights = self.inputs["weights"] = Q.QPlainTextEdit()
+        weights.setObjectName("slitWeights")
+        weights.setAccessibleName("自定义相对光强")
+        weights.setTabChangesFocus(True)
+        weights.setTabStopDistance(32.)
+        weights.setFixedHeight(82)
+        f.addRow(weights)
+        self.weights_hint = _label("")
+        self.weights_hint.setWordWrap(False)
+        self.weights_error = _label("", "weightsError")
+        f.addRow(self.weights_hint)
+        f.addRow(self.weights_error)
+        self._load_weights(self.params["weights"])
+        weights.textChanged.connect(self.changed)
+        self.map_panel = SlitMapPanel()
+        self.map_panel.changed.connect(self._map_edited)
+        f.addRow(self.map_panel)
+        self.restore_shared = Q.QPushButton("清除无效矩阵，恢复各列共用光强")
+        self.restore_shared.setAutoDefault(False)
+        self.restore_shared.clicked.connect(self._restore_shared)
+        f.addRow(self.restore_shared)
+        for key, label in (("sub", "时间子采样"), ("mode", "双台调平"), ("share_z", "掩模台分担 %"),
                            ("smooth", "平滑权重"), ("z_limit", "±Z nm"),
                            ("x_limit", "±X 斜率 μrad"), ("y_limit", "±Y 斜率 μrad")):
             self._add(f, key, label)
@@ -585,6 +622,125 @@ class Editor(Q.QDialog):
         self.expand.setArrowType(Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow)
         self.mirrors.setVisible(checked)
 
+    def _load_weights(self, value):
+        # 工程和导入文件共用此入口。保留原文，便于修正不完整的输入。
+        if isinstance(value, list):
+            value = ", ".join(map(str, value))
+        text = "" if value is None else str(value)
+        edit = self.inputs["weights"]
+        with QSignalBlocker(edit):
+            edit.setPlainText(text)
+        self._weights_source = None
+        if text.strip() or self.params["profile"] == "custom":
+            self._weights_source = (edit.toPlainText(), self.params["samples"])
+
+    def _map_edited(self):
+        if not self.map_panel.map_on:
+            self._restore_shared()
+            return
+        self._map_source = deepcopy(self.map_panel.rows)
+        self.params.update(slit_map_on=True, slit_map=self._map_source)
+        self.changed()
+
+    def _restore_shared(self):
+        self._map_source = []
+        self.params.update(slit_map_on=False, slit_map=[])
+        self.changed()
+
+    def _slit_positions(self, count, width):
+        positions = slit_profile.sample_positions(count, width)
+        labels = [f"{y:+.5g}" if y else "0" for y in positions]
+        span = "、".join(labels)
+        if count > 5 or len(span) > 24:
+            span = f"{labels[0]} … {labels[-1]}（悬停）"
+        pitch = "分区中心间距" if count > 1 else "单分区宽度"
+        self.slit_info.setText(f"像方{pitch}  {width:g} ÷ {count} = {width/count:.5g} mm\n"
+                               f"−Y→+Y (mm)  {span}")
+        self.slit_info.setToolTip("相对狭缝中心线的像方 Y 坐标 (mm)\n" + "\n".join(
+            "    ".join(labels[i:i+5]) for i in range(0, count, 5)) + "\n时间子采样不改变分区间距。")
+
+    def _update_slit(self):
+        count = self.inputs["samples"].value()
+        width = self.inputs["slit"].value()
+        self._slit_positions(count, width)
+        # 开关损坏时也先锁住共用设置，供用户显式恢复。
+        active = self.params["slit_map_on"] is not False
+        resizing = self.sender() is self.inputs["samples"]
+        box = self.inputs["profile"]
+        box.setEnabled(not active)
+        # 只改当前项的显示文字，保留工程中的共用分布代码。切换选项时还原上一项。
+        with QSignalBlocker(box):
+            for i, (_, name) in enumerate(CHOICES["profile"]):
+                label = "逐点光强" if active and i == box.currentIndex() else name
+                if box.itemText(i) != label:
+                    box.setItemText(i, label)
+        box.setToolTip("逐点光强生效中。在「逐点编辑」中重置同分布，可恢复共用设置。" if active else
+                       "各 X 列共用同一分布。选择「自定义」可按分区输入相对光强。")
+        profile = box.currentData()
+        edit = self.inputs["weights"]
+        custom = profile == "custom" and not active
+        edit.setVisible(custom)
+        edit.setEnabled(custom)
+        self.weights_hint.setVisible(custom)
+        if self.sender() is edit:
+            self._weights_source = (edit.toPlainText(), count)
+        elif resizing and self._weights_source is not None:
+            # 隐藏的有效草稿也随分区数更新，保存后再恢复共用时仍能使用。
+            self._resize_weights(count)
+        if profile != "custom":
+            self._last_preset = profile
+
+        error = ""
+        try:
+            if active:
+                if self.params["slit_map_on"] is not True:
+                    raise ValueError("逐点光强开关无效，请恢复共用设置。")
+                if resizing and isinstance(self._map_source, list) and self._map_source:
+                    # 每次从最近一次编辑的矩阵重采样，来回切换点数不丢失原值。
+                    self.params["slit_map"] = slit_profile.resize_map(self._map_source, count)
+                rows = slit_profile.validate_map(self.params["slit_map"], count).tolist()
+            else:
+                values = self._custom_weights(count) if custom else slit_profile.preset_weights(profile, count)
+                rows = [[v]*13 for v in values]
+        except ValueError as exc:
+            rows, error = [], str(exc)
+        self.weights_error.setText(error)
+        self.weights_error.setVisible(bool(error))
+        # 无效的矩阵不能进入逐点编辑器，仍须允许从扫描页恢复。
+        self.restore_shared.setVisible(active and bool(error))
+        self.map_panel.set_data(rows, width, self.inputs["sag"].value(), active, column=None)
+
+    def _custom_weights(self, count):
+        edit = self.inputs["weights"]
+        hint = f"{count} 点 · −Y→+Y · 计算时自动归一化"
+        self.weights_hint.setText(hint + "\n可粘贴一行或一列，数值须非负且不全为 0。")
+        edit.setPlaceholderText(f"按 −Y→+Y 输入或粘贴 {count} 个相对光强值")
+        edit.setToolTip(hint + "\n支持逗号、空格、分号、制表符和换行分隔。")
+        if self._weights_source is None:
+            values = slit_profile.preset_weights(self._last_preset, count)
+            # 仅预设初值缩短小数尾数，实测值和用户粘贴的文本始终保留原精度。
+            self._weights_source = (", ".join(f"{v:.12g}" for v in values), count)
+            self._resize_weights(count)
+            edit.setFocus()
+            edit.selectAll()
+        return slit_profile.parse_weights(edit.toPlainText(), count)
+
+    def _resize_weights(self, count):
+        # 从原始测量值插值，避免连续调节分区数时累积误差。
+        edit = self.inputs["weights"]
+        text, old_count = self._weights_source
+        if old_count != count:
+            try:
+                values = slit_profile.parse_weights(text, old_count)
+            except ValueError:
+                # 允许先粘贴再改分区数，不覆盖未完成的输入。
+                self._weights_source = (text, count)
+            else:
+                text = slit_profile.format_weights(slit_profile.resample_weights(values, count))
+        if text != edit.toPlainText():
+            with QSignalBlocker(edit):
+                edit.setPlainText(text)
+
     def _set_xyz(self, value):
         self.large_xyz = isinstance(value, dict) or len(value) > 128000
         w = self.inputs["xyz"]
@@ -622,7 +778,7 @@ class Editor(Q.QDialog):
             self.inputs[key].setVisible(get("surface") == key and not (key == "xyz" and self.large_xyz))
         self.xyz_info.setVisible(xyz and self.large_xyz)
         self.inputs["xyz_method"].setEnabled(xyz)
-        self.inputs["weights"].setVisible(get("profile") == "custom")
+        self._update_slit()
         self.inputs["degree"].setEnabled(get("surface") == "matrix" or (xyz and get("xyz_method") == "fit"))
         self.inputs["bow"].setEnabled(get("surface") == "matrix")
         self.inputs["origin"].setEnabled(get("datum") == "manual")
@@ -695,10 +851,17 @@ class Editor(Q.QDialog):
         self.initial_preview = False
         if kind == "xyz":
             data = data | {"xyz_method": "direct"}
+        if kind == "slit":
+            # 导入的是沿 Y 的一组测量值，立即使用共用分布。
+            self._map_source = []
+            self.params.update(slit_map_on=False, slit_map=[])
         self.params.update(data)
         for key, val in data.items():
             if key == "xyz":
                 self._set_xyz(val)
+                continue
+            if key == "weights":
+                self._load_weights(val)
                 continue
             w = self.inputs.get(key)
             if w is None:
@@ -739,8 +902,19 @@ class Editor(Q.QDialog):
             label = self.scheme.currentText()
             self.log("扫描规划 · " + (text if text.startswith(label) else f"{label} · {text}"))
 
+    def _check_weights(self):
+        if not self.weights_error.text():
+            return True
+        self.initial_preview = self.pending_save = False
+        self.settings.setCurrentIndex(1)
+        target = self.restore_shared if not self.restore_shared.isHidden() else self.inputs["weights"]
+        target.setFocus()
+        self.settings.currentWidget().ensureWidgetVisible(self.weights_error)
+        self._status("请检查自定义相对光强 · " + self.weights_error.text())
+        return False
+
     def start(self):
-        if not self.busy:
+        if not self.busy and self._check_weights():
             self._start(_plan, (self.config(),))
 
     def _start(self, operation, args):
@@ -802,7 +976,7 @@ class Editor(Q.QDialog):
 
     def calculate(self):
         """同步入口，按钮及自动预览均走 start。"""
-        if self.busy:
+        if self.busy or not self._check_weights():
             return False
         self.initial_preview = False
         try:
@@ -827,12 +1001,22 @@ class Editor(Q.QDialog):
         msd = r["msd"][np.isfinite(r["msd"])]
         peak = _value(abs(ma).max()) if ma.size else "—"
         spread = _value(msd.max()) if msd.size else "—"
+        settings = r["settings"]
+        weights = r.get("weights_by_x")
+        if weights is None:
+            weights = np.atleast_2d(r["weights"])
+        total = weights.shape[1]
+        lit = np.count_nonzero(weights, axis=1)
+        integration = f"狭缝积分 {settings['samples']} 分区 × {settings['sub']} 子采样 = {total} 点"
+        if lit.min() < total:
+            active = str(lit.min()) if lit.min() == lit.max() else f"每列 {lit.min()}～{lit.max()}"
+            integration += f"（{active} 点有光）"
         self._status(f"{self.scheme.currentText()} · {len(r['fields'])} 场 · {inside.sum():,} 个片内点 · "
-                             f"总计 {r['total']/1000:.3f} s    ·    转场 {transfer/1000:.3f} s\n"
-                             f"基准 {r['reference']:.5g} nm    ·    NCEz 最大 |MA| {peak} nm    ·    最大 MSD {spread} nm"
-                             + (f"    ·    {limited} 场补偿系数触限" if limited else "")
-                             + ("    ·    没有片内点" if not ma.size else
-                                "    ·    单个有效样本无法估计 MSD" if not msd.size else ""))
+                     f"总计 {r['total']/1000:.3f} s · 转场 {transfer/1000:.3f} s\n"
+                     + integration + (f" · {limited} 场补偿系数触限" if limited else "")
+                     + (" · 没有片内点" if not ma.size else
+                        " · 单个有效样本无法估计 MSD" if not msd.size else "")
+                     + f"\n基准 {r['reference']:.5g} nm · NCEz 最大 |MA| {peak} nm · 最大 MSD {spread} nm")
         with QSignalBlocker(self.field):
             first = self.field.maximum() == 1
             self.field.setMaximum(len(r["fields"]))
@@ -1097,8 +1281,9 @@ class Editor(Q.QDialog):
             right.set(title="几何 NCEz 与 MA（虚线）", xlabel="全程时间 / ms", ylabel="NCEz / nm")
             right.grid(alpha=.18)
             axis = right.twinx()
-            axis.vlines(t, 0, r["weights"], color=INK, alpha=.24, lw=4)
-            axis.set(ylim=(0, r["weights"].max()*1.4), ylabel="归一权重")
+            weights = r["weights_by_x"][k] if r.get("weights_by_x") is not None else r["weights"]
+            axis.vlines(t, 0, weights, color=INK, alpha=.24, lw=4)
+            axis.set(ylim=(0, weights.max()*1.4), ylabel="归一权重")
         return self._point_detail(r, idx, tip)
 
     def _update_points(self, r, i):

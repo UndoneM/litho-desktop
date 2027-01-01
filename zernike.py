@@ -1,5 +1,6 @@
 """晶圆侧 nm。满圆瞳、单位 RMS Fringe。场增量加到公共系数上。"""
 import numpy as np
+import slit_profile
 from scipy.special import eval_jacobi
 from scipy.optimize import lsq_linear
 
@@ -62,7 +63,13 @@ def fields(c):
         raise ValueError("扫描点数须为 1 至 4096 的整数")
     y = (2*np.arange(n)+1-n)/n
     profile = c.get("profile","gauss") if scan else "flat"
-    if profile=="custom":
+    if scan and c.get('slit_map_on'):
+        col = c.get('slit_column', 7)
+        if type(col) is not int or not 1 <= col <= 13:
+            raise ValueError('曝光列号须为 1 至 13 的整数。')
+        w = slit_profile.validate_map(c.get('slit_map'), n)[:, col-1]
+        w = w/w.max()
+    elif profile=="custom":
         w = _array(c.get("weights",[]),(n,))
         if np.min(w)<0 or np.max(w)<=0:
             raise ValueError("扫描权重须非负且至少一项为正")
@@ -196,6 +203,17 @@ def optimize_arc(coords, rows, weights=None, limit=1., active=range(6)):
     return ctrl,a+np.array([mirror(v,ctrl) for v in h])
 
 
+def arc_weights(c):
+    """Per-column dose fractions over the full slit, ordered Y by X."""
+    n = c.get('scan_count', 5)
+    if c.get('slit_map_on'):
+        a = slit_profile.validate_map(c.get('slit_map'), n)
+        w = a/a.max(axis=0)
+        return w/w.sum(axis=0)
+    w = [item[1] for item in fields(dict(c,scan_on=True,aberration_on=False))]
+    return np.broadcast_to(np.asarray(w)[:,None], (n,13))
+
+
 def arc_grid(c, controls=None):
     """网页弧缝半径 32 mm，返回晶圆 nm 坐标和每点系数。
 
@@ -205,7 +223,7 @@ def arc_grid(c, controls=None):
     fs = fields(dict(c,scan_on=True,aberration_on=True))
     h,w,a = map(np.asarray,zip(*fs))
     x = np.arange(-12,13,2)*1.e6
-    y = 32.e6-np.sqrt((32.e6)**2-x*x)+1.25e6*h[:,None]
+    y = 32.e6-np.sqrt((32.e6)**2-x*x)+_positive(c.get("slit_width",2.5))*5e5*h[:,None]
     grid = np.broadcast_to(a[:,None,:],(len(h),13,64)).copy()
     if c.get("arc_delta") is not None:
         grid += _array(c["arc_delta"],grid.shape)

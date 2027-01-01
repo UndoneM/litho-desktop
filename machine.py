@@ -218,6 +218,8 @@ def apply(c, data, *, apo_on=False):
         out.update(aberration_on=True, coeff=a[0].tolist() if len(a) == 1 else [0.]*64,
                    field_coeff=a.tolist() if len(a) > 1 else [])
     if "scan" in data:
+        for key in ('slit_map_on','slit_map','slit_column'):
+            out.pop(key, None)
         out.update(profile="custom", weights=data["scan"].tolist())
 
     nw = len(data.get("wave", ()))
@@ -231,6 +233,8 @@ def apply(c, data, *, apo_on=False):
                 raise ValueError("外部弧场数据已固定场数")
             if "wave" not in data and len(c.get("field_coeff", [])) > 1:
                 raise ValueError("已有多场波像差，请同时导入对应场数的波像差")
+            if not ns and c.get('slit_map_on'):
+                raise ValueError('已有逐点光强。请先在主面板调整积分点数，再导入同样行数的波像差。')
             if not ns and c.get("profile") == "custom":
                 raise ValueError("已有自定义扫描权重，请同时导入对应场数的扫描光强")
         out.update(scan_on=True, scan_count=n)

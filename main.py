@@ -22,6 +22,9 @@ from analysis_ui import Analysis
 from optimization_ui import Comparison, prepare_result
 import replay_resist, desktop_io
 import ui_terms
+import slit_profile
+from slit_profile_ui import SlitEditor
+from slit_map_ui import SlitMapPanel
 
 STYLE="""
 QWidget {font-size:13px;color:#19334a}
@@ -113,7 +116,7 @@ def calculate(c,kind,notify,stop):
     return dict(original=c,c=cfg,result=result,sraf=bars,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
 
 def axial_stack(record, notify, stop):
-    """补算多个离焦面的光强，保留原单点的掩模、光源、计量与剂量。"""
+    """补算多个离焦面的光强，保留原单焦面曝光的掩模、光源、计量与剂量。"""
     cfg, initial = record['c'], record['original']
     span, nf = initial['focus_span'], initial['focus_steps']
     if span <= 0 or nf < 2:
@@ -259,6 +262,42 @@ class Settings(W.QScrollArea):
                 if key in ui_terms.FIELD_TIPS:
                     w.setToolTip(ui_terms.FIELD_TIPS[key])
                     if not isinstance(d,bool):form.labelForField(w).setToolTip(w.toolTip())
+                if key=='scan_count':
+                    self.slit_hint=label('','muted')
+                    self.slit_hint.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    self.slit_hint.setWordWrap(True)
+                    form.addRow(self.slit_hint)
+                    tip=('像方狭缝沿 Y 等分，每个分区在中心取一个点。ΔY 是相对弧形中线的偏移，H = 2ΔY / 缝宽，H 没有单位。\n'
+                         '局部积分按归一化位置给定像差和漂移。仅改变缝宽会改变坐标换算，保持这些输入时成像不变。\n'
+                         '扫描曝光中的实际过缝距离与时间由「狭缝与 ETC」里的缝宽决定。')
+                    self.slit_hint.setToolTip(tip)
+                    self.items['slit_width'].setToolTip(tip)
+                    w.setToolTip(tip)
+                if key=='profile':
+                    self.profile_names=dict(p[0])
+                    self.slit=SlitEditor()
+                    self.slit.edited.connect(self.touch)
+                    form.addRow(self.slit)
+                    self.map_panel=SlitMapPanel()
+                    self.map_panel.changed.connect(self._map_edited)
+                    form.addRow(self.map_panel)
+                    self.column_row=W.QWidget()
+                    col_layout=W.QHBoxLayout(self.column_row)
+                    col_layout.setContentsMargins(0,0,0,0)
+                    col_layout.addWidget(label('局部曝光列'))
+                    self.slit_column=Combo()
+                    for j in range(13):
+                        self.slit_column.addItem(f'第 {j+1} 列 · X = {(j-6)*2:g} mm', j+1)
+                    self.slit_column.currentIndexChanged.connect(self.touch)
+                    self.slit_column.setToolTip('晶圆上一点只沿 Y 穿过狭缝的一个 X 列。此处选择局部成像和优化用的光强列。')
+                    col_layout.addWidget(self.slit_column,1)
+                    form.addRow(self.column_row)
+                    self.map_note=label('按所选列的光强分配总剂量。扫描曝光另设全场光强。','muted')
+                    self.map_note.setWordWrap(True)
+                    self.map_note.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+                    form.addRow(self.map_note)
+                    w.setToolTip('沿狭缝从 −Y 到 +Y 分配曝光剂量。选择「自定义」可逐点输入。\n曝光成像与光源掩模优化共用此设置。全片扫描在「狭缝与 ETC」中单独设置。')
+                    form.labelForField(w).setToolTip(w.toolTip())
                 if key=='cd':self.cd_label=form.labelForField(w)
                 if key=='gap':
                     self.gap_label=form.labelForField(w)
@@ -381,7 +420,54 @@ class Settings(W.QScrollArea):
             combo=self.items['n']
             combo.setCurrentIndex(combo.findData(self.grid_target))
 
+    def _map_edited(self):
+        self.map_active=self.map_panel.map_on
+        self.map_original=copy.deepcopy(self.map_panel.rows) if self.map_active else []
+        self._map_key=None
+        self.touch()
+
+    def _preview_slit(self,mode,count,width,enabled):
+        mapped=self.map_active
+        column=self.slit_column.currentIndex()
+        self.column_row.setVisible(mapped)
+        self.column_row.setEnabled(enabled)
+        self.map_note.setVisible(mapped)
+        self.map_panel.setEnabled(enabled)
+        self.slit.setVisible(mode=='custom' and not mapped)
+        box=self.items['profile']
+        box.setEnabled(enabled and not mapped)
+        with C.QSignalBlocker(box):
+            for j in range(box.count()):
+                text='逐点光强' if mapped and j==box.currentIndex() else self.profile_names[box.itemData(j)]
+                if text!=box.itemText(j):box.setItemText(j,text)
+        if mapped:
+            self.items['profile'].setToolTip('正在使用逐点光强。在弧形图中恢复各列共用后，可重新选择一维分布。')
+        else:
+            self.items['profile'].setToolTip('沿狭缝从 −Y 到 +Y 分配曝光剂量。选择「自定义」可逐点输入。')
+        key=mode,count,width,mapped,column,tuple(self.slit.values) if mode=='custom' else ()
+        if self._map_key==key:return
+        self._map_key=key
+        if mapped:
+            self.map_rows=slit_profile.resize_map(self.map_original,count)
+            rows=self.map_rows
+        else:
+            values=self.slit.values if mode=='custom' else slit_profile.preset_weights(mode,count)
+            rows=[[v]*13 for v in values]
+            self.map_rows=[]
+        self.map_panel.set_data(rows,width,None,mapped,column=column if mapped else None)
+
     def sync(self):
+        mode=self.items['profile'].currentData()
+        reveal=mode=='custom' and self.slit.profile!='custom'
+        count=self.items['scan_count'].value()
+        width=self.items['slit_width'].value()
+        enabled=self.items['scan_on'].isChecked()
+        self.slit_hint.setText(slit_profile.sampling_text(count,width) if enabled else '狭缝积分已关闭，取中心 Y = 0 mm。')
+        self.slit.plot.slit_width=width
+        self.slit.sync(mode,count,enabled)
+        if reveal and self.items['profile'].isVisible():
+            self.scroll_target=self.slit
+            self.scroll_timer.start(25)
         current=self.get()
         n=current['n']
         side=current['size']
@@ -405,7 +491,7 @@ class Settings(W.QScrollArea):
             self.grid_action.setText(f'改用 {self.grid_target} × {self.grid_target} 网格')
         if show:
             if n==4096:
-                hint += ' 每个焦面 128 MiB，上限 23 个焦面。建议先做单点曝光。'
+                hint += ' 每个焦面 128 MiB，上限 23 个焦面。建议先做单焦面曝光。'
             self.sample_hint.setText(f"{side/1000:.6g} μm · {side/n:.5g} nm/格。{hint.strip()}")
             color='#a63716' if need is None or need>n else '#805109' if hint else '#086761'
             self.sample_hint.setStyleSheet(f'padding:3px;color:{color};')
@@ -435,8 +521,9 @@ class Settings(W.QScrollArea):
         self.smo_hint.setText(hint if active else '关闭 SMO，沿用当前照明。')
         self.items['pattern'].setEnabled(not current.get('mask_reference'))
         self.diagonal_button.setEnabled(not current.get('mask_reference'))
-        for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'stochastic_on':['seed','absorption']}.items():
+        for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['slit_width','scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'stochastic_on':['seed','absorption']}.items():
             for item in items:self.items[item].setEnabled(current[k])
+        self._preview_slit(self.items['profile'].currentData(),count,width,enabled)
         for item in ['dose_min','dose_max']:self.items[item].setEnabled(current['dose_mode']=='range')
         self.items['dose_steps'].setEnabled(current['dose_mode']!='fixed')
         for item in ['gap','count','length']:self.items[item].setEnabled(current['pattern']!='custom' and not (item=='length' and current['pattern']=='dot'))
@@ -449,22 +536,40 @@ class Settings(W.QScrollArea):
     def install(self,c):
         # Consume the detached result of config.validate or project_io.load_config.
         self.filling=True;self.params=c
+        self._map_key=None
+        self.map_active=c.get('slit_map_on',False)
+        self.map_original=c.get('slit_map',[])
+        self.map_rows=self.map_original
+        self.slit_column.setCurrentIndex(c.get('slit_column',7)-1)
         for k,w in self.items.items():
             v=c[k]
             if isinstance(w,Combo):w.setCurrentIndex(w.findData(v))
             elif isinstance(w,W.QCheckBox):w.setChecked(v)
             else:w.setValue(v)
+        self.slit.sync(c['profile'],c['scan_count'],c['scan_on'],load=c.get('weights',[]))
         self.filling=False;self.touch()
     def get(self):
         c=dict(self.params)
         for k,w in self.items.items():
             c[k]=w.currentData() if isinstance(w,Combo) else w.isChecked() if isinstance(w,W.QCheckBox) else w.value()
         c['smo_expand']=c['smo_mode']!='locked'
+        c['weights']=self.slit.weights()
+        if self.map_active:
+            c.update(slit_map_on=True,slit_map=self.map_rows,slit_column=self.slit_column.currentData())
+        else:
+            for key in ('slit_map_on','slit_map','slit_column'):c.pop(key,None)
         return c
+    def check_slit(self):
+        if not self.map_active and self.items['scan_on'].isChecked() and self.slit.profile=='custom' and self.slit.error:
+            self.sections[3][0].setChecked(True)
+            self.scroll_target=self.slit
+            self.scroll_timer.start(25)
+            self.slit.text.setFocus()
+            raise ValueError('请检查「波像差与扫描积分」中的自定义光强。'+self.slit.error)
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.94');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V1.95');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -559,6 +664,11 @@ class Window(W.QMainWindow):
             caption.setToolTip(tip);x.setToolTip(tip)
             v.addWidget(caption);v.addWidget(x);h.addLayout(v,1);self.values.append(x)
         panel.addWidget(stats)
+        self.integration=label('','muted')
+        self.integration.setWordWrap(True)
+        self.integration.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+        self.integration.setStyleSheet('background:#e0f1ef;color:#16605d;border-radius:4px;padding:3px 8px;')
+        panel.addWidget(self.integration)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
         self.view=Viewer();self.tabs.addTab(self.view,'成像与计量')
         self.view.request_stack.connect(self.start_section)
@@ -605,7 +715,8 @@ class Window(W.QMainWindow):
         self.progress=W.QProgressBar();self.progress.setTextVisible(False);self.progress.setMaximum(1000);v.addWidget(self.progress)
         runrow.addLayout(v,1);panel.addWidget(run)
         self.stop=button('取消',self.interrupt);self.stop.setEnabled(False);runrow.addWidget(self.stop)
-        self.once=button('单点曝光',lambda:self.start('single'));runrow.addWidget(self.once)
+        self.once=button('单焦面曝光',lambda:self.start('single'));runrow.addWidget(self.once)
+        self.once.setToolTip('只计算当前中心离焦和剂量，不扫焦、不搜索剂量。\n勾选「狭缝积分」时仍按设定点数对各视场加权。关闭后只取中心点。')
         self.run=button('运行扫焦',lambda:self.start('process'),'primary');runrow.addWidget(self.run)
         runrow.addWidget(self.opt)
         self.empty=label('','caption');self.empty.setAlignment(Qt.AlignCenter);self.empty.setWordWrap(True)
@@ -747,7 +858,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻工具 V1.94    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V1.95    ·    '+self.nav.tabText(i))
         if i==2:
             self._open_scan()
             return
@@ -767,10 +878,10 @@ class Window(W.QMainWindow):
                 self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
         else:
             self.status.setText('就绪');self.progress.setValue(0)
-            self.empty.setText('选择版图和照明后，点击右下角的「单点曝光」或「运行扫焦」。' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
+            self.empty.setText('选择版图和照明后，点击右下角的「单焦面曝光」或「运行扫焦」。' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
     def display(self,ready):
         self.empty.setVisible(not ready)
-        for w in (self.tabs,self.stats_box,self.summary,self.browse):w.setVisible(ready)
+        for w in (self.tabs,self.stats_box,self.integration,self.summary,self.browse):w.setVisible(ready)
     def mark(self):
         self._revision+=1
         for k,(rec,_) in self.results.items():self.results[k]=(rec,True)
@@ -884,6 +995,13 @@ class Window(W.QMainWindow):
 
     def save(self):
         if self.scan_busy():return self.log('导入或计算尚未结束，完成后再保存配置。')
+        try:self.settings.check_slit()
+        except ValueError as e:return self.error(e)
+        if self.plan and self.plan.weights_error.text():
+            self.nav.setCurrentIndex(2)
+            self.scanTabs.setCurrentIndex(0)
+            self.plan._check_weights()
+            return
         if self.mode==2:self.capture_scan()
         f,_=W.QFileDialog.getSaveFileName(self,'保存当前配置','曝光配置.json','配置 (*.json)')
         if f:self._start_file('保存配置',desktop_io.save_config,Path(f),self.settings.get())
@@ -920,7 +1038,7 @@ class Window(W.QMainWindow):
         if self.editor('cad_ui',replay):
             self.nav.setCurrentIndex(0)
             if self.settings.params.get('mask_reference'):
-                self.status.setText('已锁定原目标。单点曝光或扫焦只复算成像与显影。')
+                self.status.setText('已锁定原目标。单焦面曝光或扫焦只复算成像与显影。')
             else:
                 self.status.setText('已采用新导入的版图作为曝光目标。')
     def stats(self):
@@ -992,7 +1110,9 @@ class Window(W.QMainWindow):
         w.start()
     def start(self,kind):
         if self.worker:return
-        try:c=config.validate(self.settings.get())
+        try:
+            self.settings.check_slit()
+            c=config.validate(self.settings.get())
         except Exception as e:return self.error(e)
         if c['size']>4096 or c['n']>2048:
             need=sampling.required_grid(c)
@@ -1006,10 +1126,12 @@ class Window(W.QMainWindow):
                 return self.error(e)
         self._flush_progress()
         self._run_log=[]
-        self.log('开始 · '+dict(process='焦面与剂量搜索',single='单点曝光',opt='光源与掩模优化')[kind])
+        self.log('开始 · '+dict(process='焦面与剂量搜索',single='单焦面曝光',opt='光源与掩模优化')[kind])
         source_desc='独立候选池' if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus') else c['source']
         self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {source_desc}")
         self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
+        self.log(slit_profile.integration_summary(c))
+        if kind=='single':self.log(f"固定离焦 {c['focus']:g} nm · 固定剂量 {c['dose']:g} mJ/cm²")
         diag=dict(c,focus_span=0.,focus_steps=1,dose_mode='fixed') if kind=='single' else c
         if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus'):
             import illumination_solve as illum
@@ -1076,6 +1198,10 @@ class Window(W.QMainWindow):
         self.displayed=None
         self.display(True);self.record=record;self.stale=False
         c=record['c'];r=record['result'];opt=record['opt']
+        self.integration.setText('本次结果  ·  '+slit_profile.integration_summary(c))
+        self.integration.setToolTip('按生成这组结果时的配置显示。修改左侧设置后需要重新计算。\n'+
+                                    (slit_profile.sampling_text(c.get('scan_count',5),c.get('slit_width',2.5))
+                                     if c.get('scan_on',True) else '只使用狭缝中心，忽略其他位置的光强。'))
         self.tabs.setTabEnabled(2,opt is not None)
         self.tabs.setTabEnabled(1,record['kind']!='single')
         if record['kind']!='single':self.analysis.set_result(c,record['goal'],r)
@@ -1206,7 +1332,7 @@ class Window(W.QMainWindow):
         for w,t in zip(self.values,[f'{f:+.3f}',f'{d:.3f}',num(v['cd']),num(v['epe']),dof,'合格' if v['passed'] else '超差' if v['valid'] else '失效']):w.setText(t)
         self.values[-1].setStyleSheet('color:'+('#00776e' if v['passed'] else '#ba490c'))
         a,b=r['best']
-        msg=(f"最佳采样点   {r['focus'][a]:+.2f} nm   /   {r['dose'][b]:.3f} mJ/cm²" if r['found'] else '无可测点') if rec['kind']!='single' else '单点曝光'
+        msg=(f"最佳采样点   {r['focus'][a]:+.2f} nm   /   {r['dose'][b]:.3f} mJ/cm²" if r['found'] else '无可测点') if rec['kind']!='single' else '单焦面曝光'
         if r['found'] and not r['passed'].any():msg=msg.replace('最佳采样点','无合格点，最接近的候选')
         if r.get('limits_interp') and not r['clipped']:
             msg+=f"   ·   插值 DOF ≈ {r['dof_interp']:.2f} nm"
@@ -1308,6 +1434,21 @@ def smoke(q,w):
         assert w.tour is None and w.record is None and not w.scan_busy()
     w.nav.setCurrentIndex(0)
     assert '节距（Pitch） 44 nm' in w.settings.pitch_hint.text()
+    w.settings.sections[3][0].setChecked(True)
+    profile=w.settings.items['profile']
+    profile.setCurrentIndex(profile.findData('custom'));q.processEvents()
+    assert w.settings.slit.text.isVisible()
+    w.settings.slit.text.setPlainText('1 2 4 2 1')
+    assert w.settings.get()['weights']==[1,2,4,2,1]
+    np.testing.assert_allclose(w.settings.slit.plot.fractions,[.1,.2,.4,.2,.1])
+    matrix=[[v]*13 for v in (1,2,4,2,1)]
+    matrix[0][0]=9
+    w.settings.map_panel.set_data(matrix,2.5,None,True)
+    w.settings.map_panel.changed.emit()
+    w.settings.slit_column.setCurrentIndex(0)
+    assert w.settings.map_panel.rows==matrix and w.settings.get()['slit_column']==1
+    assert w.settings.get()['slit_map']==matrix and not w.settings.slit.isVisible()
+    w.settings.load(config.defaults());w.settings.sections[3][0].setChecked(False)
     assert 'Edge Placement Error' in w.view.metrics.horizontalHeaderItem(2).toolTip()
     import reticle_cad
     with tempfile.TemporaryDirectory() as folder:

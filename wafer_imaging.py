@@ -29,7 +29,7 @@ def _profiles(c, pos, columns):
         part = (t-lo).reshape((-1,) + (1,)*(rows.ndim-1))
         return rows[lo]*(1-part) + rows[np.minimum(lo+1, len(rows)-1)]*part
 
-    base = zernike.fields(dict(c, scan_on=False, field_coeff=[]))[0][2]
+    base = zernike.fields(dict(c, scan_on=False, slit_map_on=False, field_coeff=[]))[0][2]
     wave = np.tile(base, (len(pos), 1))
     if c.get("aberration_on", True):
         rows = np.asarray(c.get("field_coeff", []), float)
@@ -63,7 +63,8 @@ def _engine(c, mask, states, cancel):
         coeff, dx, dy = states[state]
         # 曝光成像 双点中仅启用 +0.5 处，精确施加该点横向漂移。
         # 波前已插值，倾斜已并入绝对离焦，不再做第二次扫描平均。
-        cfg = dict(c, scan_on=bool(dx or dy), scan_count=2, profile="custom", weights=[0, 1],
+        cfg = dict(c, scan_on=bool(dx or dy), slit_map_on=False, scan_count=2,
+                   profile="custom", weights=[0, 1],
                    coeff=list(coeff), field_coeff=[], scan_tilt=0,
                    drift_x=2*dx, drift_y=2*dy)
         return optics.Optics(cfg, mask, cancel=cancel)
@@ -77,7 +78,8 @@ def _engine(c, mask, states, cancel):
 
 def _corrected_engine(c, mask, cancel):
     """共用光路，在无混叠小网格缓存单样本强度，积分后只展开一次。"""
-    model = optics.Optics(dict(c, scan_on=False, aberration_on=False), mask, cancel=cancel)
+    model = optics.Optics(dict(c, scan_on=False, slit_map_on=False, aberration_on=False),
+                          mask, cancel=cancel)
     m = model.m
     count = len(model.beams)
     channels = model._path(0)[7].shape[0]
@@ -127,7 +129,7 @@ def _corrected_engine(c, mask, cancel):
     return power, model
 
 
-def _command_sampler(plan, shape, live):
+def _command_sampler(plan, shape, nt):
     """只保留当前场轨迹，按绝对时刻插值；反扫不改变缝内样本顺序。"""
     commands = plan.get("commands")
     if commands is None:
@@ -138,8 +140,8 @@ def _command_sampler(plan, shape, live):
         return None
     times = np.asarray(plan["time"])
     sensitivity = np.asarray(plan["etc"].sensitivity)
-    if (times.shape != shape+(len(live),)
-            or sensitivity.shape != (shape[-1], len(live), 64, 46)):
+    if (times.shape != shape+(nt,)
+            or sensitivity.shape != (shape[-1], nt, 64, 46)):
         raise ValueError("动态物镜指令、曝光时刻或灵敏度维度无效")
 
     @lru_cache(maxsize=1)
@@ -154,9 +156,7 @@ def _command_sampler(plan, shape, live):
             raise ValueError("动态物镜轨迹时间或指令无效")
         return t, q, np.arange(len(t))
 
-    all_live = live.all()
-
-    def sample(index, column):
+    def sample(index, column, live):
         field, point = divmod(index, shape[1]*shape[2])
         if commands[field] is None:
             return None
@@ -167,10 +167,51 @@ def _command_sampler(plan, shape, live):
         u = np.interp(time, t, nodes)
         lo = u.astype(int)
         values = q[lo]+(u-lo)[:, None]*(q[np.minimum(lo+1, len(t)-1)]-q[lo])
-        response = sensitivity[column] if all_live else sensitivity[column, live]
+        response = sensitivity[column] if len(live) == nt else sensitivity[column, live]
         return np.einsum("sjk,sk->sj", response, values)
 
     return sample
+
+
+def _column_weights(plan, nx, nt):
+    """新版计划按 X 列积分，旧版的一维权重由所有列共享。"""
+    if "weights_by_x" in plan:
+        w = np.asarray(plan["weights_by_x"], float)
+        if w.shape != (nx, nt):
+            raise ValueError("曝光权重须对应 X 列数 × 狭缝样本数")
+    else:
+        w = np.asarray(plan["weights"], float)
+        if w.shape != (nt,):
+            raise ValueError("曝光权重须与狭缝样本数一致")
+        w = np.broadcast_to(w, (nx, nt))
+    if not np.isfinite(w).all() or np.any(w < 0) or not np.all(w.any(axis=1)):
+        raise ValueError("曝光权重须为非负有限数，每个 X 列至少有一个正权重")
+    w = w / w.max(axis=1, keepdims=True)
+    return w / w.sum(axis=1, keepdims=True)
+
+
+class _Slit:
+    """一个 X 列的有效样本及其不随场、行变化的积分参数。"""
+    def __init__(self, w, offset, tilt, shifts):
+        self.live = np.flatnonzero(w)
+        self.weights = w[self.live]
+        # 保留暗点位置。不同位置即使权重相同，也可能有不同的漂移。
+        self.weight_key = w.tobytes()
+        self.anchor = int(np.argmax(self.weights))
+        self.base = offset[self.live]
+        self.tilt_delta = tilt[self.live] - tilt[self.live[self.anchor]]
+        self.shifts = shifts[self.live]
+        self.motion = self._spread(self.shifts)
+
+    def _spread(self, xy):
+        w = self.weights
+        return float(np.sqrt(w @ np.sum((xy-w@xy)**2, axis=1)))
+
+    def optical_spread(self, coeff, na):
+        # 近轴 Z4 仅作诊断。实际传播由 Optics 使用完整波前。
+        focus_shift = (4*np.sqrt(3)/na**2)*coeff[:, 3]
+        xy = self.shifts + (2/na)*coeff[:, 1:3]
+        return float(self.weights @ focus_shift), focus_shift, self._spread(xy)
 
 
 def _expose(c, plan, index, progress, cancel, mask):
@@ -185,16 +226,13 @@ def _expose(c, plan, index, progress, cancel, mask):
         raise ValueError("请传入 13×19 曝光点阵，不能直接使用 17×65 规划点阵")
     inside = np.asarray(plan["valid"], bool)
     pos = np.asarray(plan["pos"], float)
-    w = np.asarray(plan["weights"], float)
     nce = np.asarray(plan["nce"], float)
     if (inside.ndim != 3 or not inside.size or pos.ndim != 1 or not pos.size
-            or w.shape != pos.shape or nce.shape != inside.shape+pos.shape
-            or not np.isfinite(pos).all() or np.any(abs(pos) > 1)
-            or not np.isfinite(w).all() or w.min() < 0 or w.max() <= 0):
-        raise ValueError("扫描点阵、狭缝位置或曝光权重无效")
-    w = w/w.max()
-    w /= w.sum()
-    live = w > 0
+            or nce.shape != inside.shape+pos.shape
+            or not np.isfinite(pos).all() or np.any(abs(pos) > 1)):
+        raise ValueError("扫描点阵或狭缝位置无效")
+    nx = inside.shape[-1]
+    weights_by_x = _column_weights(plan, nx, len(pos))
     flat = inside.ravel()
     local_mode = index is not None
     if local_mode:
@@ -210,46 +248,39 @@ def _expose(c, plan, index, progress, cancel, mask):
             raise ValueError("离焦缓存步长须为非负有限数")
     if not len(points):
         raise ValueError("晶圆内没有有效曝光点")
-    etc = plan.get("etc")
-    dynamic = None
-    if etc is None:
-        states, profiles = _profiles(c, pos[live], inside.shape[-1])
-    else:
-        wave = np.asarray(etc.wave, float)
-        if inside.shape[-1] != 13 or wave.shape != (13, len(pos), 64):
-            raise ValueError("物镜波前须对应曝光域 13 列 × 狭缝样本数 × 64")
-        wave = wave[:, live]
-        if not np.isfinite(wave).all():
-            raise ValueError("物镜波前须为有限数")
-        dynamic = _command_sampler(plan, inside.shape, live)
-        profiles = []
-    # 网页 扫描曝光 的近轴 Z4 仅作诊断。实际传播由 Optics 使用完整波前。
     na = float(c.get("na", .33))
     if not 0 < na <= 1:
         raise ValueError("数值孔径须大于 0 且不超过 1")
-    weights = w[live]
-    def optical_spread(coeff,shifts):
-        focus_shift = (4*np.sqrt(3)/na**2)*coeff[:,3]
-        xy = shifts+(2/na)*coeff[:,1:3]
-        lateral = float(np.sqrt(weights @ np.sum((xy-weights@xy)**2,axis=1)))
-        return float(weights@focus_shift),focus_shift,lateral
-
-    diagnostics = {}
-    for profile in profiles:
-        coeff, dx, dy = zip(*(states[j] for j in profile))
-        shifts = np.column_stack((dx, dy))
-        motion = np.sqrt(weights @ np.sum((shifts-weights @ shifts)**2, axis=1))
-        diagnostics[profile] = float(motion), *optical_spread(np.asarray(coeff),shifts)
-    if etc is not None:
-        shifts = pos[live, None]*np.array([c.get("drift_x", 0), c.get("drift_y", 0)])
-        if not np.isfinite(shifts).all():
-            raise ValueError("横向漂移须为有限数")
-        motion = float(np.sqrt(weights @ np.sum((shifts-weights @ shifts)**2, axis=1)))
     setting = float(c.get("focus", 0))
     tilt = pos*float(c.get("scan_tilt", 0))
     offset = setting + tilt
     if not np.isfinite(offset).all():
         raise ValueError("设定离焦与扫描倾斜须为有限数")
+    shifts = pos[:, None]*np.array([c.get("drift_x", 0), c.get("drift_y", 0)])
+    if not np.isfinite(shifts).all():
+        raise ValueError("横向漂移须为有限数")
+    # 按原点阵的列号选取，片外占位不参与积分或工作量估计。
+    counts = np.bincount(np.asarray(points) % nx, minlength=nx)
+    slits = {x: _Slit(weights_by_x[x], offset, tilt, shifts) for x in np.flatnonzero(counts)}
+    jobs = sum(int(counts[x])*len(slit.live) for x, slit in slits.items())
+    etc = plan.get("etc")
+    dynamic = None
+    if etc is None:
+        states, profiles = _profiles(c, pos, nx)
+        diagnostics = {}
+        for x, slit in slits.items():
+            full = profiles[x % len(profiles)]
+            profile = tuple(full[j] for j in slit.live)
+            coeff = np.asarray([states[j][0] for j in profile])
+            diagnostics[x] = profile, *slit.optical_spread(coeff, na)
+    else:
+        wave = np.asarray(etc.wave, float)
+        if nx != 13 or wave.shape != (13, len(pos), 64):
+            raise ValueError("物镜波前须对应曝光域 13 列 × 狭缝样本数 × 64")
+        waves = {x: wave[x, slit.live] for x, slit in slits.items()}
+        if not all(np.isfinite(v).all() for v in waves.values()):
+            raise ValueError("物镜波前须为有限数")
+        dynamic = _command_sampler(plan, inside.shape, len(pos))
     mask = np.asarray(layout.raster(c) if mask is None else mask)
     if mask.ndim != 2 or not mask.size or mask.shape[0] != mask.shape[1]:
         raise ValueError("曝光掩模须为非空方阵")
@@ -261,7 +292,7 @@ def _expose(c, plan, index, progress, cancel, mask):
         c=dict(c,pattern=c["mask_reference"]["pattern"])
     large_map = mask.shape[0] >= 2048 and not local_mode
     if large_map and progress:
-        progress(0., f"大网格扫描曝光 · {len(points)} 个有效点，每点 {len(weights)} 个狭缝样本，重复工况可复用。")
+        progress(0., f"大网格扫描曝光 · {len(points)} 个有效点，共 {jobs} 个狭缝样本，重复工况可复用。")
     if not local_mode and c.get("pattern") == "custom" and len(points)>1:
         c = dict(c, _target_distances=(measurement_mask, resist._target_distances(measurement_mask)))
         _check(cancel)
@@ -270,8 +301,7 @@ def _expose(c, plan, index, progress, cancel, mask):
     else:
         intensity, model = _corrected_engine(c, mask, cancel)
         if dynamic:
-            jobs = len(points)*len(weights)
-            message = (f"动态物镜 {len(points)} 点 × {len(weights)} 样本 × "
+            message = (f"动态物镜 {len(points)} 点，共 {jobs} 样本 × "
                        f"{len(model.beams)} 光源方向，最多 {jobs*len(model.beams)} 次方向传播")
             _log.info(message)
             if progress:
@@ -295,20 +325,21 @@ def _expose(c, plan, index, progress, cancel, mask):
         note += ("动态" if dynamic else "静态") + "物镜指令参与传播。关闭输入波像差仍保留主动校正。"
     cache = {} if etc is None else OrderedDict()
     # 动态键含整个缝内波前，仅保留近期测量，局部精算不建立全片状态表。
-    limit = min(2048, (8 << 20)//(1024+512*len(weights))) if etc is not None else None
+    max_samples = max(len(slit.live) for slit in slits.values())
+    limit = min(2048, (8 << 20)//(1024+512*max_samples)) if etc is not None else None
     unique = 0
-    rows = nce.reshape(-1, len(w))
-    base = offset[live]
-    anchor = int(np.argmax(weights))
-    tilt_delta = tilt[live]-tilt[live][anchor]
+    rows = nce.reshape(-1, len(pos))
     for done, i in enumerate(points, 1):
         _check(cancel)
-        residual = rows[i, live]
+        column = i % nx
+        slit = slits[column]
+        weights, anchor = slit.weights, slit.anchor
+        residual = rows[i, slit.live]
         if not np.isfinite(residual).all():
             raise ValueError(f"采样点 {i} 的规划残差含非有限值")
-        focus = residual + base
+        focus = residual + slit.base
         # 公共焦移不影响虚化，先取差再统计，避免大焦移掩盖小变化。
-        delta = residual-residual[anchor]+tilt_delta
+        delta = residual-residual[anchor]+slit.tilt_delta
         shift = weights @ delta
         mean = float(focus[anchor]+shift)
         blur = float(np.sqrt(weights @ ((delta-shift)**2))) if len(weights) > 1 else np.nan
@@ -321,24 +352,23 @@ def _expose(c, plan, index, progress, cancel, mask):
                 approx[unresolved] = residual[unresolved]
             approx[approx == 0] = 0.  # 合并浮点正负零
             error = float(np.max(abs(approx-residual)))
-            sampled = base + approx
+            sampled = slit.base + approx
         else:
             sampled, error = focus, 0.
         if etc is None:
-            profile = profiles[i % len(profiles)]
-            motion, correction, z4_trace, lateral = diagnostics[profile]
-            key = profile, sampled.tobytes()
+            profile, correction, z4_trace, lateral = diagnostics[column]
+            optical_key = profile
         else:
-            column = i % 13
-            coeff = wave[column]
-            delta_wave = dynamic(i, column) if dynamic else None
+            coeff = waves[column]
+            delta_wave = dynamic(i, column, slit.live) if dynamic else None
             if delta_wave is not None:
                 coeff = coeff+delta_wave
                 if not np.isfinite(coeff).all():
                     raise ValueError("动态物镜波前须为有限数")
-            correction,z4_trace,lateral = optical_spread(coeff,shifts)
-            # 与 Optics 一样忽略活塞；漂移及权重在本次运行中固定。
-            key = coeff[:, 1:].tobytes(), sampled.tobytes()
+            correction, z4_trace, lateral = slit.optical_spread(coeff, na)
+            # 与 Optics 一样忽略活塞。
+            optical_key = coeff[:, 1:].tobytes()
+        key = slit.weight_key, optical_key, sampled.tobytes()
         delta_eff = delta-(z4_trace-z4_trace[anchor])
         axial = float(np.sqrt(weights@((delta_eff-weights@delta_eff)**2))) if len(weights)>1 else np.nan
         if key not in cache:
@@ -349,7 +379,7 @@ def _expose(c, plan, index, progress, cancel, mask):
                 if etc is None:
                     image += weight*intensity(profile[j], float(z))
                 else:
-                    image += weight*intensity(coeff[j, 1:].tobytes(), *shifts[j], float(z))
+                    image += weight*intensity(coeff[j, 1:].tobytes(), *slit.shifts[j], float(z))
                 if large_map and progress:
                     fraction = (done-1+(j+1)/(len(weights)+1))/len(points)
                     progress(fraction, f"晶圆曝光 {done}/{len(points)} · 狭缝样本 {j+1}/{len(weights)}")
@@ -371,9 +401,9 @@ def _expose(c, plan, index, progress, cancel, mask):
                     progress(1., summary)
                 return dict(values, image=image, developed=developed, metrics=metrics,
                             focus=mean, blur=blur, error=0., focuses=rows[i]+offset,
-                            motion=motion, effective_focus=mean-correction,
+                            motion=slit.motion, effective_focus=mean-correction,
                             effective_motion=lateral, effective_blur=axial,
-                            weights=w, note=note)
+                            weights=weights_by_x[column], note=note)
             cache[key] = values
             if limit and len(cache) > limit:
                 cache.popitem(last=False)
@@ -383,7 +413,7 @@ def _expose(c, plan, index, progress, cancel, mask):
             out[k][i] = v
         out["effective_motion"][i] = lateral
         out["effective_blur"][i] = axial
-        out["motion"][i] = motion
+        out["motion"][i] = slit.motion
         out["effective_focus"][i] = mean-correction
         out["focus"][i], out["blur"][i], out["error"][i] = mean, blur, error
         if progress and done % max(1, len(points)//500) == 0 and done < len(points):

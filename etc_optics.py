@@ -83,7 +83,8 @@ def _static(wave, rigid, weights, gain):
     """lens91 的有界加权岭回归，Cholesky 将问题压缩到 30 维。"""
     if not gain or not wave[..., 1:].any():
         return np.zeros(30)
-    w = (weights/weights.sum()/13)[None, :, None]
+    # 每条扫描线等剂量。共享分布沿 X 广播，二维分布先在各列内归一化。
+    w = (weights/weights.sum(axis=-1, keepdims=True)/len(wave))[..., None]
     design = rigid.reshape(-1, 30)
     gram = design.T @ (rigid*w[..., None]).reshape(-1, 30)
     rhs = -design.T @ (wave[..., 1:]*w).ravel()
@@ -199,12 +200,15 @@ def _dm(x, pos, gain):
 
 
 def prepare(c, p, x_mm, pos, weights):
-    """固定 13 列拟合静态指令，再在所需横坐标求值。pos 为缝内归一化 Y。"""
+    """固定 13 列拟合静态指令，再在 x_mm 求值。pos 为缝内归一化 Y。
+
+    weights 为共享的 (S,) 或静态拟合网格 X = −12:2:+12 mm 的 (13, S)。
+    """
     x, pos, weights = (np.asarray(v, float) for v in (x_mm, pos, weights))
     if (x.ndim != 1 or not x.size or pos.ndim != 1 or not pos.size
-            or weights.shape != pos.shape or not np.isfinite(x).all()
+            or weights.shape not in (pos.shape, (_X.size, pos.size)) or not np.isfinite(x).all()
             or not np.isfinite(pos).all() or np.any(abs(pos) > 1)
-            or not np.isfinite(weights).all() or np.any(weights < 0) or not weights.any()):
+            or not np.isfinite(weights).all() or np.any(weights < 0) or not weights.any(axis=-1).all()):
         raise ValueError('ETC 采样位置或权重无效')
     gain = p.get('mirror_gain', 10.)
     spec = p.get("objective_matrix")
