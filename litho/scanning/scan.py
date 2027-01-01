@@ -24,7 +24,7 @@ SCHEMES = {"0":"① 对照 · 不加补偿", "1":"② 仅双台", "2":"③ 双�
            "3":"④ 双台＋动态五镜", "4":"⑤ 双台＋动态五镜＋变形镜"}
 DEFAULTS = dict(scheme="1", share_z=15., xyz_method="direct", mirror_gain=10., mirror_stroke=10.,
                 mirror_rate=2., dm_rate=30., dm_gain=.15, mirror_reg=8.,
-                extent="96", route="dp", edge="clip", mesh=19, speed=500.,
+                extent="96", route="dp", edge="clip", mesh=19, speed=500., command_hz=10000,
                 wait=5., pre=1., post=1., segment_mm=4., slit=2.5, sag=1., vmax=1200.,
                 aw=50., am=200., jerk=30000., mode="plane", smooth=1.5,
                 z_limit=1e8, x_limit=10000., y_limit=10000.,
@@ -34,7 +34,7 @@ DEFAULTS = dict(scheme="1", share_z=15., xyz_method="direct", mirror_gain=10., m
                 datum="center", origin=1000.)
 RANGES = dict(share_z=(0,100), mirror_gain=(0,1000), mirror_stroke=(0,100), mirror_rate=(0,200),
               dm_rate=(0,1000), dm_gain=(0,2), mirror_reg=(.001,10000),
-              mesh=(2, 101), speed=(10, 2000), wait=(0, 100), pre=(0, 10),
+              mesh=(2, 101), speed=(10, 2000), command_hz=(10, 1_000_000), wait=(0, 100), pre=(0, 10),
               post=(0, 10), segment_mm=(.5, 40.), slit=(.2, 8), sag=(0, 6), vmax=(100, 5000),
               aw=(1, 500), am=(1, 2000), jerk=(100, 1000000), smooth=(0, 20),
               z_limit=(0, 1e8), x_limit=(0, 1e5), y_limit=(0, 1e5),
@@ -610,7 +610,8 @@ def _signature(c,p):
         if isinstance(value,np.ndarray):return freeze(value.tolist())
         if isinstance(value,(list,tuple)):return tuple(map(freeze,value))
         return value
-    params = {k:v for k,v in p.items() if k not in ("focus_step", "objective_matrix")}
+    # 指令频率只决定导出时刻，不能改变 ETC 拟合或使已经求好的轨迹失效。
+    params = {k:v for k,v in p.items() if k not in ("focus_step", "objective_matrix", "command_hz")}
     # 隐藏的另一种光强输入不参与规划，也不使已求解的轨迹失效。
     if p.get("slit_map_on", False):
         params.pop("profile", None)

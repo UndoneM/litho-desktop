@@ -1,9 +1,9 @@
-﻿# 运行 .\build-installer.ps1 只打包当前 dist-v220。更新应用请先运行 .\build.ps1。
+﻿# 运行 .\build-installer.ps1 只打包当前 dist-v221。更新应用请先运行 .\build.ps1。
 [CmdletBinding()]
 param([string]$Python = 'python')
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $PSScriptRoot 'tmp\v220\installer'
-$app = Join-Path $PSScriptRoot 'dist-v220\计算光刻研究工具\计算光刻研究工具.exe'
+$work = Join-Path $PSScriptRoot 'tmp\v221\installer'
+$app = Join-Path $PSScriptRoot 'dist-v221\计算光刻研究工具\计算光刻研究工具.exe'
 $scriptFile = Join-Path $PSScriptRoot 'installer.iss'
 $package = Join-Path $work 'innosetup-7.1.1-x64.exe'
 $url = 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe'
@@ -12,8 +12,8 @@ $expected = '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0'
 function Assert-LithoReleaseVersion([string]$File) {
     $info = (Get-Item -LiteralPath $File).VersionInfo
     if (([string]$info.ProductName).TrimEnd(' ') -cne '计算光刻研究工具' -or
-        ([string]$info.ProductVersion).TrimEnd(' ') -cne '2.2') {
-        throw "产品名称或版本与 V2.2 不一致：$File"
+        ([string]$info.ProductVersion).TrimEnd(' ') -cne '2.21') {
+        throw "产品名称或版本与 V2.21 不一致：$File"
     }
 }
 
@@ -49,7 +49,7 @@ try {
     $log = Join-Path $work 'compile.log'
     & "$compilerDir\ISCC.exe" -ni $scriptFile > $log
     if ($LASTEXITCODE -ne 0) { throw "安装包编译失败，详见 $log" }
-    Assert-LithoReleaseVersion (Join-Path $PSScriptRoot '..\计算光刻研究工具-2.2\LithoDesktop-Setup-x64.exe')
+    Assert-LithoReleaseVersion (Join-Path $PSScriptRoot '..\计算光刻研究工具-2.21\LithoDesktop-Setup-x64.exe')
     Get-Content -LiteralPath $log -Tail 3
 }
 finally {

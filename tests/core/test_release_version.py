@@ -15,8 +15,11 @@ class ReleaseVersion(unittest.TestCase):
         fields = dict(re.findall(r'^#define (Product|Version) "([^"]+)"', installer, re.M))
         version = fields["Version"]
         product = fields["Product"]
-        self.assertEqual(version, "2.2")
+        self.assertEqual(version, "2.21")
         self.assertEqual(product, "计算光刻研究工具")
+        self.assertIn("AppVersion={#Version}", installer.splitlines())
+        self.assertIn("VersionInfoVersion={#Version}.0.0", installer.splitlines())
+        self.assertIn("VersionInfoProductName={#Product}", installer.splitlines())
         self.assertIn('#define ExeName Product + ".exe"', installer.splitlines())
         # 签名脚本用同样的规则从 installer.iss 推导目录名。
         tag = "v" + version.replace(".", "").ljust(3, "0")
@@ -54,6 +57,7 @@ class ReleaseVersion(unittest.TestCase):
                 script = (root / name).read_text("utf-8-sig").replace("\\", "/")
                 self.assertIn((release.APP / exe).relative_to(root).as_posix(), script)
                 if name == "build-installer.ps1":
+                    self.assertIn("ProductVersion).TrimEnd(' ') -cne '2.21'", script)
                     self.assertIn(f"../{release.OUTPUT.name}/{setup}", script)
         for name in ("signing/stage.ps1", "signing/accept-signed.ps1"):
             with self.subTest(file=name):
@@ -65,7 +69,10 @@ class ReleaseVersion(unittest.TestCase):
 
     def test_required_docs(self):
         spec = (release.ROOT / "LithoDesktop.spec").read_text("utf-8")
-        for name in ("docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md", "docs/RESEARCH_22.md"):
+        main = (release.ROOT / "main.py").read_text("utf-8")
+        self.assertIn("('使用说明','README.md')", main)
+        self.assertIn("('V2.21 研究功能','docs/RESEARCH_22.md')", main)
+        for name in ("README.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md", "docs/RESEARCH_22.md"):
             self.assertIn(name, release.HELP)
             self.assertIn(name, spec)
             src = release.ROOT / name
@@ -77,7 +84,7 @@ class ReleaseVersion(unittest.TestCase):
         from main import calculate
 
         samples = [json.loads(text) for dest, text in release.examples()
-                   if "V2.2 RCWA" in dest.stem]
+                   if "V2.21 RCWA" in dest.stem]
         self.assertCountEqual([c["rcwa_method"] for c in samples], ["full", "tiles", "hybrid"])
         for c in samples:
             with self.subTest(method=c["rcwa_method"]):

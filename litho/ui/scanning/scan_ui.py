@@ -15,7 +15,7 @@ from PySide6.QtCore import Qt, QSignalBlocker, QThread, QTimer, Signal
 from PySide6.QtGui import QFontDatabase
 
 import litho.scanning.scan as scan
-from litho.scanning import stage_path
+from litho.scanning import stage_path, stage_sampling
 import litho.imaging.slit_profile as slit_profile
 import litho.scanning.wafer_inputs as wafer_inputs
 from litho.ui.imaging.slit_map_ui import SlitMapPanel
@@ -331,7 +331,10 @@ class Job(QThread):
             self.error = str(exc) or type(exc).__name__
 
 
-def _export_file(path, result, kind, progress, cancel):
+def _export_file(path, result, kind, command_hz=None, *, progress, cancel):
+    if kind == "commands":
+        stage_sampling.write_commands(path, result, command_hz, progress=progress, cancel=cancel)
+        return Path(path)
     # 在目标目录写临时文件，取消或写入失败时保留原文件。
     dest = Path(path)
     with NamedTemporaryFile(dir=dest.parent, suffix=".tmp", delete=False) as file:
@@ -351,6 +354,8 @@ def _export_file(path, result, kind, progress, cancel):
 
 
 _PHASES = (("transfer", "转场", GOLD), ("settle", "稳定", "#657794"), ("scan", "扫描", TEAL))
+_COMMAND_TYPES = ("类型按 WS 扫描轴 |vY| 的变化划分。\n"
+                  "0 匀速扫描（含匀速稳定）　1 减速缓冲　2 加速转场")
 
 
 def _compensation(r, i, phase, data):
@@ -364,10 +369,11 @@ def _compensation(r, i, phase, data):
 
 
 def _write_trajectory(out, r, progress, cancel):
-    # 保留原 16 列的顺序。两台各补 X、Y、Yaw，Z 始终导出指令值。
+    # 保留原 22 列的顺序和 Z 指令符号，仅追加各规划节点的运动类型。
     out.writerow(["场号", "阶段", "时间_ms", "X_mm", "Y_mm", "Z_nm", "X斜率_μrad", "Y斜率_μrad",
                   "z_ws_nm", "P_ws_urad", "R_ws_urad", "z_rs_nm", "P_rs_urad", "R_rs_urad",
-                  "方案编号", "补偿方案", "X_ws_mm", "Y_ws_mm", "Yaw_ws_urad", "X_rs_mm", "Y_rs_mm", "Yaw_rs_urad"])
+                  "方案编号", "补偿方案", "X_ws_mm", "Y_ws_mm", "Yaw_ws_urad", "X_rs_mm", "Y_rs_mm", "Yaw_rs_urad",
+                  "类型"])
     code = r["settings"]["scheme"]
     total = len(r["fields"])
     for i in range(total):
@@ -378,12 +384,15 @@ def _write_trajectory(out, r, progress, cancel):
         parts = stage_path.segments(r, i)
         for phase, label, _ in _PHASES:
             data = parts[phase]
+            if not len(data):
+                continue
+            codes = stage_sampling.command_types(r, i, phase, data[:, 0])
             combined = _compensation(r, i, phase, data)
-            for j, (axes, plane) in enumerate(zip(data, combined, strict=True)):
+            for j, (axes, plane, kind) in enumerate(zip(data, combined, codes, strict=True)):
                 if j % 256 == 0 and cancel and cancel():
                     raise InterruptedError
                 out.writerow([i+1, label, *axes[:3], *plane, *axes[3:6], *axes[9:12], code, scan.SCHEMES[code],
-                              *axes[1:3], axes[6], *axes[7:9], axes[12]])
+                              *axes[1:3], axes[6], *axes[7:9], axes[12], kind])
     if progress:
         progress(1., f"轨迹 CSV · 共 {total} 场")
 
@@ -585,19 +594,23 @@ class Editor(Q.QDialog):
         right.addWidget(self.detail)
         self.nce_note = _label("")
         root.addWidget(self.nce_note)
+        commands = self._command_controls()
+        root.addWidget(commands)
         footer = Q.QHBoxLayout()
         root.addLayout(footer)
         self.exports = [_button(footer, "导出点阵 CSV", lambda: self.export(False)),
                         _button(footer, "导出轨迹 CSV", lambda: self.export(True)),
-                        _button(footer, "导出六阶系数", lambda: self._save_csv("coefficients"), True)]
-        self.exports[1].setToolTip("导出转场、稳定和扫描各段的双台六轴指令。Z 保留原始指令符号。")
+                        _button(footer, "导出六阶系数", lambda: self._save_csv("coefficients"), True),
+                        self.command_btn]
+        self.exports[1].setToolTip("按规划节点导出转场、稳定和扫描各段的双台六轴指令。"
+                                   "不受指令频率影响，Z 保留原始指令符号。\n" + _COMMAND_TYPES)
         self.exports[2].setToolTip("导出各场匀速扫描段的 WS / RS 六轴系数 CSV（含前后缓冲）。"
                                    "按段内 τ 升幂排列，反扫时 τ 仍从 0 到 1。")
         footer.addStretch()
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
         self._compact_items = (self.settings, self.run_btn, self.stop_btn, self.summary,
-                               self.nce_note, *self.exports, title, self.scheme, self.precision, grid_note)
+                               self.nce_note, commands, *self.exports, title, self.scheme, self.precision, grid_note)
         self.tabs.currentChanged.connect(self._view_changed)
         self._view_changed()
         self.metric_box.currentIndexChanged.connect(self.schedule_draw)
@@ -1062,6 +1075,7 @@ class Editor(Q.QDialog):
         self._last_field = None
         self.overviews.clear()
         self.result = self.surface_preview = None
+        self._update_command_info()
         self._backend = ""
         self._update_precision()
         self.mirror_wide.setEnabled(False)
@@ -1154,15 +1168,51 @@ class Editor(Q.QDialog):
             except OSError as exc:
                 Q.QMessageBox.warning(self, "模板保存失败", str(exc))
 
+    def _command_controls(self):
+        commands = Q.QWidget()
+        row = Q.QHBoxLayout(commands)
+        row.setContentsMargins(0, 0, 0, 0)
+        label = Q.QLabel("双台离线指令频率")
+        row.addWidget(label)
+        self.command_hz = self.inputs["command_hz"] = Q.QSpinBox()
+        self.command_hz.setRange(*scan.RANGES["command_hz"])
+        self.command_hz.setSuffix(" Hz")
+        self.command_hz.setValue(self.params["command_hz"])
+        self.command_hz.valueChanged.connect(self._update_command_info)
+        label.setBuddy(self.command_hz)
+        row.addWidget(self.command_hz)
+        self.command_btn = _button(row, "导出指令 CSV", lambda: self._save_csv("commands"))
+        self.command_info = _label("")
+        row.addSpacing(6)
+        row.addWidget(self.command_info, 1)
+        tip = ("按固定频率导出 WS / RS 六轴离线指令，不改变规划或曝光。\n"
+               "首场稳定段起点为 0，全程等周期采样，末时刻不在整拍上时不补点。\n"
+               "离线指令不能作为控制系统的实测反馈。\n" + _COMMAND_TYPES)
+        self.command_hz.setToolTip(f"输入 {self.command_hz.minimum()}～{self.command_hz.maximum()} Hz 的整数。\n" + tip)
+        self.command_btn.setToolTip(tip)
+        return commands
+
+    def _update_command_info(self):
+        hz = self.command_hz.value()
+        spacing = self.inputs["speed"].value() * 1000 / hz
+        rows = stage_sampling.sample_count(self.result, hz) if self.result is not None else None
+        estimate = "规划后显示预计行数" if rows is None else f"预计 {rows:,} 行"
+        large = rows is not None and rows >= 1_000_000
+        if large:
+            estimate += "（大文件，请预留磁盘空间）"
+        self.command_info.setStyleSheet("color: #a63818" if large else "")
+        self.command_info.setText(f"周期 {1e6 / hz:.6g} μs　·　WS 匀速空间间隔 {spacing:.6g} μm　·　{estimate}")
+
     def export(self, trajectory):
         self._save_csv("path" if trajectory else "nce")
 
     def _save_csv(self, kind):
-        title = "导出六阶系数" if kind == "coefficients" else "导出结果"
+        title = {"coefficients": "导出六阶系数", "commands": "导出指令 CSV"}.get(kind, "导出结果")
+        hz = self.command_hz.value() if kind == "commands" else None
         path, _ = Q.QFileDialog.getSaveFileName(self, title, f"scan_{kind}.csv", "CSV (*.csv)")
         self.settings_changed()
         if path and self.result is not None:
-            self._start(_export_file, (path, self.result, kind))
+            self._start(_export_file, (path, self.result, kind, hz))
 
     def _status(self, text):
         self.summary.setText(text)
@@ -1207,7 +1257,7 @@ class Editor(Q.QDialog):
             self._expand_mirrors(False)
         if active and self.mirror_player is not None:
             self.mirror_player.pause()
-        for w in (self.scheme, self.settings, self.run_btn, self.save_btn):
+        for w in (self.scheme, self.settings, self.command_hz, self.run_btn, self.save_btn):
             w.setEnabled(not active)
         self.stop_btn.setEnabled(active)
         self.progress.setValue(0)
@@ -1270,6 +1320,7 @@ class Editor(Q.QDialog):
 
     def _show_plan(self, r, preview, backend=""):
         self.result, self.surface_preview = r, preview
+        self._update_command_info()
         self._backend = backend
         report = self._update_precision()
         self.mirror_wide.setEnabled(True)

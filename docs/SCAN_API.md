@@ -1,6 +1,6 @@
 # 扫描曝光 · 轨迹规划接口
 
-V2.2 按每场实际匀速行程等分，提供[双台六轴轨迹与系数 CSV](#双台六轴轨迹与系数-csv)。精度开关和成像 ETC 见[精度与求解](V2_MODELS.md)，物理依据见[算法依据](V2_REFERENCES.md)。
+V2.21 按每场实际匀速行程等分，提供[双台六轴轨迹与系数 CSV](#双台六轴轨迹与系数-csv)。精度开关和成像 ETC 见[精度与求解](V2_MODELS.md)，物理依据见[算法依据](V2_REFERENCES.md)。
 
 ## 规划视图与取值
 
@@ -184,10 +184,11 @@ stage_csv.write_coefficients("scan_coefficients.csv", planned)
 | `settle` | 从本场扫描入口向前推算 `wait` ms。Y 保持匀速，Z、P、R 向前延续最多一个扫描分段的时长，更早部分保持常值。`wait=0` 时为空，转场直接连到扫描入口。 |
 | `scan` | 从 `entry` 到 `exit`，含前后缓冲。沿用 `trajectory[i]` 的时间节点及 `stage_commands[i]` 的双台指令。 |
 
-规划页提供三种 CSV，均使用带 BOM 的 UTF-8。界面在后台写入同目录临时文件，成功后替换目标文件。
+规划页提供四种 CSV，均使用带 BOM 的 UTF-8。界面在后台写入同目录临时文件，成功后替换目标文件。
 
 - **导出点阵 CSV** 逐点输出规划网格坐标、片内标志、面形高度、几何 NCEz 与等效离焦的 MA、MSD 及方案信息。
-- **导出轨迹 CSV** 按场和阶段输出 `segments` 的全部节点。原 16 列顺序不变，`X_mm, Y_mm` 为 WS 名义坐标，`Z_nm, X斜率_μrad, Y斜率_μrad` 为合成面。转场和稳定段按双台指令折回晶圆侧。原有 `z_ws_nm, P_ws_urad, R_ws_urad, z_rs_nm, P_rs_urad, R_rs_urad` 保留，方案列后追加 `X_ws_mm, Y_ws_mm, Yaw_ws_urad, X_rs_mm, Y_rs_mm, Yaw_rs_urad`，共 22 列。
+- **导出轨迹 CSV** 按场和阶段输出 `segments` 的全部节点。原 16 列顺序不变，`X_mm, Y_mm` 为 WS 名义坐标，`Z_nm, X斜率_μrad, Y斜率_μrad` 为合成面。转场和稳定段按双台指令折回晶圆侧。原有 `z_ws_nm, P_ws_urad, R_ws_urad, z_rs_nm, P_rs_urad, R_rs_urad` 保留，方案列后追加 `X_ws_mm, Y_ws_mm, Yaw_ws_urad, X_rs_mm, Y_rs_mm, Yaw_rs_urad`。以上 22 列保持顺序，末尾加一列 `类型`。
+- **导出指令 CSV** 按 `scan12c.command_hz` 在独立的全局时钟上求双台六轴参考值。只影响导出，不影响场序、指令曲线、NCEz 或曝光积分。
 - **导出六阶系数** 调用 `stage_csv.write_coefficients(path, result, progress=None, cancel=None)`。仅导出匀速扫描，每段 12 行，按场、段、台、轴排列。`field_id, segment_id` 从 1 起，`y_start_mm, y_end_mm` 为晶圆侧场内 Y，`t_start_ms, t_end_ms` 为绝对时间。按 `unit` 读取 `c0` 至 `c6`。末列 `1/n` 等于本场的 `1/k`，用于换算整场进度，无需乘到段内多项式上。取消抛出 `InterruptedError`，原文件保留。
 
 六阶系数表的 17 列按以下顺序写入，`stage` 取 `WS` 或 `RS`，`axis` 取上述六轴名。
@@ -195,6 +196,27 @@ stage_csv.write_coefficients("scan_coefficients.csv", planned)
 ```text
 field_id,segment_id,stage,axis,unit,y_start_mm,y_end_mm,t_start_ms,t_end_ms,c0,c1,c2,c3,c4,c5,c6,1/n
 ```
+
+### 固定控制周期的双台指令
+
+```python
+from litho.scanning import stage_sampling
+hz = 10000
+n = stage_sampling.sample_count(planned, hz)
+written = stage_sampling.write_commands("scan_commands.csv", planned, hz)
+assert written == n
+```
+
+两函数的 hz 均可省略，缺省时读取规划快照中的 command_hz，旧工程取 10,000 Hz。可传 10～1,000,000 的整数。界面导出时使用当前输入值。write_commands 还接收 progress(fraction, text) 和 cancel() 回调。按块写入，取消抛出 InterruptedError，保留旧文件。高频全片导出前请查看预计行数，并确认磁盘空间充足。
+
+```text
+sample_id,time_ms,field_id,phase,segment_id,tau,X_ws_mm,Y_ws_mm,z_ws_nm,P_ws_urad,R_ws_urad,Yaw_ws_urad,X_rs_mm,Y_rs_mm,z_rs_nm,P_rs_urad,R_rs_urad,Yaw_rs_urad,frequency_hz,类型
+```
+
+- 第 k 拍 t = 1000 k / hz 毫秒，k 从 0 至 floor(total_ms × hz / 1000)。首场从稳定段起点开始，零等待时从扫描入口开始。全程不重置时钟，结束时刻若落在两拍之间就不补点。采样频率低时，短阶段可能没有任何一拍。
+- 每个区间含起点、不含终点，恰好采到全程终点时保留最后一行。扫描段按系数表的 t_start_ms 和 t_end_ms 归一化求 τ，反扫同样从 0 走向 1。场号及段号从 1 起，转场归目标场。稳定和转场的 segment_id 与 tau 为空。扫描段直接求六次多项式，其他时刻按与 segments 相同的限幅和九次曲线求值。
+- 指令和轨迹节点表的最后一列 `类型` 统一按 WS 的 Y 轴分类。匀速扫描和匀速稳定为 0。转场时根据九次曲线的解析导数判断。vY · aY < 0 为 1（减速缓冲），vY · aY > 0 为 2（加速转场）。换向点和极值点取右侧状态，轨迹节点表保留的转场终点取左侧状态。不能按时间中点切分或按速度正负判别。
+- 此表供离线参考输入，未加入伺服、采样保持或跟踪误差。它不包含物镜驱动命令，也不模拟整机起步和最终制动。
 
 ## 结果字段与符号
 

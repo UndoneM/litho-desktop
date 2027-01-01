@@ -629,7 +629,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.2');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.21');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -1010,7 +1010,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻研究工具 V2.2    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻研究工具 V2.21    ·    '+self.nav.tabText(i))
         self.chip_btn.setVisible(i==0)
         if i==2:
             self._open_scan()
@@ -1236,7 +1236,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('V2.2 研究功能','docs/RESEARCH_22.md'),
+        for name,file in [('使用说明','README.md'),('V2.21 研究功能','docs/RESEARCH_22.md'),
                           ('掩模缺陷','docs/MASK_PHYSICS.md'),('制造规则','docs/MRC.md'),
                           ('逆向光刻','docs/ILT.md'),('全芯片分块','docs/CHIP_BATCH.md'),
                           ('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),
@@ -1816,7 +1816,19 @@ def smoke(q,w):
     import litho.cad.reticle as reticle
     import litho.scanning.scan as scan
     assert reticle.tile(c)['mag']==c['mag']
-    assert scan.run(dict(c,scan12c={'extent':'single'})) is not None
+    import csv
+    from litho.scanning import stage_sampling
+    plan = scan.run(dict(c,scan12c={'extent':'custom','centers':[[0.,0.],[26.,0.]],
+                                  'route':'alternate','command_hz':7919}))
+    with tempfile.TemporaryDirectory() as folder:
+        dest = Path(folder)/'双台指令.csv'
+        count = stage_sampling.write_commands(dest, plan)
+        with dest.open(encoding='utf-8-sig',newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        assert count == len(rows) == stage_sampling.sample_count(plan)
+        assert {row['类型'] for row in rows} == {'0','1','2'}
+        assert {row['phase'] for row in rows} == {'scan','transfer','settle'}
+        assert float(rows[-1]['time_ms']) == (count-1)*1000/7919
     w.close()
 if __name__=='__main__':
     smoke_mode='--smoke-test' in sys.argv

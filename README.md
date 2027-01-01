@@ -1,17 +1,21 @@
-# 计算光刻研究工具 V2.2 · Windows
+# 计算光刻研究工具 V2.21 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.2 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.21 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
 
-## V2.2 研究功能
+## V2.21 双台指令采样
+
+在「扫描曝光 → 轨迹规划与调焦调平」完成规划，输入采样频率，点「导出指令 CSV」。默认 10,000 Hz，扫描、稳定和转场沿用同一时钟。两份时序表的末列“类型”按晶圆台扫描轴的速率变化标记，0 为匀速扫描或匀速稳定，1 为减速缓冲，2 为加速转场。[换算示例与 CSV 字段](docs/SCAN_API.md#双台六轴轨迹与系数-csv)
+
+## 研究功能
 
 - [扫描与计量](docs/RESEARCH_22.md)支持自定义等分段长、缓冲外拓、双台三维转场和六次多项式系数 CSV。在「晶圆曝光与计量」按 H、V 方向查看分布和失效类型。
-- [RCWA 加速](docs/RESEARCH_22.md)支持多光源并行和 cuSOLVER Xgeev 混合特征分解。动态镀膜按场点与镜姿逐面传递偏振。[边缘粗糙度和膜内缺陷](docs/MASK_PHYSICS.md)可以分别开关。
+- [RCWA 加速](docs/RESEARCH_22.md)支持 CPU 多光源并行和 cuSOLVER Xgeev 混合特征分解。动态镀膜按场点与镜姿逐面传递偏振。[边缘粗糙度和膜内缺陷](docs/MASK_PHYSICS.md)可以分别开关。
 - [伴随 ILT 和曲线 OPC](docs/ILT.md)在优化页选取，可与照明和辅助条联合优化。用[制造规则检查](docs/MRC.md)检查版图和优化结果。
 - [全芯片分块](docs/CHIP_BATCH.md)从 GDS 按带重叠的局部窗口生成任务，多个工作进程从共享目录领取并合并结果。它与晶圆台扫描的采样地图是两项独立计算。
 
@@ -251,7 +255,7 @@ V 线条沿 Y 延伸，正级次向右。H 线条沿 X 延伸，正级次向上�
 
 1. 首次试算选单场，设置晶圆面形、场布局、狭缝和调平方式。导入实测数据前，可用「保存模板」核对列名和单位。
 2. 点击「计算扫描规划」，检查场序、转场时间和调平残差（NCEz）。均值 MA 表示平均偏离，标准差 MSD 表示曝光期间的波动。这一步可查看几何及近轴光学诊断，尚未计算衍射图。
-3. 按需导出点阵和轨迹 CSV。点击「确定」保存规划参数，供晶圆曝光使用。
+3. 按需导出点阵、轨迹节点、六阶系数或定频指令 CSV。点击「确定」保存规划参数，供晶圆曝光使用。
 
 ### 晶圆曝光
 
