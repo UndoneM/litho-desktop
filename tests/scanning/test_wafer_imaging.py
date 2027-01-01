@@ -37,12 +37,52 @@ class WaferImaging(unittest.TestCase):
         assert_allclose(r["focuses"], [6.2, 16.2])
         assert_allclose(r["weights"], [.25, .75])
         self.assertAlmostEqual(r["motion"], np.sqrt(10*.25*.75))
-        expected = r["focus"] - 4*np.sqrt(3)*(-.23*.25+.6*.75)/.33**2
+        expected = r["focus"] + 4*np.sqrt(3)*(-.23*.25+.6*.75)/.33**2
         self.assertAlmostEqual(r["effective_focus"], expected)
         grid = imaging.run(c, plan([[7, 7]]))
         self.assertAlmostEqual(grid["effective_focus"][0], expected)
         self.assertAlmostEqual(grid["motion"][0], r["motion"])
         self.assertEqual(c, original)
+
+    def test_positive_defocus_adds_to_z4_phase(self):
+        # 仅 0、±1 级，解析场强可独立区分离焦与 Z4 相位的相对正负号。
+        n, size, na, wavelength = 64, 64., .33, 13.5
+        focus, z4 = 36., .5
+        c = dict(n=n, size=size, na=na, wavelength=wavelength, source="point", pattern="V",
+                 count=1, length=48., coeff=z4*np.eye(64)[3], focus=focus, polarization="scalar",
+                 mask3d_on=False, apo_on=False, jitter_on=False, flare_on=False, oob_on=False)
+        stripe = np.cos(2*np.pi*np.arange(n)/n)
+        mask = np.tile(.5+.3*stripe, (n, 1))
+        q = np.sqrt(1-(wavelength/size)**2)
+        rho = wavelength/(size*na)
+        phase = 2*np.pi/wavelength*(focus*(1-q)+2*np.sqrt(3)*rho**2*z4)
+        expected = .25+.09*stripe**2+.3*stripe*np.cos(phase)
+        point = imaging.local(c, plan([[0.]], [1.]), 0, mask=mask)
+        assert_allclose(point["image"], np.tile(expected, (n, 1)), rtol=0, atol=1e-13)
+        power, model = imaging._corrected_engine(c, mask, None)
+        batched = model._expand(power(c["coeff"][1:].tobytes(), 0., 0., focus))
+        assert_allclose(batched, point["image"], rtol=0, atol=1e-13)
+
+    def test_z4_cancels_or_doubles_tilt_without_moving_stages(self):
+        p = dict(scheme="1", extent="single", samples=2, datum="zero", surface="poly",
+                 poly="0,0,9", z_limit=4., focus_step=0.)
+        base = dict(self.c, scan12c=p, scan_tilt=12., na=.31)
+        control = scan.run(base)
+        for sign in (-1, 1):
+            rows = np.zeros((2, 64))
+            rows[:, 3] = (3.+sign*np.array([-6., 6.]))*.31**2/(4*np.sqrt(3))
+            c = dict(base, field_coeff=rows)
+            grid = scan.run(c, grid="exposure")
+            for key in ("trajectory", "stage_commands", "nce"):
+                np.testing.assert_array_equal(grid["planning"][key], control[key])
+            for g in (grid["planning"], grid):
+                assert_allclose(g["ma"], 5., atol=1e-9)
+                assert_allclose(g["focus_ma"], 5.+base["focus"]+3., atol=1e-9)
+                assert_allclose(g["focus_msd"], 6.*(1+sign), atol=1e-9)
+            for result in (imaging.local(c, grid, 123), imaging.run(c, grid)):
+                assert_allclose(result["blur"], 6., atol=1e-9)
+                assert_allclose(result["effective_focus"], 5.+base["focus"]+3., atol=1e-9)
+                assert_allclose(result["effective_blur"], 6.*(1+sign), atol=1e-9)
 
     def test_integrate_before_development(self):
         c = dict(self.c, stochastic_on=True, seed=3, dose=42)
@@ -163,7 +203,7 @@ class WaferImaging(unittest.TestCase):
         grid = imaging.run(c, p)
         self.assertEqual(grid["stats"]["unique"], 2)
         self.assertAlmostEqual(grid["focus"][4], 5.2)
-        self.assertAlmostEqual(grid["effective_focus"][4], 5.2+.05*4*np.sqrt(3)/.33**2)
+        self.assertAlmostEqual(grid["effective_focus"][4], 5.2-.05*4*np.sqrt(3)/.33**2)
         self.assertAlmostEqual(grid["cd"][4], r["cd"])
 
     def test_dynamic_interpolation_and_metrology(self):
@@ -195,7 +235,7 @@ class WaferImaging(unittest.TestCase):
             assert_allclose(r["image"], expected, atol=1e-13, rtol=0)
             assert_allclose(r["focuses"], [3.2, 5.2])
             z4 = .1*(.25*samples[0][0]+.75*samples[1][0])
-            self.assertAlmostEqual(grid["effective_focus"][index], 4.7-4*np.sqrt(3)*z4/.33**2)
+            self.assertAlmostEqual(grid["effective_focus"][index], 4.7+4*np.sqrt(3)*z4/.33**2)
             metrics = resist.measure(c, self.mask, resist.develop(c, expected, 40))["all"]
             for key in ("cd", "ler", "lwr", "epe"):
                 self.assertAlmostEqual(grid[key][index], metrics[key])
@@ -219,7 +259,7 @@ class WaferImaging(unittest.TestCase):
         p["etc"].sensitivity[:, 1, 3, 0] = .4
         grid = imaging.run(self.c, p)
         self.assertEqual(grid["stats"]["images"], 2)
-        self.assertAlmostEqual(grid["effective_focus"][0], 4.2-4*np.sqrt(3)*.4/.33**2)
+        self.assertAlmostEqual(grid["effective_focus"][0], 4.2+4*np.sqrt(3)*.4/.33**2)
         self.assertAlmostEqual(grid["effective_focus"][13], 4.2)
         p["commands"][0] = np.zeros((1, 45))
         with self.assertRaises(ValueError):

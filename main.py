@@ -115,7 +115,8 @@ def calculate(c,kind,notify,stop):
            (' · ' + backend['reason'] if backend['reason'] else ''))
     if c.get("em_on"):
         h=c["rcwa_order"]
-        notify(0., f"RCWA · 每源 {(2*h+1)**2} 个二维谐波 · 两个正交入射态 · 复反射振幅")
+        method=precision.RCWA_METHODS[c.get("rcwa_method","full")]
+        notify(0., f"RCWA · {method} · 单次最多 {(2*h+1)**2} 个二维谐波 · 两个正交入射态 · 复反射振幅")
     # Check the final sweep budget before rasterization or the first optimization round.
     if kind != "single":
         process._axes(c)
@@ -619,7 +620,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V2.0');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V2.1');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -974,7 +975,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻工具 V2.0    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V2.1    ·    '+self.nav.tabText(i))
         if i==2:
             self._open_scan()
             return
@@ -1199,7 +1200,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('精度与求解','docs/V2_MODELS.md'),('模型与计量','docs/HANDBOOK.md'),('V2.0 依据','docs/V2_REFERENCES.md'),('桌面与网页对照','docs/AUDIT.md'),('参考资料','docs/references.md')]:
+        for name,file in [('使用说明','README.md'),('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),('精度与求解','docs/V2_MODELS.md'),('模型与计量','docs/HANDBOOK.md'),('V2.1 依据','docs/V2_REFERENCES.md'),('桌面与网页对照','docs/AUDIT.md'),('参考资料','docs/references.md')]:
             view=W.QTextBrowser();view.setOpenExternalLinks(True);view.document().setDocumentMargin(22)
             view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
         dlg.exec();dlg.deleteLater()
@@ -1329,6 +1330,16 @@ class Window(W.QMainWindow):
         self.integration.setToolTip('按生成这组结果时的配置显示。修改左侧设置后需要重新计算。\n'+
                                     (slit_profile.sampling_text(c.get('scan_count',5),c.get('slit_width',2.5))
                                      if c.get('scan_on',True) else '只使用狭缝中心，忽略其他位置的光强。'))
+        if r.get('rcwa_reports'):
+            from litho.imaging.em_response import format_reports
+            reports=r['rcwa_reports']
+            label=precision.RCWA_METHODS[c.get('rcwa_method','full')]
+            if any(row['failed'] for row in reports.values()):
+                label+=' · 未确认收敛'
+            elif any(row['checked'] for row in reports.values()):
+                label+=' · 复谱变化达标'
+            self.integration.setText(self.integration.text()+'  ·  RCWA '+label)
+            self.integration.setToolTip(self.integration.toolTip()+'\n'+format_reports(reports))
         self.tabs.setTabEnabled(2,opt is not None)
         self.tabs.setTabEnabled(1,record['kind']!='single')
         if record['kind']!='single':self.analysis.set_result(c,record['goal'],r)
@@ -1551,7 +1562,7 @@ def smoke(q,w):
     from litho.ui.precision_ui import Editor as ModelEditor
     from litho.imaging.mirror_trace import wave_delta, jacobian
     from litho.scanning import scan
-    for f in ('docs/V2_REFERENCES.md','docs/V2_MODELS.md'):
+    for f in ('docs/V2_REFERENCES.md','docs/V2_MODELS.md','docs/RCWA_21.md','docs/ENGINEERING_GAPS.md'):
         assert (ROOT/f).is_file()
     sample = precision.benchmark()
     panel = ModelEditor(None, sample)
@@ -1559,6 +1570,17 @@ def smoke(q,w):
     panel.close()
     sampled = calculate(sample, 'single', lambda *_: None, lambda: False)
     assert abs(sampled['result']['cd'][0,0]-31.37634) < .01
+    for method in ('full', 'tiles', 'hybrid'):
+        trial = dict(sample, rcwa_method=method, rcwa_tile_nm=64., rcwa_adaptive=True,
+                     rcwa_order=8, compute_backend='gpu' if '--smoke-gpu' in sys.argv else 'cpu')
+        result = calculate(trial, 'single', lambda *_: None, lambda: False)['result']
+        detail = result['rcwa_reports'][0]
+        assert detail['method'] == method and detail['checked'] > 0
+        assert np.isfinite(result['images']).all()
+        if '--smoke-gpu' in sys.argv:
+            assert 'GPU' in detail['backend']
+        if method != 'full':
+            assert 0 < detail['strict_tiles'] <= detail['total_tiles']
     assert np.isfinite(jacobian(sample)).all()
     assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
     assert scan.run(sample)['image_etc']['changed_fields'] == 1

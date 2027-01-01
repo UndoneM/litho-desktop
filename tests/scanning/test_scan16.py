@@ -18,7 +18,7 @@ class Sampling(unittest.TestCase):
         np.testing.assert_array_equal(r["x"][0,0],1.5*np.arange(-8,9))
         np.testing.assert_array_equal(r["y"][0,:,0],.5*np.arange(-32,33))
         np.testing.assert_array_equal(r["ma"],0.)
-        np.testing.assert_allclose(r["focus_ma"],17-4*np.sqrt(3)*.1/.33**2)
+        np.testing.assert_allclose(r["focus_ma"],17+4*np.sqrt(3)*.1/.33**2)
         s=scan.run(c,grid="exposure",planned=r)
         np.testing.assert_array_equal(s["x"][0,0],np.arange(-12.,13.,2.))
         np.testing.assert_allclose(s["y"][0,:,0],np.arange(-9,10)*33/19)

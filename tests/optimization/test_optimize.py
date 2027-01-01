@@ -55,6 +55,35 @@ class Optimization(unittest.TestCase):
         self.assertNotEqual(source.samples(cfg).tolist(), r["source_points"])
         self.assertTrue(r["sraf"].any())
 
+    def test_signed_focus_with_known_wavefront(self):
+        # 轴上点源、正弦振幅光栅只含 0、±1 级。正 Z4 使两侧焦面的强度不再对称。
+        n = 64
+        c = dict(n=n, size=54., na=.375, wavelength=13.5, source="point",
+                 scan_on=False, polarization="scalar", mask3d_on=False, apo_on=False,
+                 flare_on=False, oob_on=False, jitter_on=False, resist_on=False,
+                 aberration_on=True, coeff=[0., 0., 0., .8] + [0.]*60,
+                 opt_df=15., dose=40., threshold=12., rounds=0)
+        x = 2*np.pi*(np.arange(n)+.5)/n
+        mask = np.tile(.5 + .5*np.cos(x), (n, 1))
+        # 直接合成相对零级的场。朝物镜为正，ΔZ = -f，传播与波前相位相加。
+        sine = c["wavelength"]/c["size"]
+        q = np.sqrt(1-sine**2)
+        wave = 2*np.sqrt(3)*c["coeff"][3]*(sine/c["na"])**2
+        for focus in (40., -40.):
+            with self.subTest(focus=focus):
+                result = optimize.run(dict(c, focus=focus), mask, None, None)["before"]
+                planes = [focus, focus-15., focus+15.]
+                self.assertEqual([s["focus"] for s in result["conditions"]], planes)
+                errors = []
+                for f in planes:
+                    phase = 2*np.pi/c["wavelength"] * (f*(1-q) + wave)
+                    intensity = abs(.5 + .5*np.cos(x)*np.exp(1j*phase))**2
+                    printed = intensity*c["dose"] >= c["threshold"]
+                    errors.append(np.mean(printed != (mask[0] >= .5)))
+                np.testing.assert_allclose([s["error_nm2"] for s in result["conditions"]],
+                                           np.array(errors)*c["size"]**2)
+                self.assertAlmostEqual(result["loss"], np.mean(errors))
+
     def test_window_with_perfect_nominal(self):
         a = np.zeros((64, 64))
         a[:, 24:28] = 1

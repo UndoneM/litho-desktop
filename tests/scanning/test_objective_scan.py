@@ -91,7 +91,7 @@ class ObjectiveOptics(unittest.TestCase):
                 q = np.zeros((3, 46))
                 if mode == 3:
                     z = K*response
-                    q[1, channel] = z/(z*z+2*8*.05)
+                    q[1, channel] = -z/(z*z+2*8*.05)
                 else:
                     xy = 2*response/.33
                     q[1, channel] = -8*.8*xy/(8*xy**2+2*8)
@@ -123,14 +123,14 @@ class ObjectiveScan(unittest.TestCase):
                 if scheme in "012":
                     self.assertIsNone(cmd)
                 else:
-                    self.assertGreater(cmd[:, 2].max(), .001)
+                    self.assertLess(cmd[:, 2].min(), -.001)
                     if scheme == "4" and rate:
-                        self.assertLess(cmd[:, 45].min(), -.001)
+                        self.assertGreater(cmd[:, 45].max(), .001)
                     else:
                         assert_array_equal(cmd[:, 30:], 0.)
                     t = plan["trajectory"][0][:, 0]
                     z4 += np.interp(plan["time"][..., 0], t, .5*cmd[:, 2]-.25*cmd[:, 45])
-                close(plan["focus_ma"], 18.-K*z4, atol=1e-11, rtol=0)
+                close(plan["focus_ma"], 18.+K*z4, atol=1e-11, rtol=0)
         close(results["3", 30.]["commands"], results["4", 0.]["commands"], atol=1e-13)
 
     def test_exposure_reuses_commands_and_propagates_full_wave_once(self):
@@ -160,7 +160,7 @@ class ObjectiveScan(unittest.TestCase):
             xx = grid["x"][..., None]
             dm = np.interp(grid["time"], plan["trajectory"][0][:, 0], cmd[:, 45])
             z4 = (.2+.01*xx+.3*pos+.005*xx*pos)*dm
-            focus = 7.+14.*pos-K*z4
+            focus = 7.+14.*pos+K*z4
             mean = focus @ weights
             blur = np.sqrt((focus-mean[..., None])**2 @ weights)
             close(grid["focus_ma"], mean, atol=2e-11, rtol=0)

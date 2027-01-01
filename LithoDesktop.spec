@@ -70,16 +70,18 @@ modules = (
 )
 v2_modules = (
     "litho.core.precision", "litho.ui.precision_ui", "litho.ui.model_bar",
-    "litho.imaging.rcwa", "litho.imaging.multilayer", "litho.imaging.jones",
+    "litho.imaging.rcwa", "litho.imaging.rcwa_adaptive", "litho.imaging.rcwa_tiles",
+    "litho.imaging.rcwa_linalg", "litho.imaging.rcwa_cuda",
+    "litho.imaging.multilayer", "litho.imaging.jones",
     "litho.imaging.compute_backend", "litho.imaging.em_response", "litho.imaging.coating_pupil",
     "litho.imaging.mirror_trace", "tools.trace_mirror_reference", "litho.scanning.image_etc",
 )
 modules += v2_modules
-preview = "tmp/v200/native/gds_preview.exe"
+preview = "tmp/v210/native/gds_preview.exe"
 required = [
     "main.py", "tools/__init__.py", preview, "app.ico", "README.md", "CODE_SIGNING.md", "THIRD_PARTY.md",
     "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
-    "docs/V2_REFERENCES.md", "docs/V2_MODELS.md",
+    "docs/V2_REFERENCES.md", "docs/V2_MODELS.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md",
     *(module.replace(".", "/") + ".py" for module in modules),
 ]
 missing = [file for file in required if not (root / file).is_file()]

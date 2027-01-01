@@ -112,7 +112,8 @@ def _backend_text(c):
         return f"成像后端状态未知（{exc}）"
     active = status.get("active") or status.get("backend", "")
     extra = status.get("device") or status.get("reason")
-    return "成像后端 " + active.upper() + (f"（{extra}）" if extra else "")
+    label = "FFT 成像后端 " if c.get("em_on") else "成像后端 "
+    return label + active.upper() + (f"（{extra}）" if extra else "")
 
 
 def _precision_text(c, code):
@@ -121,14 +122,52 @@ def _precision_text(c, code):
     goal = "成像质量 ETC" if c.get("image_etc_on") else "几何 NCE"
     if code == "0":
         goal += "（对照）"
+    if c.get("em_on"):
+        method = precision.RCWA_METHODS[c.get("rcwa_method", "full")]
+        goal += f" · {method} RCWA"
     return f"{mode} · {backend} · {goal}"
+
+
+def _rcwa_details(c):
+    """只查询采样与分区几何，显示设置时不启动电磁求解或探测 GPU。"""
+    settings = scan.rcwa_settings(c)
+    local = settings["rcwa_method"] != "full"
+    adaptive = settings["rcwa_adaptive"]
+    lines = [
+        f"相对容差 {settings['rcwa_tol']:g}" + ("" if adaptive else "（手动定阶，未启用）"),
+        f"分区边长上限 {settings['rcwa_tile_nm']:g} nm（含重叠） · 每侧重叠 {settings['rcwa_overlap']*100:g}%"
+        + ("" if local else "（全域未启用）"),
+        f"混合严格块比例 {settings['rcwa_fraction']*100:g}%"
+        + ("" if settings["rcwa_method"] == "hybrid" else "（未启用）"),
+        f"FFT、RCWA 矩阵乘与线性方程设置 {str(c.get('compute_backend', 'cpu')).upper()} · 特征分解 CPU",
+    ]
+    try:
+        if local:
+            from litho.imaging.rcwa_tiles import tile_geometry
+            n = c.get("n", 256)
+            side, overlap, count = tile_geometry(c, n)
+            lines.append(f"实际分区 {count}×{count} 块 · 每块 {side}×{side} 像素"
+                         f"（边长 {side*c.get('size', 256.)/n:g} nm） · 每侧重叠 {overlap} 像素")
+        need = precision.required_order(c)
+        coverage = "局部" if local else "全域"
+        lines.append(f"{coverage}通光所需阶数 ±{need}" +
+                     ("（当前阶数不足）" if need > settings["rcwa_order"] else ""))
+    except (ImportError, ValueError, ArithmeticError) as exc:
+        lines.append(f"无法估算通光阶数（{exc}）")
+    return lines
 
 
 def _etc_summary(report):
     focus = report.get("target_focus_nm")
     if focus is None or not np.isfinite(focus):
-        return "查表无有效焦面，保留几何方案" if report.get("note") else "未取得有效目标离焦"
-    return f"目标离焦 {_value(focus)} nm · 采用成像解 {report.get('changed_fields', '—')} 场"
+        text = "查表无有效焦面，保留几何方案" if report.get("note") else "未取得有效目标离焦"
+    else:
+        text = f"目标离焦 {_value(focus)} nm · 采用成像解 {report.get('changed_fields', '—')} 场"
+    if report.get("sraf_unsafe"):
+        text += f" · SRAF 超限排除 {report['sraf_unsafe']} 个焦面"
+    if report.get("sraf_rejected_fields"):
+        text += f" · SRAF 拦截 {report['sraf_rejected_fields']} 场候选解"
+    return text
 
 
 def _etc_result(report):
@@ -138,11 +177,13 @@ def _etc_result(report):
         return _value(v) if v is not None else "—"
 
     before, after = report.get("baseline") or {}, report.get("optimized") or {}
+    direction = {"H": "H", "V": "V", "all": "全部"}.get(report.get("direction"))
 
     def pair(key):
         return f"{fmt(before, key)} → {fmt(after, key)}"
 
-    return (f"成像质量 ETC · 目标 CD {fmt(report, 'target_cd_nm')} nm · 目标离焦 "
+    return ("成像质量 ETC" + (f" · 计量方向 {direction}" if direction else "")
+            + f" · 目标 CD {fmt(report, 'target_cd_nm')} nm · 目标离焦 "
             f"{fmt(report, 'target_focus_nm')} nm · 采用成像解 {report.get('changed_fields', '—')} 场\n"
             f"17×65 规划（基线 → 最终） · 查表估计损失 {pair('loss')}\n"
             f"几何 NCEz RMS {pair('nce_rms_nm')} nm · 等效离焦 RMS {pair('focus_rms_nm')} nm"
@@ -156,6 +197,10 @@ def _precision_report(c, code, spec, result=None, backend=""):
     description = precision.describe(display)
     source = _matrix_origin(c, spec) if code in ("2", "3", "4") else "未启用物镜补偿"
     lines = [_precision_text(c, code), description, f"物镜矩阵 · {source}"]
+    if c.get("em_on"):
+        if not c.get("image_etc_on"):
+            lines.append("几何规划不求解 RCWA，以下设置用于晶圆曝光。")
+        lines.extend(_rcwa_details(c))
     if backend:
         lines.append(backend)
     if c.get("image_etc_on"):
@@ -166,11 +211,13 @@ def _precision_report(c, code, spec, result=None, backend=""):
         lines.append("对照方案不施加补偿。")
     elif not c.get("image_etc_on"):
         lines.append("几何规划 · 双台拟合面形，方案③至⑤另计光学离焦和五镜修正。")
-    lines.append("NCEz 始终报告几何残差，等效离焦含设定离焦、扫描倾斜和 Z4，均未扣除成像目标。")
+    lines.append(f"{_FOCUS} NCEz 为几何残差，二者均未扣除成像目标。")
     if result is not None:
         report = result.get("image_etc")
         if report:
             lines.append(_etc_result(report))
+            if report.get("rcwa_report"):
+                lines.append("ETC 查表 · " + report["rcwa_report"])
         elif c.get("image_etc_on"):
             lines.append("未返回成像 ETC 统计。")
     return "\n".join(lines)
@@ -189,7 +236,8 @@ _ETC = ("曝光轨迹补偿（ETC）\n方案②至⑤根据晶圆面形拟合双
         "方案③至⑤还计算五镜指令，方案⑤另含变形镜指令。")
 _NCE = ("Z 向不可补偿误差（NCEz）\n本软件按几何残差计算，晶圆向上为正。\n"
         "NCEz = 晶圆高度 − 基准高度 − 合成台面高度。")
-_FOCUS = "等效离焦（Effective Defocus）计入设定离焦、扫描倾斜和波前离焦项 Z4。"
+_FOCUS = ("等效离焦（Effective Defocus）为 f + 4√3 Z4/NA²。"
+          "f 为设定离焦、扫描倾斜与 NCEz 之和，朝物镜为正。")
 _MA = "MA（Moving Average）为单点过缝期间的光强加权均值。"
 _MSD = "MSD（Moving Standard Deviation）为单点过缝期间的光强加权标准差。"
 _NCE_STATS = f"{_NCE}\n{_MA}\n{_MSD}"

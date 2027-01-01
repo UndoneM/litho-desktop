@@ -1,4 +1,4 @@
-"""V2.0 opt-in physics presets. Explicit switches are the source of truth.
+"""V2.1 opt-in physics presets. Explicit switches are the source of truth.
 
 The mode is the last preset chosen, not an instruction to overwrite edits at run
 time. Missing switches reproduce the previous desktop engine and CPU numerics.
@@ -9,11 +9,15 @@ from math import isfinite
 import numpy as np
 
 LABELS = {"fast": "快速", "engineering": "工程", "high": "高精度"}
+MAX_ORDER = 20
+RCWA_METHODS = {"full": "全域", "tiles": "重叠分区近似", "hybrid": "混合近似"}
 
 
 def defaults():
     return dict(precision_mode="engineering", compute_backend="cpu",
                 em_on=False, rcwa_order=3, absorber_n=.95, absorber_k=.03,
+                rcwa_method="full", rcwa_adaptive=False, rcwa_tol=.01,
+                rcwa_tile_nm=96., rcwa_overlap=.2, rcwa_fraction=.3,
                 trace_on=False, dynamic_jacobian=False, mirror_pose=[0.] * 30,
                 jones_on=False, tmm_on=False, tuned_coatings=True, ml_pairs=40, image_etc_on=False,
                 image_etc_span=60., image_etc_steps=9, image_cd_weight=1.,
@@ -67,19 +71,32 @@ def required_orders(c, beams):
     return np.floor(np.max(np.abs(centers) + half, axis=1)).astype(int)
 
 
+def solver_orders(c, beams):
+    """分区法在物理尺寸按像素对齐的局部周期上做模态截断。"""
+    if c.get("rcwa_method", "full") != "full":
+        from litho.imaging.rcwa_tiles import tile_geometry
+        n = c.get("n", 256)
+        side, _, _ = tile_geometry(c, n)
+        c = dict(c, size=c.get("size", 256.) * side / n)
+    return required_orders(c, beams)
+
+
 def required_order(c):
     from litho.imaging.source import samples
-    return int(required_orders(c, samples(c)).max())
+    return int(solver_orders(c, samples(c)).max())
 
 
 def check_coverage(c, beams):
-    required = int(required_orders(c, beams).max())
+    required = int(solver_orders(c, beams).max())
     limit = c.get("rcwa_order", 3)
     if required > limit:
+        local = c.get("rcwa_method", "full") != "full"
         raise ValueError(
-            f"此窗口的通光级次至少需要 ±{required}，当前 RCWA 只保留 ±{limit}。"
-            + ("请增大截断阶数，或" if required <= 7 else "已超出 ±7 上限，请")
-            + "在 CAD 中选取更小的周期单元。也可切换至工程模式或载入「小窗口算例」。"
+            ("局部周期" if local else "此窗口") +
+            f"的通光级次至少需要 ±{required}，当前 RCWA 只保留 ±{limit}。"
+            + ("请增大截断阶数，或" if required <= MAX_ORDER else f"已超出 ±{MAX_ORDER} 上限，请")
+            + ("减小分区边长。" if local else "选取实际重复周期，或切换到重叠分区近似。")
+            + "也可切换至工程模式或载入「小窗口算例」。"
             "增加像素数不会改变所需阶数。")
     return required
 
@@ -96,7 +113,23 @@ def _table(data, tail, name):
     return a
 
 
+def validate_rcwa(c):
+    method = c.get("rcwa_method", "full")
+    if not isinstance(method, str) or method not in RCWA_METHODS:
+        raise ValueError("未知的 RCWA 求解方式。")
+    if type(c.get("rcwa_adaptive", False)) is not bool:
+        raise ValueError("rcwa_adaptive 须为布尔值。")
+    h = c.get("rcwa_order", 3)
+    if isinstance(h, bool) or not isinstance(h, (int, np.integer)) or not 1 <= h <= MAX_ORDER:
+        raise ValueError(f"rcwa_order 须为 1 至 {MAX_ORDER} 的整数。")
+    for key, lo, hi in (("rcwa_tol", 1e-6, .2), ("rcwa_tile_nm", 8., 32768.),
+                        ("rcwa_overlap", .05, .4), ("rcwa_fraction", .01, 1.)):
+        if key in c and (type(c[key]) not in (float, int) or not lo <= c[key] <= hi):
+            raise ValueError(f"{key} 必须在 {lo:g} 与 {hi:g} 之间。")
+
+
 def validate(c):
+    validate_rcwa(c)
     if c.get("precision_mode", "engineering") not in LABELS:
         raise ValueError("未知的计算精度配置。")
     if c.get("compute_backend", "cpu") not in ("auto", "cpu", "gpu"):
@@ -104,7 +137,7 @@ def validate(c):
     for k in ("trace_on", "dynamic_jacobian", "em_on", "jones_on", "tmm_on", "tuned_coatings", "image_etc_on"):
         if k in c and type(c[k]) is not bool:
             raise ValueError(f"{k} 须为布尔值。")
-    for key, lo, hi in (("rcwa_order", 1, 7), ("ml_pairs", 0, 500),
+    for key, lo, hi in (("ml_pairs", 0, 500),
                         ("image_etc_steps", 3, 41), ("opt_verify_top_k", 0, 100000)):
         if key in c and (type(c[key]) is not int or not lo <= c[key] <= hi):
             raise ValueError(f"{key} 须为 {lo} 至 {hi} 的整数。")
@@ -147,8 +180,14 @@ def describe(c):
         parts.append("导入 Jones 瞳")
     elif c.get("tmm_on"):
         parts.append("六镜膜系近似")
-    parts.append(f"RCWA ±{c.get('rcwa_order', 3)}" if c.get("em_on") else
-                 "几何阴影" if c.get("mask3d_on", True) else "薄掩模")
+    if c.get("em_on"):
+        method = RCWA_METHODS[c.get("rcwa_method", "full")]
+        order = f"±{c.get('rcwa_order', 3)}"
+        if c.get("rcwa_adaptive"):
+            order = f"自适应上限 {order} / 容差 {c.get('rcwa_tol', .01):.3g}"
+        parts.append(f"{method} RCWA {order}")
+    else:
+        parts.append("几何阴影" if c.get("mask3d_on", True) else "薄掩模")
     if c.get("trace_on"):
         parts.append("六镜追迹")
     if c.get("dynamic_jacobian"):

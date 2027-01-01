@@ -11,6 +11,7 @@ from copy import deepcopy
 import re
 
 import numpy as np
+from litho.core import precision
 from litho.imaging.slit_profile import column_weights, parse_weights, validate_map
 
 
@@ -538,6 +539,11 @@ def _dynamic_z4(etc, commands, column, u):
     return out
 
 
+def rcwa_settings(c):
+    """规划、曝光和配置报告共用求解参数，旧工程按统一默认值比较。"""
+    return {k: c.get(k, v) for k, v in precision.defaults().items() if k.startswith("rcwa_")}
+
+
 def _signature(c,p):
     # 几何规划只依赖扫描和追迹输入。成像规划还依赖版图、源、掩模、剂量与胶等。
     keys = ("mag na focus scan_tilt aberration_on coeff field_coeff arc_delta scan_count "
@@ -549,9 +555,11 @@ def _signature(c,p):
                  "dose target polarization source source_points source_count outer inner pole radius "
                  "mask3d_on mask_height angle mask_axis jitter_on jitter apo_on apo_edge pupil_on "
                  "pupil_map flare_on flare flare_sigma oob_on oob resist_on blur threshold contrast "
-                 "stochastic_on absorption seed compute_backend em_on rcwa_order absorber_n absorber_k "
+                 "stochastic_on absorption seed compute_backend em_on absorber_n absorber_k "
                  "jones_on jones_map source_jones tmm_on tuned_coatings ml_pairs ml_layers ml_substrate").split()
     inputs = {k:c.get(k) for k in keys}
+    if c.get("image_etc_on") and c.get("em_on"):
+        inputs.update(rcwa_settings(c))
     def freeze(value):
         if isinstance(value,dict):return {k:freeze(v) for k,v in value.items()}
         if isinstance(value,np.ndarray):return freeze(value.tolist())
@@ -589,11 +597,6 @@ def _stats(values, weights):
     if weights.ndim == 2:
         msd[np.count_nonzero(weights, axis=1) <= 1] = np.nan
     return anchor+mean,msd
-
-
-def _uncorrected_z4(c,pos,x_axis,cancel=None):
-    from litho.scanning.etc_optics import _wave
-    return _wave(c,x_axis,pos,cancel=cancel)[...,3]
 
 
 @dataclass
@@ -657,37 +660,36 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         deviation[valid] = rel(x[valid],y[valid])
     na = float(c.get("na",.33))
     if not 0<na<=1:raise ValueError("NA 须大于零且不超过 1")
-    factor = 4*np.sqrt(3)/na**2
+    from litho.scanning import etc_optics
+    factor = etc_optics.z4_focus_scale(na)
     etc = None
     image_on = c.get("image_etc_on", False)
     if int(scheme)>=2:
-        import litho.scanning.etc_optics as etc_optics
         from litho.scanning.objective_matrix import describe
         spec = p.get("objective_matrix")
         source = "追迹动态 Jacobian" if spec is None and c.get("dynamic_jacobian") else describe(spec)
-        report(.29, title+" · "+source+" · 计算五镜静态修正")
-        # 静态五镜始终拟合原始 13 列，不能从 17 列反插值。
+        action = "复用静态指令，计算曝光列响应" if reuse else "计算五镜静态修正"
+        report(.29, f"{title} · {source} · {action}")
+        # 静态五镜始终拟合原始 13 列。签名匹配时复用该指令，按曝光列重算响应。
         static_weights = weights
         if mapped:
             static_weights = weights_by_x if reuse else column_weights(p, _axes("exposure")[0])
-        etc = etc_optics.prepare(c,p,ax,pos,static_weights,cancel=cancel)
+        static = planned["etc"].static if reuse else None
+        etc = etc_optics.prepare(c,p,ax,pos,static_weights,cancel=cancel,static=static)
         wave = etc.wave
-        z4 = wave[...,3]
-    elif image_on and not reuse:
-        from litho.scanning.etc_optics import _wave
-        wave = _wave(c,ax,pos,cancel=cancel)
-        z4 = wave[...,3]
     else:
-        z4 = _uncorrected_z4(c,pos,ax,cancel)
+        wave = etc_optics._wave(c,ax,pos,cancel=cancel)
     setting = float(c.get("focus",0))
-    correction = setting + pos*float(c.get("scan_tilt",0)) - factor*z4
+    # 正离焦朝物镜。Z4 只改变光学离焦，不改变双台指令到几何 NCEz 的换算。
+    slit_shift = pos*float(c.get("scan_tilt",0)) + factor*wave[...,3]
+    correction = setting + slit_shift
     if not np.isfinite(correction).all():raise ValueError("曝光离焦或 Z4 非有限")
     objective = None
     start = .30
     if image_on and not reuse:
         from litho.scanning.image_etc import Objective
         center = len(ax)//2
-        offset = weights @ (correction[center]-setting)
+        offset = weights @ slit_shift[center]
         objective = Objective(c,wave[center],offset,weights,
                               lambda v,msg:report(.30+.20*v,msg),cancel)
         start = .50
@@ -729,7 +731,7 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
                 if not reuse:
                     error = effective if goal is None else effective-goal
                     cmd = _dispatch(etc,error,column,u,path,point_weights,cancel)
-                effective -= factor*_dynamic_z4(etc,cmd,column,u)
+                effective += factor*_dynamic_z4(etc,cmd,column,u)
             return _Solution(curve,path,cmd,geom,effective,f.limited)
 
         solution = solve()
@@ -774,6 +776,10 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
                     f"{before['loss']:.5g} → {after['loss']:.5g}，几何 NCE RMS "
                     f"{before['nce_rms_nm']:.5g} → {after['nce_rms_nm']:.5g} nm"
                     if info["valid"].any() else " · "+info["note"])
+        if "sraf_peak" in info and info["valid"].any():
+            summary += " · " + info["note"]
+        if info.get("rcwa_report"):
+            summary += " · " + info["rcwa_report"]
     _log.info("%s",summary)
     report(1.,summary)
     return result

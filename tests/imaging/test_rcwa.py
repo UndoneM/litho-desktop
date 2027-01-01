@@ -1,5 +1,6 @@
 """周期吸收层独立回归。python -m unittest -v tests.imaging.test_rcwa"""
 import unittest
+from unittest.mock import Mock, patch
 
 import numpy as np
 from numpy.testing import assert_allclose
@@ -130,6 +131,80 @@ class RCWA(unittest.TestCase):
         self.assertLess(change[1], change[0])
         self.assertLess(change[1], .03)
 
+    def test_stripes_against_dense_2d(self):
+        # 显式保留所有二维级次，含倏逝级。斜入射时沿条纹的波矢非零。
+        h = 4
+        c = self.c | dict(rcwa_order=h, size=12., angle=17.)
+        x, y, step, depth = rcwa._geometry(c, *self.source)
+        my, mx = np.mgrid[-h:h+1, -h:h+1].reshape(2, -1)
+        stripes = np.tile([0, 1, 0, 0, 1, 1, 1, 0, 1, 0, 1], (7, 1))
+        for axis, mask in enumerate((stripes, stripes.T)):
+            with self.subTest(axis=axis):
+                eps = rcwa._convolution(mask, .95+.03j, mx, my)
+                with rcwa._single_thread():
+                    dense = rcwa._pattern(c, eps, x+step*mx, y+step*my, depth, None)
+                j = rcwa.solve(c, mask, *self.source)
+                self.assertEqual(j.shape, (9, 9, 2, 2))
+                assert_allclose(j, dense.reshape(j.shape), atol=2e-11, rtol=0)
+                self.assertEqual(np.count_nonzero(np.delete(j, h, axis=axis)), 0)
+                self.assertGreater(abs(j[..., 0, 1]).max(), 1e-5)
+                self.assertGreater(abs(j[..., 1, 0]).max(), 1e-5)
+
+    def test_order_20_stripes_and_broken_symmetry(self):
+        stripes = np.tile([1, 0, 0, 1, 0, 1, 1], (5, 1))
+        c = self.c | dict(rcwa_order=20)
+        run = rcwa.run_backend
+
+        def reduced(config, dim, operation):
+            # 在实际求解前断言，回归时避免误跑耗时的 20 阶二维特征分解。
+            self.assertIs(config, c)
+            self.assertEqual(dim, 82)
+            return run(config, dim, operation)
+
+        for axis, mask in enumerate((stripes, stripes.T)):
+            with self.subTest(axis=axis), patch.object(rcwa, "run_backend", reduced):
+                j = rcwa.solve(c, mask, *self.source)
+                self.assertEqual(j.shape, (41, 41, 2, 2))
+                self.assertEqual(j.dtype, np.complex128)
+                self.assertTrue(np.isfinite(j).all())
+                line = np.take(j, 20, axis=axis)
+                self.assertGreater(abs(line[[0, -1]]).max(), 1e-8)
+
+        # 一个像素破坏平移对称，回到完整的二维问题。8 阶在旧上限之外。
+        stripes[2, 1] = 1
+        with patch.object(rcwa, "run_backend", wraps=run) as backend:
+            j = rcwa.solve(self.c | dict(rcwa_order=8), stripes, *self.source)
+        backend.assert_called_once()
+        self.assertEqual(backend.call_args.args[1], 2*17**2)
+        self.assertGreater(abs(j[9, 9]).max(), 1e-6)
+
+    def test_backend_operators_and_retry(self):
+        # eig 允许覆盖输入，后端重试必须能从原始卷积重新求解。
+        c = self.c | dict(rcwa_order=2)
+        spy = rcwa.run_backend(c, 50, lambda alg: Mock(wraps=alg))
+
+        def retry(config, dim, operation):
+            first = operation(spy)
+            self.assertEqual([call.args[0].shape for call in spy.solve.call_args_list],
+                             [(25, 25), (50, 50), (50, 50)])
+            spy.eig.assert_called_once()
+            self.assertEqual(spy.eig.call_args.args[0].shape, (50, 50))
+            self.assertEqual(sum(call.args[1].shape == (50, 50)
+                                 for call in spy.gemm.call_args_list), 3)
+            second = operation(spy)
+            assert_allclose(first, second, atol=2e-12, rtol=0)
+            return second
+
+        with patch.object(rcwa, "run_backend", retry):
+            rcwa.solve(c, self.mask, *self.source)
+
+    def test_cancel_before_eig(self):
+        spy = rcwa.run_backend(self.c, 98, lambda alg: Mock(wraps=alg))
+        with patch.object(rcwa, "run_backend", lambda c, dim, op: op(spy)):
+            with self.assertRaises(InterruptedError):
+                rcwa.solve(self.c, self.mask, *self.source, cancel=lambda: spy.gemm.called)
+        spy.eig.assert_not_called()
+
     def test_cancel_and_restore_threads(self):
         ctl = rcwa._BLAS
         before = ctl[0]() if ctl else None
@@ -149,7 +224,7 @@ class RCWA(unittest.TestCase):
         for mask in ([], [1], [[]], [[.5]], [[np.nan]], [[1j]], [[2]]):
             with self.assertRaises(ValueError):
                 rcwa.solve(self.c, mask, *self.source)
-        for change in ([dict(rcwa_order=h) for h in (0, 8, 1.5, True)] +
+        for change in ([dict(rcwa_order=h) for h in (0, 21, 1.5, True)] +
                        [dict(mask_axis="z"), dict(absorber_k=-.1), dict(absorber_n=0),
                         dict(mask_height=-1), dict(angle=90), dict(mag=0), dict(size=np.nan)]):
             with self.assertRaises(ValueError):

@@ -67,10 +67,11 @@ Z = etc.wave[j,s,:] + etc.sensitivity[j,s,:,:] @ q(t)
 令 `s` 为缝内样本，`Z2、Z3、Z4` 为该位置和时刻的晶圆侧波前系数（数组下标 1、2、3，单位 nm），包含所选方案的静态和动态修正。下式中 `E` 表示按归一化曝光权重求均值，`std` 表示加权标准差，`R` 对二维位移先去均值再取均方根。所有诊断量均使用未量化的正权样本。
 
 ```text
-D[s] = NCEz[s] + c["focus"] + pos[s] × c["scan_tilt"]
-D_eff[s] = D[s] − 4√3 × Z4[s] / NA²
-focus = E(D)                  blur = std(D)
-effective_focus = E(D_eff)    effective_blur = std(D_eff)
+f[s] = NCEz[s] + c["focus"] + pos[s] × c["scan_tilt"]
+ΔZ[s] = −f[s]
+f_eff[s] = f[s] + 4√3 × Z4[s] / NA²
+focus = E(f)                  blur = std(f)
+effective_focus = E(f_eff)    effective_blur = std(f_eff)
 
 U[s] = pos[s] × (drift_x, drift_y)
 U_eff[s] = U[s] + (2 / NA) × (Z2[s], Z3[s])
@@ -78,9 +79,13 @@ R(V) = √E(‖V − E(V)‖²)
 motion = R(U)                 effective_motion = R(U_eff)
 ```
 
-正 Z4 会降低等效离焦。若 Z4 在缝内恒定，它只改变均值，`effective_blur` 与 `blur` 相同。恒定的 Z2/Z3 只产生整体平移，`effective_motion` 与 `motion` 相同。波前随样本变化时，等效波动可能增大，也可能因补偿而减小。应先逐样本合并再统计，不能将各项标准差直接相加。
+离焦 f 以晶圆靠近物镜为正，ΔZ 沿出射光传播方向为正。配置项 `c["focus"]` 是设定离焦，局部结果 `focuses` 保存逐样本的 f，返回的 `focus` 是其加权均值。
 
-**等效量用于诊断。** 光学传播已经使用逐样本离焦、设定漂移和完整有效波前。再次扣除 Z4 或叠加 Z2/Z3 位移会重复计算。等效波动不能直接解释为图像线宽变化、边缘误差或实际点扩散函数宽度。
+正 Z4 会增大等效离焦。若 Z4 在缝内恒定，它只改变均值，`effective_blur` 与 `blur` 相同。恒定的 Z2/Z3 只产生整体平移，`effective_motion` 与 `motion` 相同。波前随样本变化时，等效波动可能增大，也可能因补偿而减小。应先逐样本合并再统计，不能将各项标准差直接相加。
+
+**符号自检**　令 NA = 0.33、NCEz = +20 nm、设定离焦 +10 nm、扫描倾斜为零。样本离焦为 +30 nm，对应 ΔZ = −30 nm。若所有样本的 Z4 分别取恒定的 +0.2、0、−0.2 nm，三次 `effective_focus` 应依次约为 +42.72、+30.00、+17.28 nm。
+
+**传播与诊断分开计算。** 令 k = 2π/λ，q = √(1 − NA²ρ²)。每个样本的离焦与波前相位为 `φ = k f(1 − q) + kW`，其中 f 取实际传播离焦（地图可量化 NCEz），W 已含 Z4。用 `f_eff` 替代 f 同时保留完整波前会重复计入 Z4。同理，无需在外加漂移中再叠加 Z2/Z3 位移。等效波动不能直接解释为图像线宽变化、边缘误差或实际点扩散函数宽度。
 
 - 曝光结果的 `pos, weights` 决定时间积分。顶层 `scan_on, scan_count` 不再生成第二套积分点。`field_coeff` 与可选 `arc_delta` 沿缝内 Y 按等宽小区中心线性插值，端部取最近端值。`arc_delta` 输入维度仍为 `(scan_count,13,64)`。
 - 方案 0、1 使用公共波前和场差。方案 2～4 的 `etc.wave` 已含静态五镜修正。方案 3、4 再按各点的绝对曝光时刻在本场轨迹节点间线性插值 46 项指令，并通过对应列和样本的灵敏度叠加动态波前。反扫保持缝内空间顺序。关闭输入像差不会自动关闭动态补偿。

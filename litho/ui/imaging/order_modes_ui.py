@@ -1,12 +1,15 @@
 """理想光栅、二维 FFT 分格及逐源 RCWA 快照查看器。"""
 import csv
 import math
+from io import StringIO
+from itertools import chain, islice
 from threading import Event
 
 import numpy as np
 from PySide6 import QtCore as C, QtGui as G, QtWidgets as Q
 from PySide6.QtCore import Qt
 
+from litho.core import precision
 import litho.imaging.exact_orders as exact_orders
 import litho.imaging.grid_orders as grid_orders
 import litho.imaging.order_axes as order_axes
@@ -214,45 +217,145 @@ class _Panel(Q.QWidget):
             Q.QMessageBox.warning(self, "保存失败", str(exc))
 
 
+class _RcwaOrders:
+    """按全域 [my, mx] 保存数值数组，仅在查看或导出时生成对应行。"""
+
+    def __init__(self, info, u, v):
+        self.info = info
+        self.h = len(u)//2
+        self.u, self.v = u, v
+        shape = (len(v), len(u))
+        self.propagating = np.empty(shape, bool)
+        self.inside = np.empty(shape, bool)
+        self.reflected = np.zeros((*shape, 2))
+        self.out = np.zeros(shape)
+
+    def __len__(self):
+        return self.out.size
+
+    def __getitem__(self, row):
+        if row < 0:
+            row += len(self)
+        if not 0 <= row < len(self):
+            raise IndexError(row)
+        j, i = divmod(row, len(self.u))
+        x, y = self.reflected[j, i]
+        return (i-self.h, j-self.h, self.u[i], self.v[j], self.propagating[j, i],
+                self.inside[j, i], x, y, x+y, self.out[j, i])
+
+
 def _rcwa_orders(data, index, cancel):
     """功率以该源入射为 1，在物镜前后分别计量，不做清场归一。"""
-    from litho.core import precision
-    from litho.imaging import jones, rcwa
+    from litho.imaging import em_response, jones, rcwa
 
     c, mask = data.rcwa_input
     op = data.op
-    h = c.get("rcwa_order", 3)
-    if isinstance(h, bool) or not isinstance(h, (int, np.integer)) or not 1 <= h <= 7:
-        raise ValueError("RCWA 阶数须为 1 至 7 的整数。")
+    precision.validate_rcwa(c)
     precision.check_coverage(c, op.beams)
     states = c.get("source_jones") if c.get("jones_on", True) else None
     if states is not None and len(states) not in (0, len(op.beams)):
         raise ValueError(f"逐源偏振须与 {len(op.beams)} 个正权光源一一对应。")
     sx, sy, _ = op.beams[index]
-    matrix = rcwa.solve(c, mask, sx, sy, cancel=cancel)
+    matrix, info = em_response.solve_mask(c, mask, sx, sy, cancel=cancel)
     if cancel():
         raise InterruptedError
-    my, mx = np.indices(matrix.shape[:2]).reshape(2, -1) - h
-    u, v = sx + mx/op.F, sy + my/op.F
-    inside = u*u + v*v <= 1 + 3e-12
-    # 掩模侧的传播条件含主光线倾角和倍率，区别于像方圆瞳裁剪。
+    # 局部截断阶数和自适应上限都不能用于定位合成谱的零级。
+    h = matrix.shape[0]//2
+    side = 2*h+1
+    if matrix.shape != (side, side, 2, 2):
+        raise ValueError("RCWA 返回的 Jones 谱须为奇数边长的方阵，每级为 2×2。")
+    m = np.arange(-h, h+1)
+    u, v = sx + m/op.F, sy + m/op.F
+    result = _RcwaOrders(info, u, v)
     x0, y0, step, _ = rcwa._geometry(c, sx, sy)
-    propagating = np.hypot(x0 + step*mx, y0 + step*my) < 1
-    matrix = matrix.reshape(-1, 2, 2)
-    # 复振幅先相干叠加，每个独立入射态再分别计强度。
-    reflected = np.zeros((mx.size, 2))
-    field = matrix[propagating] @ jones._incident(c, index)
-    reflected[propagating] = (abs(field)**2).sum(axis=-1)
-    px, py = reflected.T
-    accepted = inside & propagating
-    x, y = u[accepted], v[accepted]
-    z = np.sqrt(np.maximum(0., 1 - op.na**2*(x*x+y*y)))
-    field = jones.vectors(c, op.na*x, op.na*y, z, index, matrix[accepted])
-    out = np.zeros(mx.size)
-    out[accepted] = (abs(field)**2).sum(axis=0) * op._amp(x, y)**2
-    if not np.isfinite(out).all() or not np.isfinite(reflected).all():
-        raise ValueError("偏振功率非有限，请检查掩模、光源与瞳参数")
-    return list(zip(mx, my, u, v, propagating, inside, px, py, px+py, out))
+    incident = jones._incident(c, index)
+    # 分批计算，限制大合成谱的临时场内存，切换光源后可在批次之间取消。
+    batch = max(1, 16384//side)
+    for start in range(0, side, batch):
+        if cancel():
+            raise InterruptedError
+        sl = slice(start, start+batch)
+        inside = u**2 + v[sl, None]**2 <= 1 + 3e-12
+        propagating = np.hypot(x0 + step*m, y0 + step*m[sl, None]) < 1
+        result.inside[sl] = inside
+        result.propagating[sl] = propagating
+        # 同一入射态先相干叠加，再将独立态的强度相加。
+        field = matrix[sl][propagating] @ incident
+        result.reflected[sl][propagating] = (abs(field)**2).sum(axis=-1)
+        row, col = np.nonzero(inside & propagating)
+        if row.size:
+            row += start
+            x, y = u[col], v[row]
+            z = np.sqrt(np.maximum(0., 1 - op.na**2*(x*x+y*y)))
+            field = jones.vectors(c, op.na*x, op.na*y, z, index, matrix[row, col])
+            result.out[row, col] = (abs(field)**2).sum(axis=0) * op._amp(x, y)**2
+        if not np.isfinite(result.out[sl]).all() or not np.isfinite(result.reflected[sl]).all():
+            raise ValueError("偏振功率非有限，请检查掩模、光源与瞳参数")
+    result.total = result.reflected.sum()
+    result.exit = result.out.sum()
+    return result
+
+
+class _RcwaModel(C.QAbstractTableModel):
+    headers = ("mx", "my", "瞳 u", "瞳 v", "判读", "反射 X", "反射 Y", "反射合计", "出瞳")
+    result = None
+
+    def show_result(self, result):
+        self.beginResetModel()
+        self.result = result
+        self.endResetModel()
+
+    def rowCount(self, parent=C.QModelIndex()):
+        return 0 if parent.isValid() or self.result is None else len(self.result)
+
+    def columnCount(self, parent=C.QModelIndex()):
+        return 0 if parent.isValid() else len(self.headers)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):
+        if role == Qt.DisplayRole and orientation == Qt.Horizontal:
+            return self.headers[section]
+
+    def data(self, index, role=Qt.DisplayRole):
+        if role == Qt.TextAlignmentRole:
+            return Qt.AlignCenter
+        if not index.isValid() or role not in (Qt.DisplayRole, Qt.ToolTipRole):
+            return None
+        row = self.result[index.row()]
+        col = index.column()
+        if col < 2:
+            return signed(row[col])
+        if col < 4:
+            return f"{row[col]:+.5g}"
+        if col == 4:
+            return ("瞳内" if row[5] else "瞳外") if row[4] else "非传播"
+        return percent(row[col+1])
+
+
+def _rcwa_summary(result):
+    info = result.info
+    method, order = info["method"], info["order"]
+    if method == "full":
+        scope = f"全域求解 ±{order} 阶 · 全域谱 ±{result.h} 级"
+    else:
+        local = f"局部求解 ±{order} 阶"
+        if not info["strict_tiles"]:
+            local = "仅用解析解"
+        elif info.get("min_order", order) < order:
+            local = f"局部求解 ±{info['min_order']} 至 ±{order} 阶"
+        scope = (f"{precision.RCWA_METHODS[method]} · {local}"
+                 f" · 严格块 {info['strict_tiles']}/{info['total_tiles']}"
+                 f" · 全域合成谱 ±{result.h} 级")
+    state = {True: "已收敛", False: "未收敛", None: "未判定收敛"}[info["converged"]]
+    if info.get("failed") and method != "full":
+        state += f" {info['failed']}/{info['strict_tiles']} 块"
+    if info.get("message"):
+        state += "（求解失败，保留最后有效阶）"
+    mode = "自适应" if info["adaptive"] else "手动"
+    error = ""
+    if info["error"] is not None:
+        label = "相对误差估计" if method == "full" else "局部最大相对误差估计"
+        error = f" · {label} {info['error']:.4g}"
+    return f"{scope} · {mode} · {state}{error} · 后端 {info['backend']}"
 
 
 class RcwaPanel(_Panel):
@@ -278,22 +381,46 @@ class RcwaPanel(_Panel):
         pupil = "六镜 TMM" if c.get("tmm_on") else "单位 Jones"
         if enabled("jones_map"):
             pupil = "实测 Jones"
+        limit = c.get("rcwa_order", 3)
+        setting = (f"自适应上限 ±{limit} 阶 · 容差 {c.get('rcwa_tol', .01)}"
+                   if c.get("rcwa_adaptive") else f"手动设置 ±{limit} 阶")
+        local = c.get("rcwa_method", "full") != "full"
         self.root.addWidget(note(
-            f"RCWA 实际求解 · X、Y 各 ±{c.get('rcwa_order', 3)} 级 · 晶圆侧周期 {data.op.size:g} nm"
+            f"RCWA {'局部' if local else '全域'}{setting} · 晶圆侧全域周期 {data.op.size:g} nm"
             f" · 入射 {pol} · 投影瞳 {pupil}", True))
         self.root.addWidget(self.status)
-        self.table = table()
+        self.saving = None
+        self.table = Q.QTableView()
+        self.model = _RcwaModel(self.table)
+        self.table.setModel(self.model)
+        self.table.setSelectionMode(Q.QAbstractItemView.SingleSelection)
+        self.table.setSelectionBehavior(Q.QAbstractItemView.SelectRows)
+        self.table.setAlternatingRowColors(True)
+        self.table.setHorizontalScrollMode(Q.QAbstractItemView.ScrollPerPixel)
         self.table.verticalHeader().hide()
-        self.table.setColumnCount(9)
-        self.table.setHorizontalHeaderLabels(
-            ["mx", "my", "瞳 u", "瞳 v", "判读", "反射 X", "反射 Y", "反射合计", "出瞳"])
+        self.table.verticalHeader().setSectionResizeMode(Q.QHeaderView.Fixed)
+        self.table.verticalHeader().setDefaultSectionSize(25)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(Q.QHeaderView.ResizeToContents)
-        header.setStretchLastSection(True)
+        header.setSectionResizeMode(Q.QHeaderView.Stretch)
+        # 用代表值留出级次和判读列，窄窗口优先保留科学计数法的指数。
+        metrics = self.table.fontMetrics()
+        for col, sample in ((0, "+9999"), (1, "+9999"), (4, "非传播")):
+            header.setSectionResizeMode(col, Q.QHeaderView.Fixed)
+            header.resizeSection(col, metrics.horizontalAdvance(sample)+12)
         self.root.addWidget(self.table, 1)
+        if local:
+            meaning = "严格块按局部周期求解 RCWA。"
+            if c.get("rcwa_method") == "hybrid":
+                meaning += "其余块用均匀层近似。"
+            meaning += "局部增阶收敛不保证分区近似精度。"
+        else:
+            meaning = "全域按整个窗口的周期求解。"
+        meaning += ("误差按相邻阶通光复谱的相对变化估计。" if c.get("rcwa_adaptive")
+                    else "覆盖入瞳后仍需检查增阶收敛。")
         self.root.addWidget(note(
-            "原始二值版图按吸收层与膜系求解，覆盖入瞳后仍需检查增阶收敛。单源入射功率为 1，未乘源权重或做清场归一。"
-            "反射 X/Y 为掩模侧正交偏振功率。倏逝和掠射级不计功率。出瞳另计圆瞳、切趾、瞳振幅与投影偏振响应。"))
+            meaning + "mx、my 分别为全域谱的 X、Y 级次。单源入射功率为 1，未乘源权重或做清场归一。"
+            "反射 X/Y 为掩模侧正交偏振功率。"
+            "倏逝和掠射级不计功率。出瞳另计圆瞳、切趾、瞳振幅与投影偏振响应。"))
 
     def change(self, *_):
         index = self.beam.currentIndex()
@@ -301,7 +428,7 @@ class RcwaPanel(_Panel):
             return
         self.key = index
         self.result = None
-        self.table.setRowCount(0)
+        self.model.show_result(None)
         self.export.setEnabled(False)
         self.status.setText(f"正在计算光源 #{index+1} 的 RCWA 偏振功率，切换光源或页面可取消…")
         data = self.data
@@ -309,27 +436,75 @@ class RcwaPanel(_Panel):
 
     def display(self, result):
         self.result = result
-        self.table.setRowCount(len(result))
-        for row, (mx, my, u, v, propagating, inside, *powers) in enumerate(result):
-            state = ("瞳内" if inside else "瞳外") if propagating else "非传播"
-            values = (signed(mx), signed(my), f"{u:+.5g}", f"{v:+.5g}", state,
-                      *(percent(p) for p in powers))
-            for col, value in enumerate(values):
-                self.table.setItem(row, col, item(value, value))
-        self.table.doItemsLayout()
-        self.table.selectRow(len(result)//2)
-        self.table.scrollToItem(self.table.item(len(result)//2, 0), Q.QAbstractItemView.PositionAtCenter)
+        self.model.show_result(result)
+        center = len(result)//2
+        self.table.selectRow(center)
+        self.table.scrollTo(self.model.index(center, 0), Q.QAbstractItemView.PositionAtCenter)
         sx, sy, w = self.data.op.beams[self.key]
-        self.status.setText(f"光源 #{self.key+1} ({sx:+.5g}, {sy:+.5g}) · 权重 {w:.4%} · "
-                            f"截断范围内反射 {percent(sum(r[-2] for r in result))} · "
-                            f"出瞳 {percent(sum(r[-1] for r in result))}")
-        self.export.setEnabled(True)
+        self.status.setText(f"{_rcwa_summary(result)}\n"
+                            f"光源 #{self.key+1} ({sx:+.5g}, {sy:+.5g}) · 权重 {w:.4%} · "
+                            f"谱内反射 {percent(result.total)} · 出瞳 {percent(result.exit)}")
+        self.export.setEnabled(self.saving is None)
 
     def rows(self):
-        yield ("source", "sx", "sy", "weight", "mx", "my", "u", "v", "propagating",
-               "in_disk", "reflected_x", "reflected_y", "reflected_total", "exit")
-        for row in self.result:
-            yield (self.key+1, *self.data.op.beams[self.key], *row)
+        # 导出使用点击时的快照，切换光源不会混写。
+        result = self.result
+        source = (self.key+1, *self.data.op.beams[self.key])
+        keys = ("method", "order", "adaptive", "converged", "error", "backend",
+                "strict_tiles", "total_tiles", "min_order", "failed")
+        metadata = tuple(result.info.get(k) for k in keys)
+        header = ("source", "sx", "sy", "weight", "mx", "my", "u", "v", "propagating",
+                  "in_disk", "reflected_x", "reflected_y", "reflected_total", "exit",
+                  *keys, "spectrum_half_width")
+        return chain([header], ((*source, *row, *metadata, result.h) for row in result))
+
+    def save(self):
+        if self.result is None or self.saving is not None:
+            return
+        if len(self.result) <= 4096:
+            return super().save()
+        path, _ = Q.QFileDialog.getSaveFileName(self, "保存级次功率", self.filename, "CSV (*.csv)")
+        if not path:
+            return
+        rows = self.rows()
+        self.export.setEnabled(False)
+        self.export.setText("正在导出…")
+        self.saving = _Task(self, lambda stop: _write_orders(path, rows, stop), background=True)
+        self.saving.finished.connect(self._saved)
+        self.saving.finished.connect(self.saving.deleteLater)
+        self.saving.start()
+
+    def _saved(self):
+        task, self.saving = self.saving, None
+        if not self.closed:
+            self.export.setText("导出 CSV")
+            self.export.setEnabled(self.result is not None)
+            if task.error:
+                Q.QMessageBox.warning(self, "保存失败", task.error)
+
+    def shutdown(self):
+        if self.saving:
+            self.saving.cancel()
+        super().shutdown()
+
+
+def _write_orders(path, rows, cancel):
+    """大谱分批写出，取消时保留目标原文件。"""
+    output = C.QSaveFile(path)
+    if not output.open(C.QIODevice.WriteOnly):
+        raise OSError(output.errorString())
+    while not cancel():
+        batch = StringIO()
+        csv.writer(batch).writerows(islice(rows, 1024))
+        if not batch.tell():
+            if not output.commit():
+                raise OSError(output.errorString())
+            return
+        data = batch.getvalue().encode("utf-8" if output.pos() else "utf-8-sig")
+        if output.write(data) != len(data):
+            raise OSError(output.errorString())
+    output.cancelWriting()
+    raise InterruptedError
 
 
 class StrictPanel(_Panel):

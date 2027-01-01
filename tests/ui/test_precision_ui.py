@@ -10,11 +10,12 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtWidgets as Q
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
 
 from litho.core import config, precision
 from litho.ui import precision_ui as ui
+from litho.ui.model_bar import ModelBar
 
 
 class PrecisionUiTests(unittest.TestCase):
@@ -126,7 +127,8 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertEqual(dialog.required, precision.required_order(dialog.config()))
         self.assertIn("禁止计算", dialog.notice.text())
         order = dialog.controls["rcwa_order"]
-        self.assertEqual((order.minimum(), order.maximum()), (1, 7))
+        self.assertEqual((order.minimum(), order.maximum()), (1, precision.MAX_ORDER))
+        self.assertEqual(order.maximum(), 20)
         order.setValue(dialog.required)
         self.assertIn("已覆盖", dialog.notice.text())
         self.assertIn(f"每源 {(2 * dialog.required + 1)**2} 级", dialog.budget.text())
@@ -135,10 +137,175 @@ class PrecisionUiTests(unittest.TestCase):
         for k in (1, 100000, 0):
             limit.setValue(k)
             self.assertEqual(dialog.config()["opt_verify_top_k"], k)
-        large = self.editor(size=512., em_on=True)
-        self.assertIn("超上限 7", large.notice.text())
+        large = self.editor(size=1024., em_on=True)
+        self.assertIn("超上限 20", large.notice.text())
         large.controls["em_on"].click()
         self.assertTrue(large.notice.isHidden())
+
+    def test_rcwa_limits_and_legacy_round_trip(self):
+        old = dict(config.defaults(), em_on=True, rcwa_order=7, source="point")
+        for key in list(old):
+            if key.startswith("rcwa_") and key != "rcwa_order":
+                del old[key]
+        dialog = ui.Editor(None, old)
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(dialog.config(), {**precision.defaults(), **old})
+        controls = dialog.controls
+        self.assertEqual(controls["rcwa_method"].currentData(), "full")
+        self.assertFalse(controls["rcwa_adaptive"].isChecked())
+        for key, low, default, high in (("rcwa_tol", 1e-6, .01, .2),
+                                        ("rcwa_tile_nm", 8, 96, 32768),
+                                        ("rcwa_overlap", .05, .2, .4),
+                                        ("rcwa_fraction", .01, .3, 1)):
+            spin = controls[key]
+            self.assertFalse(spin.isEnabled())
+            self.assertEqual((spin.minimum(), spin.value(), spin.maximum()), (low, default, high))
+            for value in (low, high):
+                spin.setValue(value)
+                self.assertEqual(dialog.config()[key], value)
+        self.assertNotIn("rcwa_method", old)
+
+    def test_rcwa_decimal_steps_and_loaded_precision(self):
+        tol = .00001234567890123456
+        dialog = self.editor(rcwa_tol=tol, rcwa_method="hybrid", rcwa_fraction=.1, size=512.)
+        self.assertEqual(dialog.config()["rcwa_tol"], tol)
+        fraction = dialog.controls["rcwa_fraction"]
+        fraction.stepUp()
+        self.assertEqual(dialog.config()["rcwa_fraction"], .15)
+        self.assertIn("严格块 ≤ 15", dialog.budget.text())
+
+    def test_rcwa_adaptive_budget_and_risk(self):
+        dialog = self.editor(em_on=True, size=180., rcwa_order=4)
+        controls = dialog.controls
+        controls["rcwa_adaptive"].click()
+        self.assertTrue(controls["rcwa_tol"].isEnabled())
+        self.assertIn("上限", dialog.order_label.text())
+        self.assertIn("余量不足", dialog.notice.text())
+        self.assertIn("未收敛", dialog.convergence.text())
+        controls["rcwa_tol"].setValue(1e-6)
+        self.assertEqual(controls["rcwa_tol"].text(), "0.000001")
+        self.assertEqual(dialog.summary.text(), precision.describe(dialog.config()))
+        controls["rcwa_order"].setValue(6)
+        self.assertEqual(dialog.notice.objectName(), "info")
+        self.assertIn("3 次", dialog.budget.text())
+        controls["rcwa_order"].setValue(20)
+        self.assertEqual(dialog.notice.objectName(), "alert")
+        self.assertIn("高阶", dialog.notice.text())
+        self.assertIn("3362 × 3362", dialog.budget.text())
+        self.assertIn("172 MiB", dialog.budget.text())
+        self.assertIn("17 次", dialog.budget.text())
+        controls["rcwa_adaptive"].click()
+        self.assertIn("1 次", dialog.budget.text())
+        self.assertFalse(controls["rcwa_tol"].isEnabled())
+        self.assertEqual(dialog.config()["rcwa_tol"], 1e-6)
+
+    def test_rcwa_local_coverage_geometry_and_fraction(self):
+        from litho.imaging.rcwa_tiles import tile_geometry
+
+        dialog = self.editor(em_on=True, size=512., n=256, rcwa_order=3)
+        fields = dialog.controls
+        method = fields["rcwa_method"]
+        bar = ModelBar()
+        self.addCleanup(bar.deleteLater)
+        self.assertEqual(dialog.required, 12)
+        method.setCurrentIndex(method.findData("tiles"))
+        self.assertTrue(fields["rcwa_tile_nm"].isEnabled())
+        self.assertTrue(fields["rcwa_overlap"].isEnabled())
+        self.assertFalse(fields["rcwa_fraction"].isEnabled())
+        self.assertEqual(dialog.required, 2)
+        self.assertIn("已覆盖", dialog.notice.text())
+        self.assertIn("100 次", dialog.budget.text())
+        self.assertIn("跨块", dialog.method_note.text())
+        fields["rcwa_tile_nm"].setValue(181.5)
+        self.assertEqual(dialog.required, 4)
+        self.assertIn("禁止计算", dialog.notice.text())
+        bar.sync(dialog.config(), False)
+        self.assertIn("减小局部边长", bar.note.toolTip())
+        before = dialog.budget.text()
+        fields["rcwa_overlap"].setValue(.25)
+        self.assertNotEqual(dialog.budget.text(), before)
+        fields["rcwa_order"].setValue(4)
+        method.setCurrentIndex(method.findData("hybrid"))
+        self.assertTrue(fields["rcwa_fraction"].isEnabled())
+        fields["rcwa_fraction"].setValue(.31)
+        out = dialog.config()
+        side, margin, across = tile_geometry(out, out["n"])
+        self.assertEqual((side, margin, across), (90, 23, 6))
+        for text in ("局部 180 nm", "每侧重叠 23 px", "6 × 6 块", "严格块 ≤ 12", "12 次"):
+            self.assertIn(text, dialog.budget.text())
+        self.assertEqual(dialog.required, precision.required_order(out))
+        bar.sync(out, False)
+        self.assertIn("混合", bar.note.toolTip())
+        self.assertEqual(bar.note.objectName(), "modelState")
+        fields["rcwa_fraction"].setValue(1)
+        self.assertIn("36 次", dialog.budget.text())
+        fields["rcwa_adaptive"].click()
+        fields["rcwa_tol"].setValue(.000012345678)
+        for mode in ("fast", "engineering", "high"):
+            expected = precision.preset(dialog.config(), mode)
+            dialog.mode_buttons[mode].click()
+            self.assertEqual(dialog.config(), expected)
+        self.assertEqual(self.editor(**expected).config(), expected)
+        method.setCurrentIndex(method.findData("full"))
+        self.assertEqual(dialog.required, 12)
+        self.assertFalse(fields["rcwa_overlap"].isEnabled())
+        self.assertEqual(dialog.config()["rcwa_tile_nm"], 181.5)
+
+    def test_rcwa_invalid_geometry_and_source_clear_stale_estimates(self):
+        dialog = self.editor(em_on=True, n=128, size=512., rcwa_method="tiles")
+        self.assertEqual(dialog.required, 2)
+        dialog.controls["rcwa_tile_nm"].setValue(8)
+        self.assertIsNone(dialog.required)
+        self.assertIn("像素", dialog.budget.text())
+        self.assertNotIn("已覆盖", dialog.notice.text())
+        self.assertEqual(len(dialog.template("source_jones")), 1)
+        dialog.controls["rcwa_tile_nm"].setValue(512)
+        self.assertEqual(dialog.required, 12)
+        self.assertIn("1 × 1 块", dialog.budget.text())
+        self.assertIn("重叠 0 px", dialog.budget.text())
+        invalid = self.editor(em_on=True, source="custom", source_points=[])
+        self.assertIsNone(invalid.required)
+        self.assertIn("无法评估", invalid.notice.text())
+
+    def test_backend_scope_and_model_bar(self):
+        dialog = self.editor(em_on=True, rcwa_order=20)
+        bar = ModelBar()
+        self.addCleanup(bar.deleteLater)
+        for key in ("auto", "cpu", "gpu"):
+            backend = dialog.controls["compute_backend"]
+            backend.setCurrentIndex(backend.findData(key))
+            bar.sync(dialog.config(), False)
+            self.assertEqual(bar.backend.currentData(), key)
+            for note in (dialog.backend_note.text(), bar.backend.toolTip()):
+                for term in ("FFT", "矩阵乘", "线性方程", "特征分解", "CPU"):
+                    self.assertIn(term, note)
+            self.assertIn("高阶", bar.note.toolTip())
+        bar.sync(dict(em_on=True, source="point", size=48.), False)
+        self.assertEqual(bar.note.objectName(), "modelState")
+        self.assertIn("全域", bar.note.toolTip())
+        bar.sync(dict(em_on=True, source="custom", source_points=[]), False)
+        self.assertEqual(bar.note.objectName(), "modelWarning")
+        self.assertIn("无法评估", bar.note.toolTip())
+
+    def test_rcwa_scroll_does_not_change_order(self):
+        dialog = self.editor(em_on=True, rcwa_order=7)
+        dialog.resize(680, 480)
+        dialog.tabs.setCurrentIndex(2)
+        dialog.show()
+        self.app.processEvents()
+        page = dialog.tabs.currentWidget()
+        self.assertEqual(page.horizontalScrollBar().maximum(), 0)
+        order = dialog.controls["rcwa_order"]
+        order.setFocus()
+        pos = order.mapTo(dialog, order.rect().center())
+        QTest.wheelEvent(dialog.windowHandle(), pos, QPoint(0, -120))
+        self.app.processEvents()
+        self.assertEqual(order.value(), 7)
+        self.assertGreater(page.verticalScrollBar().value(), 0)
+        page.verticalScrollBar().setValue(page.verticalScrollBar().maximum())
+        last = dialog.controls["opt_verify_top_k"]
+        self.assertTrue(page.viewport().rect().contains(last.mapTo(page.viewport(), last.rect().center())))
+        self.assertTrue(dialog.rect().contains(dialog.apply_button.geometry()))
 
     def test_pose_order_and_etc(self):
         dialog = self.editor()
@@ -243,7 +410,8 @@ class PrecisionUiTests(unittest.TestCase):
         self.assertEqual(len(dialog.config()["source_jones"]), 1)
 
     def test_laptop_layout(self):
-        dialog = self.editor(em_on=True, size=512.)
+        dialog = self.editor(em_on=True, size=512., rcwa_method="hybrid", rcwa_adaptive=True,
+                             rcwa_order=20, compute_backend="auto")
         dialog.resize(760, 540)
         dialog.show()
         self.assertEqual(dialog.tabs.count(), 5)

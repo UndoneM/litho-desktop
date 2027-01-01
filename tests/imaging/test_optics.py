@@ -33,21 +33,21 @@ class Imaging(unittest.TestCase):
         for pol, contrast in (("scalar", 1), ("x", 1), ("y", z), ("unpolarized", (1+z)/2)):
             o = self.engine(a, polarization=pol)
             for f, result in zip([-17, 0, 37], o.images([-17, 0, 37])):
-                ref = .25 - .24*contrast*np.sin(phi+2*np.pi*f*(z-1)/10)
+                ref = .25 - .24*contrast*np.sin(phi+2*np.pi*f*(1-z)/10)
                 assert_allclose(result, ref, atol=2e-14, rtol=0)
 
     def test_piston_preserves_relative_phase(self):
-        # ???????????????????????
+        # 大活塞应完全抵消，微小的倾斜和离焦相位差仍须保留。
         phi = -2*np.pi*4*self.x/128
         mask = .5 + .25*np.exp(1j*phi)
         coeff = [2.**40, .071] + [0.]*62
-        phase = 2*np.pi/10*(.071 + 19*(np.sqrt(15/16)-1))
+        phase = 2*np.pi/10*(.071 + 19*(1-np.sqrt(15/16)))
         expected = .3125 + .25*np.cos(phi+phase)
         assert_allclose(self.engine(mask, coeff=coeff).image(19), expected,
                         atol=2e-14, rtol=0)
 
     def test_dense_incoherent_sums(self):
-        # ??????????????????????
+        # 同一零焦面重复积分时，归一化强度应与单次曝光一致。
         mask = .5 + .25*np.exp(-2j*np.pi*4*self.x/128)
         for options in (dict(source="custom", source_points=[[0, 0, 1]]*1500),
                         dict(scan_count=3000, profile="flat")):
@@ -56,8 +56,8 @@ class Imaging(unittest.TestCase):
                                 atol=5e-15, rtol=0)
 
     def test_scan_period_and_opposite_pupil_edges(self):
-        # ???? -1?0 ? +16 ???????????????
-        # ????????????????????????
+        # 源在负瞳缘，零级和 +16 级落在相对的两端，离焦相位相同。
+        # 横向漂移覆盖一个完整周期时，条纹应在积分后消失。
         phi = -2*np.pi*16*self.x/128
         mask = .5 + .25*np.exp(1j*phi)
         opts = dict(source="custom", source_points=[[-1, 0, 1]],
@@ -122,7 +122,7 @@ class Imaging(unittest.TestCase):
                 r2 = (u*20/size+sx)**2 + (v*20/size+sy)**2
                 ok = r2 <= 1+1e-12
                 pupil = np.zeros_like(a)
-                pupil[ok] = np.exp(2j*np.pi*4.7*(np.sqrt(1-.25*r2[ok])-1))
+                pupil[ok] = np.exp(2j*np.pi*4.7*(1-np.sqrt(1-.25*r2[ok])))
                 expected += weight*abs(np.fft.fft2(np.fft.ifft2(a)*pupil))**2
             assert_allclose(engine.image(47), expected, atol=2e-14, rtol=1e-13)
             assert_allclose(np.einsum("i,ijk->jk", [.2, .8], engine.components(47)),

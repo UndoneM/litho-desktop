@@ -14,9 +14,11 @@ from pathlib import Path
 
 import numpy as np
 import scipy
-from scipy import fft, linalg
+from scipy import fft
 
+from litho.core.precision import MAX_ORDER
 from litho.imaging.multilayer import reflection
+from litho.imaging.rcwa_linalg import run_backend
 
 
 def _blas_control():
@@ -139,33 +141,56 @@ def _convolution(mask, index, mx, my):
     # 差阶可高于输入 Nyquist，只有 DFT 样值取模，sinc 按真实差阶。
     ny, nx = mask.shape
     spectrum = fft.ifft2(mask.real.astype(np.float64, copy=False), workers=1)
-    dx = mx[:, None] - mx
-    dy = my[:, None] - my
+    # 先在小差阶表上积分，再索引成卷积矩阵，避免多份 n×n 浮点临时量。
+    rx, ry = np.ptp(mx), np.ptp(my)
+    dx, dy = np.arange(-rx, rx+1), np.arange(-ry, ry+1)[:, None]
     fill = spectrum[dy % ny, dx % nx] * np.sinc(dy/ny) * np.sinc(dx/nx)
     eps = index**2
-    return eps*np.eye(mx.size) + (1-eps)*fill
+    coeff = (1-eps)*fill
+    coeff[ry, rx] += eps
+    return coeff[my[:, None]-my+ry, mx[:, None]-mx+rx]
 
 
-def _modes(eps, x, y, cancel, *, limiting=False):
+def _modes(eps, x, y, cancel, alg=None, *, limiting=False):
     """消去 Ez、Hz 后，dE/d(k0 z)=i P F，dF/d(k0 z)=i Q E，F=(Hy,-Hx)。"""
     n = x.size
-    eye = np.eye(n)
+    if alg is None:
+        return run_backend({}, 2*n, lambda a: _modes(eps, x, y, cancel, a, limiting=limiting))
+
     # 先截断介电常数卷积，再求解纵向位移场约束。
-    inv = linalg.solve(eps, eye, assume_a="gen")
-    xy = np.diag(x*y)
-    p = np.block([[eye-x[:, None]*inv*x, -x[:, None]*inv*y],
-                  [-y[:, None]*inv*x, eye-y[:, None]*inv*y]])
-    q = np.block([[eps-np.diag(y*y), xy],
-                  [xy, eps-np.diag(x*x)]])
     _check(cancel)
-    # 大矩阵乘法统一走 SciPy BLAS，避免同时启动 NumPy 的另一套线程池。
-    squared = linalg.blas.zgemm(1., p, q)
-    values, e = linalg.eig(squared, overwrite_a=True)
+    inv = alg.solve(eps, np.eye(n, dtype=complex, order="F"))
+    _check(cancel)
+    # h=20 时每个二维全矢量矩阵约 172 MiB。直接填块，避免拼接副本。
+    p = np.empty((2*n, 2*n), complex, order="F")
+    for i, k in ((0, x), (n, y)):
+        block = p[i:i+n]
+        np.multiply(-k[:, None], inv, out=block[:, :n])
+        np.multiply(block[:, :n], y, out=block[:, n:])
+        block[:, :n] *= x
+    del block, inv
+    d = np.arange(n)
+    p[d, d] += 1
+    p[n+d, n+d] += 1
+    q = np.zeros_like(p)
+    q[:n, :n] = q[n:, n:] = eps
+    q[d, d] -= y*y
+    q[n+d, n+d] -= x*x
+    q[d, n+d] = q[n+d, d] = x*y
+    _check(cancel)
+    squared = alg.gemm(p, q)
+    del p
+    _check(cancel)
+    values, e = alg.eig(squared)
+    del squared
     _check(cancel)
     # 在层内截止点，±kz 两支合并，Q E/kz 不再唯一。只在舍入精度
     # 范围内取一次被动侧极限，保留原本无损材料的常规传播解。
     if not limiting and np.any(abs(values) < 1e-14):
-        return _modes(eps + 1e-13j*eye, x, y, cancel, limiting=True)
+        del q, e
+        shifted = eps.astype(complex)
+        shifted[d, d] += 1e-13j
+        return _modes(shifted, x, y, cancel, alg, limiting=True)
     kz = np.sqrt(values)
     kz[kz.imag < 0] *= -1
     # 实传播模态的舍入虚部可能随机选中反向支，导致底面方程病态。
@@ -173,17 +198,25 @@ def _modes(eps, x, y, cancel, *, limiting=False):
     kz[real] = -kz[real].real
     if np.any(kz == 0):
         raise np.linalg.LinAlgError("RCWA 层内截止模态退化")
-    f = linalg.blas.zgemm(1., q, e) / kz
+    f = alg.gemm(q, e)
+    _check(cancel)
+    f /= kz
     return kz, e, f
 
 
 def _rotate(modes, rot):
     x, y = np.split(modes, 2)
-    return np.vstack([row[:, :1]*x + row[:, 1:]*y for row in rot.transpose(1, 0, 2)])
+    result = np.empty_like(modes)
+    for dst, row in zip(np.split(result, 2), rot.transpose(1, 0, 2)):
+        np.multiply(row[:, :1], x, out=dst)
+        dst += row[:, 1:]*y
+    return result
 
 
-def _pattern(c, eps, x, y, depth, cancel):
+def _pattern(c, eps, x, y, depth, cancel, alg=None):
     n = x.size
+    if alg is None:
+        return run_backend(c, 2*n, lambda alg: _pattern(c, eps, x, y, depth, cancel, alg))
     mid = n//2
     u = np.hypot(x, y)
     rot = _basis(x, y, u)
@@ -192,39 +225,66 @@ def _pattern(c, eps, x, y, depth, cancel):
     load_u = np.where(u == 1., 1.-1e-14, u)
     load_q = np.sqrt((1-load_u)*(1+load_u) + 0j)
     r = np.concatenate(reflection(c, load_u))[:, None]
+    kz, e, f = _modes(eps, x, y, cancel, alg)
+    e = _rotate(e, rot)
     _check(cancel)
-    kz, e, f = _modes(eps, x, y, cancel)
-    e, f = _rotate(e, rot), _rotate(f, rot)
+    f = _rotate(f, rot)
     phase = np.exp(1j*depth*kz)
 
     # 上行振幅在底面定义，下行振幅在顶面定义。消去底面上行波；
     # s 行使用 F ± q0 E，p 行使用 q0 F ± E，避免掠射时除以 q0。
-    def boundary(q):
-        return (np.vstack((q[:, None]*e[:n], e[n:])),
-                np.vstack((f[:n], q[:, None]*f[n:])))
+    def boundary(q, reflectivity):
+        ones = np.ones(n)
+        a = (np.concatenate((q, ones))[:, None]*(1-reflectivity))*e
+        b = (np.concatenate((ones, q))[:, None]*(1+reflectivity))*f
+        total = b+a
+        b -= a
+        return total, b
 
-    a, b = boundary(load_q)
-    a *= 1-r
-    b *= 1+r
-    back = linalg.solve(b+a, b-a, assume_a="gen")
+    _check(cancel)
+    lhs, rhs = boundary(load_q, r)
+    _check(cancel)
+    back = alg.solve(lhs, rhs)
+    del lhs, rhs
+    _check(cancel)
     back *= phase
     back *= phase[:, None]
     _check(cancel)
 
-    a, b = boundary(vacuum)
-    system = linalg.blas.zgemm(1., a-b, back, beta=1., c=a+b)
+    system, diff = boundary(vacuum, 0.)
+    _check(cancel)
+    system -= alg.gemm(diff, back)
+    del diff
+    _check(cancel)
     root = np.sqrt(vacuum)[:, None]
     drive = np.zeros((2*n, 2), complex)
     drive[[mid, n+mid]] = 2*root[mid]*rot[mid]
-    down = linalg.solve(system, drive, assume_a="gen", overwrite_a=True)
-    up = linalg.blas.zgemm(1., back, down)
+    down = alg.solve(system, drive)
+    del system
+    _check(cancel)
+    up = alg.gemm(back, down)
+    del back
+    _check(cancel)
     # 从总场中减去入射。s 取 E，p 取 -F，均无 1/q0 奇点。
     out = np.empty((n, 2, 2), complex)
-    out[:, 0] = root*linalg.blas.zgemm(1., e[:n], down+up)
-    out[:, 1] = -root*linalg.blas.zgemm(1., f[n:], down-up)
+    out[:, 0] = root*alg.gemm(e[:n], down+up)
+    _check(cancel)
+    out[:, 1] = -root*alg.gemm(f[n:], down-up)
     out[mid, 0] -= rot[mid, 0]
     out[mid, 1] += rot[mid, 1]
     return rot.transpose(0, 2, 1) @ out
+
+
+def _orders(mask, h):
+    # 平移不变轴上的卷积按级次分块，只有入射所在的零级块被激励。
+    # 仅消去该轴的非零衍射级，不消去入射波矢分量或任何偏振分量。
+    orders = np.arange(-h, h+1)
+    if np.all(mask == mask[:1, :]):
+        return mask[:1, :], orders, np.zeros_like(orders)
+    if np.all(mask == mask[:, :1]):
+        return mask[:, :1], np.zeros_like(orders), orders
+    mx, my = np.meshgrid(orders, orders)
+    return mask, mx.ravel(), my.ravel()
 
 
 def solve(c, mask, sx, sy, cancel=None):
@@ -232,11 +292,12 @@ def solve(c, mask, sx, sy, cancel=None):
 
     真空传播级以法向单位功率归一。倏逝级按复数延拓，恰掠射级置零，
     统计能量时仅计传播级。有限阶截断不等于瞳孔裁剪。
+    轴向一维条纹仅求解不变轴的零级，返回时沿该轴其余级次补零。
     """
     _check(cancel)
     h = c.get("rcwa_order", 3)
-    if isinstance(h, bool) or not isinstance(h, Integral) or not 1 <= h <= 7:
-        raise ValueError("rcwa_order 须为 1..7 的整数")
+    if isinstance(h, bool) or not isinstance(h, Integral) or not 1 <= h <= MAX_ORDER:
+        raise ValueError(f"rcwa_order 须为 1..{MAX_ORDER} 的整数")
     h = int(h)
     x, y, step, depth = _geometry(c, sx, sy)
     index = complex(_real(c.get("absorber_n", .95), "absorber_n"),
@@ -249,16 +310,18 @@ def solve(c, mask, sx, sy, cancel=None):
         raise ValueError("RCWA 需要非空二维 0/1 掩模")
     side = 2*h+1
     shape = (side, side, 2, 2)
+    result = np.zeros(shape, complex)
     transparent = not depth or index == 1 or mask.all()
     if transparent or not mask.any():
-        result = np.zeros(shape, complex)
         result[h, h] = _uniform(c, x, y, depth, 1. if transparent else index)
     else:
-        my, mx = np.indices((side, side)).reshape(2, -1) - h
+        mask, mx, my = _orders(mask, h)
+        _check(cancel)
         eps = _convolution(mask, index, mx, my)
         _check(cancel)
         with _single_thread(), np.errstate(under="ignore"):
-            result = _pattern(c, eps, x+step*mx, y+step*my, depth, cancel).reshape(shape)
+            amplitudes = _pattern(c, eps, x+step*mx, y+step*my, depth, cancel)
+        result[my+h, mx+h] = amplitudes
     _check(cancel)
     if not np.isfinite(result).all():
         raise FloatingPointError("RCWA 模态解非有限，请检查材料及级次截止")

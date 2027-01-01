@@ -129,7 +129,7 @@ class WaferColumnWeights(unittest.TestCase):
                     expected = optics.Optics(cfg, self.mask).image(c["focus"]+x)
                     assert_allclose(local["image"], expected, atol=1e-13, rtol=0)
                     z = c["focus"]+x+pos*c["scan_tilt"]
-                    effective = z-4*np.sqrt(3)*coeff[:, 3]/c["na"]**2
+                    effective = z+4*np.sqrt(3)*coeff[:, 3]/c["na"]**2
                     xy = pos[:, None]*[c["drift_x"], c["drift_y"]]
                     adjusted = xy+2*coeff[:, 1:3]/c["na"]
 

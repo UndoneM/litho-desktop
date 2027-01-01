@@ -27,3 +27,11 @@ print(r["images"].shape, r["passed"].shape)  # (1, 256, 256) (1, 1)
 `found` 只表示有可测点，判断最佳点是否合格要看 `r["passed"][r["best"]]`。焦深 `dof` 取最佳剂量下包含最佳点的连续合格焦面跨度，`clipped` 表示合格段触及扫描边界。
 
 查看[衍射级次](../ui/imaging/orders_ui.py)时，[exact_orders.py](exact_orders.py) 算理想无限周期一维线栅，[grid_orders.py](grid_orders.py) 按实际掩模频谱统计二维级次，[pupil_orders.py](pupil_orders.py) 把通光频点投到瞳面。
+
+## 掩模求解器
+
+- [em_response.py](em_response.py) 把每个方向的复振幅送入投影光瞳，同时记录真实后端、截断阶数和未确认收敛的情况。
+- [rcwa.py](rcwa.py) 求解单层周期二值掩模并调用下方平面膜系。沿一轴完全不变时，仅求解被激发的模态块。
+- [rcwa_linalg.py](rcwa_linalg.py) 分派 CPU、自动和强制 GPU 模式。[rcwa_cuda.py](rcwa_cuda.py) 只在需要时加载本机 CUDA 12，求解复双精度矩阵积和 LU 线性方程。
+- [rcwa_adaptive.py](rcwa_adaptive.py) 用通光复谱增量、显著结构谐波和精确重复周期判断是否提前停止。
+- [rcwa_tiles.py](rcwa_tiles.py) 对局部周期块做重叠合成。其近似误差和配置方法见[求解说明](../../docs/RCWA_21.md)。

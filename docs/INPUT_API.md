@@ -17,6 +17,10 @@ c.setdefault("scan12c", {}).update(surface, xyz_method="direct")
 
 ## 面形文件与单位
 
+**先核对高度正方向。** 晶圆面形高度向上、靠近物镜为正，与离焦 f 同向。沿出射光传播方向为正的轴向位移满足 ΔZ = −f。若仪器按该光轴方向记录相对同一基准的表面位移，导入前将高度差换号。单位换算不会自动改变正方向。已经向上为正的高度保持原值。
+
+例如测点比基准高 20 nm，合成台面补偿高度为 0，则 NCEz = +20 nm。若设定离焦为 +10 nm、扫描倾斜为零，该样本的 f = +30 nm，对应 ΔZ = −30 nm。面形文件只填高度，不叠加设定离焦或波前项。Z4 在[轨迹规划](SCAN_API.md#结果字段与符号)中按 `f_eff = f + 4√3 Z4/NA²` 参与近轴诊断。
+
 `load_surface(path, *, mode="auto", xy_unit=None, z_unit=None, cancel=None, progress=None)` 支持 `auto, xyz, matrix, poly`。进度回调为 `progress(fraction, message)`，`cancel()` 为真时抛出 `InterruptedError`。格式、单位或数值错误通常抛出 `ValueError`。
 
 **优先使用带单位的表头**，例如 `x_mm,y_mm,z_nm`。各列显式单位优先于函数参数，再使用下表默认值。支持 m、mm、um、μm、nm。导入后 X、Y 一律为 mm，高度、偏移和多项式系数一律为 nm。

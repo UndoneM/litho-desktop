@@ -7,7 +7,7 @@ import numpy as np
 from scipy.ndimage import maximum_filter
 
 from litho.core import precision
-from litho.imaging import layout, optics, resist, source
+from litho.imaging import compute_backend, layout, optics, resist, source
 from litho.optimization import illumination_solve as illum
 from litho.optimization import optimize
 
@@ -34,7 +34,9 @@ class PrecisionOpt(unittest.TestCase):
         engine = optics.Optics(cfg, mask)
         target = self.mask > .5
         losses, errors, peak = [], [], 0.
-        self.assertEqual(len(metrics["conditions"]), 9)
+        f, df = cfg.get("focus", 0.), cfg["opt_df"]
+        self.assertEqual([s["focus"] for s in metrics["conditions"]],
+                         [f]*3 + [f-df]*3 + [f+df]*3)
         for sample in metrics["conditions"]:
             image = engine.image(sample["focus"])
             dev = resist.develop(cfg, image, sample["dose"])
@@ -76,6 +78,32 @@ class PrecisionOpt(unittest.TestCase):
         ample = self.solve(dict(c, opt_verify_top_k=30))
         self.assertFalse(any(h["screened"] for h in ample["history"][1:]))
         np.testing.assert_array_equal(ample["mask"], full["mask"])
+
+    def test_signed_focus_in_screening_and_replay(self):
+        # 标称焦面偏离零点，避免正负焦面互换后九工况平均损失仍相同。
+        image = optics.Optics.image
+        for method in ("full", "tiles", "hybrid"):
+            with self.subTest(method=method):
+                c = dict(self.c, rcwa_method=method, rcwa_tile_nm=48., rcwa_overlap=.125)
+                losses = []
+                for focus in (23., -23.):
+                    c["focus"] = focus
+                    previews = []
+
+                    def tracked(engine, focus=0.):
+                        if not engine.electromagnetic.em:
+                            previews.append(focus)
+                        return image(engine, focus)
+
+                    with patch.object(optics.Optics, "image", tracked):
+                        r = self.solve(c)
+                    self.assertTrue(previews)
+                    self.assertEqual(set(previews), {focus})
+                    losses.append(r["before"]["loss"])
+                    self.replay(c, self.mask, r["initial_source_points"], r["before"])
+                    self.replay(c, r["mask"], r["source_points"], r["after"],
+                                r["sraf"] if r["sraf"].any() else None)
+                self.assertNotAlmostEqual(*losses, places=6)
 
     def test_transparent_absorber_cannot_accept_thin_mask_gain(self):
         # 吸收层等同真空，真实 RCWA 清场与图案无关。薄掩模预筛仍有强对比。
@@ -174,31 +202,161 @@ class PrecisionOpt(unittest.TestCase):
         for mode in ("grid", "annulus"):
             r = self.solve(dict(c, smo_mode=mode))
             pool = illum.basis(mode)
-            valid = precision.required_orders(c, pool) <= 1
+            valid = precision.solver_orders(c, pool) <= 1
             self.assertGreater(r["before"]["excluded_directions"], 0)
             np.testing.assert_array_equal(r["source_basis"], pool[valid])
-            self.assertTrue(np.all(precision.required_orders(c, r["source_points"]) <= 1))
+            self.assertTrue(np.all(precision.solver_orders(c, r["source_points"]) <= 1))
             self.replay(c, self.mask, r["source_points"], r["after"])
         r = self.solve(dict(c, smo_mode="legacy"))
         self.assertGreater(r["after"]["rejected_coverage"], 0)
         self.assertTrue(any("未覆盖" in s for _, s in self.log))
 
+    def test_backend_in_screening_and_verification(self):
+        c = dict(self.c, compute_backend="auto", rcwa_method="hybrid", rcwa_order=1,
+                 size=96., rcwa_tile_nm=48., rcwa_overlap=.125, rcwa_fraction=.4,
+                 dose=40., rcwa_tol=.002, rcwa_adaptive=False)
+        # 模拟自动模式缺少 CUDA。成像与优化的 FFT 均需保留调用者的后端选择。
+        settings = {k: v for k, v in c.items() if k.startswith("rcwa_") or k == "compute_backend"}
+        with patch.object(compute_backend, "_get_gpu", return_value=None), patch.object(
+                optics, "Optics", wraps=optics.Optics) as build:
+            self.solve(c)
+            with patch.object(compute_backend, "fft2", wraps=compute_backend.fft2) as transform:
+                filtered = optimize._smooth(self.mask, 10, c["compute_backend"])
+                self.assertEqual(transform.call_count, 2)
+                for call in transform.call_args_list:
+                    self.assertEqual(call.args[1]["compute_backend"], "auto")
+        np.testing.assert_allclose(filtered, optimize._smooth(self.mask, 10), atol=1e-14)
+        modes = []
+        for call in build.call_args_list:
+            cfg = call.args[0]
+            modes.append(cfg["em_on"])
+            self.assertEqual({k: cfg[k] for k in settings}, settings)
+        self.assertIn(False, modes)
+        self.assertTrue(modes[0] and modes[-1])
+
+    def test_full_max_order_clear_field(self):
+        # 均匀开口有解析解，实际传入第 20 阶，无需构造稠密的二维模态系统。
+        c = dict(self.c, n=128, size=832., source="point", source_jones=[],
+                 rcwa_order=20, rounds=0)
+        self.assertEqual(precision.required_order(c), 20)
+        r = self.solve(c, np.ones((128, 128)))
+        self.assertEqual(r["before"]["worst_nm2"], 0.)
+
+    def test_local_joint_replay(self):
+        # 全域不能覆盖两个固定源。局部求解保留原逐源偏振，复核所有焦面和剂量。
+        for method in ("tiles", "hybrid"):
+            with self.subTest(method=method):
+                c = dict(self.c, size=96., rcwa_method=method, rcwa_order=1,
+                         rcwa_tile_nm=48., rcwa_overlap=.125, rcwa_fraction=.4,
+                         dose=40., opt_verify_top_k=2)
+                beams = source.samples(c)
+                self.assertTrue(np.all(precision.required_orders(c, beams) > 1))
+                self.assertTrue(np.all(precision.solver_orders(c, beams) <= 1))
+                original = deepcopy(c)
+                r = self.solve(c)
+                self.assertEqual(c, original)
+                self.assertFalse(any("未收敛" in s for _, s in self.log))
+                base, smo, opc, assist = r["history"]
+                self.assertTrue(all(h["accepted"] for h in (smo, opc, assist)))
+                self.assertTrue(r["sraf"].any())
+                self.assertEqual(smo["screened"], 0)
+                for h in (opc, assist):
+                    self.assertGreater(h["screened"], 2)
+                    self.assertEqual(h["tested"], 2)
+                np.testing.assert_array_equal(np.asarray(r["source_points"])[:, :2], beams[:, :2])
+                compute_backend.clear_response_cache()
+                self.replay(c, self.mask, r["initial_source_points"], base)
+                self.replay(c, self.mask, r["source_points"], smo)
+                self.replay(c, r["mask"] - r["sraf"], r["source_points"], opc)
+                self.replay(c, r["mask"], r["source_points"], assist, r["sraf"])
+
+    def test_local_pool_and_legacy_expansion(self):
+        c = dict(self.c, source_jones=[], source="point", size=120., rcwa_order=1,
+                 rcwa_tile_nm=60., rcwa_overlap=.125, rcwa_method="hybrid",
+                 smo_seed="preset", smo_steps=2, opc_on=False, sraf_on=False)
+        pool = illum.basis("grid")
+        self.assertGreater(precision.required_orders(c, pool).min(), 1)
+        keep = precision.solver_orders(c, pool) <= 1
+        self.assertTrue(keep.any() and not keep.all())
+        r = self.solve(dict(c, smo_mode="grid"))
+        np.testing.assert_array_equal(r["source_basis"], pool[keep])
+        self.assertEqual(r["before"]["excluded_directions"], int((~keep).sum()))
+        self.replay(c, self.mask, r["source_points"], r["after"])
+        r = self.solve(dict(c, smo_mode="legacy"))
+        self.assertGreater(r["after"]["tested"], 0)
+        self.assertGreater(r["after"]["rejected_coverage"], 0)
+        self.replay(c, self.mask, r["source_points"], r["after"])
+        with self.assertRaisesRegex(ValueError, "固定光源"):
+            self.solve(dict(c, source="custom", source_points=[[1., 0., 1.]]))
+
+    def test_cache_across_local_settings(self):
+        # 固定掩模和照明，依次切换配置，再分别清空缓存独立复算。
+        base = dict(self.c, size=96., rounds=0, rcwa_order=2, rcwa_tile_nm=48.,
+                    rcwa_overlap=.125, rcwa_method="hybrid", rcwa_fraction=.12)
+        configs = [dict(base, **delta) for delta in (
+            {"rcwa_method": "tiles"}, {}, {"rcwa_fraction": .7},
+            {"rcwa_overlap": .25}, {"rcwa_tile_nm": 54.},
+            {"rcwa_adaptive": True, "rcwa_tol": .02})]
+        self.addCleanup(compute_backend.clear_response_cache)
+        compute_backend.clear_response_cache()
+        results = [self.solve(c)["before"] for c in configs]
+        self.assertNotAlmostEqual(results[0]["loss"], results[1]["loss"], places=8)
+        for c, expected in zip(configs, results):
+            with self.subTest(config=c):
+                compute_backend.clear_response_cache()
+                self.replay(c, self.mask, source.samples(c).tolist(), expected)
+
+    def test_adaptive_warning_survives_cache_hit(self):
+        c = dict(self.c, rounds=0, rcwa_adaptive=True, rcwa_tol=1e-6, opt_verify_top_k=0)
+        compute_backend.clear_response_cache()
+        self.addCleanup(compute_backend.clear_response_cache)
+        cold = self.solve(c)
+        stats = compute_backend.response_cache_info()
+        self.log.clear()
+        warm = self.solve(c)
+        self.assertGreater(compute_backend.response_cache_info()["hits"], stats["hits"])
+        self.assertEqual(warm["before"]["rcwa_report"], cold["before"]["rcwa_report"])
+        self.replay(c, self.mask, warm["source_points"], warm["before"])
+        self.assertEqual(compute_backend.response_cache_info()["misses"], stats["misses"])
+        self.assertIn("未收敛", self.log[-1][1])
+        with self.assertWarnsRegex(UserWarning, "未收敛"):
+            optimize.run(c, self.mask, None, None)
+
+        # 九工况和多个候选共享提醒，未收敛仍按配置复核，不用预筛图代替。
+        self.log.clear()
+        c.update(rounds=1, rcwa_method="hybrid", rcwa_tile_nm=48., opt_verify_top_k=1)
+        r = self.solve(c)
+        self.assertEqual(sum("候选排序可能受影响" in s for _, s in self.log), 1)
+        self.assertIn("未收敛", self.log[-1][1])
+        self.replay(c, r["mask"], r["source_points"], r["after"],
+                    r["sraf"] if r["sraf"].any() else None)
+
     def test_preflight_and_cancel_before_solving(self):
         c = self.c
         with patch.object(optics, "Optics") as engine:
-            for delta, message in (({"rcwa_order": 8}, "rcwa_order"),
+            self.assertEqual(precision.MAX_ORDER, 20)
+            for delta, message in (({"rcwa_order": 21}, "rcwa_order"),
                                    ({"rcwa_order": 1}, "固定光源"),
-                                   ({"size": 512., "rcwa_order": 7}, "上限 7"),
+                                   ({"size": 1024., "rcwa_order": 20}, "上限 20"),
+                                   ({"rcwa_method": "other"}, "RCWA"),
+                                   ({"rcwa_adaptive": 1}, "rcwa_adaptive"),
+                                   ({"rcwa_tol": 0}, "rcwa_tol"),
+                                   ({"rcwa_tile_nm": 7}, "rcwa_tile_nm"),
+                                   ({"rcwa_overlap": .41}, "rcwa_overlap"),
+                                   ({"rcwa_fraction": 0}, "rcwa_fraction"),
                                    ({"smo_mode": "grid", "source_jones": [], "size": 256.}, "搜索池"),
                                    ({"opt_verify_top_k": -1}, "opt_verify_top_k")):
                 with self.assertRaisesRegex(ValueError, message):
                     self.solve(dict(c, **delta))
             with self.assertRaisesRegex(ValueError, "二值"):
                 self.solve(c, self.mask*.7)
-            messages = []
-            with self.assertRaises(InterruptedError):
-                optimize.run(c, self.mask, lambda f, msg: messages.append(msg),
-                             lambda: any("耗时" in msg for msg in messages))
+            for order in (8, 20):
+                messages = []
+                with self.assertRaises(InterruptedError):
+                    optimize.run(dict(c, rcwa_order=order), self.mask,
+                                 lambda f, msg: messages.append(msg),
+                                 lambda: any("耗时" in msg for msg in messages))
+                self.assertIn(f"±{order}", messages[-1])
             engine.assert_not_called()
 
     def test_high_benchmark_with_trace(self):

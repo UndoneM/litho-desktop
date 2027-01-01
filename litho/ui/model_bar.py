@@ -5,6 +5,36 @@ from PySide6.QtCore import Qt
 from litho.core import precision
 
 
+BACKEND_SCOPE = "GPU 可加速 FFT、RCWA 矩阵乘法与线性方程求解。特征分解始终用 CPU。"
+# 从 h = 8 起，单次稠密分解的立方规模超过 h = 3 的 200 倍。
+HIGH_ORDER = 8
+
+
+def rcwa_status(c, required):
+    """编辑器和主窗口使用相同的覆盖与风险提示。"""
+    method = c.get("rcwa_method", "full")
+    h = c.get("rcwa_order", 3)
+    adaptive = c.get("rcwa_adaptive", False)
+    label = f"{precision.RCWA_METHODS[method]} RCWA · {'自适应上限' if adaptive else '截断'} h = {h}"
+    if required > h:
+        action = "缩小窗口或改用分区" if method == "full" else "减小局部边长"
+        if required > precision.MAX_ORDER:
+            action = f"已超上限 {precision.MAX_ORDER}，请{action}"
+        else:
+            action = f"请{action}，或评估成本后增阶"
+        return f"{label}，通光至少需 h = {required}，禁止计算。{action}。", True
+
+    message = f"{label} · 已覆盖（通光至少需 h = {required}）"
+    warnings = []
+    if h >= HIGH_ORDER:
+        warnings.append("高阶求解耗时且占内存")
+    if adaptive and h < max(1, required) + 2:
+        warnings.append("增阶余量不足，无法验证全部源的收敛性")
+    if warnings:
+        message += " · " + "，".join(warnings)
+    return message, bool(warnings)
+
+
 class ModelBar(W.QFrame):
     requested = C.Signal(str)
 
@@ -31,7 +61,7 @@ class ModelBar(W.QFrame):
         tips={
             "fast":"标量衍射和几何阴影，适合快速检查版图与粗扫。",
             "engineering":"矢量成像、Jones 偏振与多层膜，适合较大窗口。",
-            "high":"增加周期掩模 RCWA、六镜追迹、动态灵敏度和成像质量 ETC。请先检查窗口和截断阶数。"}
+            "high":"增加 RCWA、六镜追迹、动态灵敏度和成像质量 ETC。请先在模型设置中检查通光覆盖和稠密计算成本。"}
 
         def control(title, key):
             b=W.QPushButton(title)
@@ -56,14 +86,14 @@ class ModelBar(W.QFrame):
         self.backend.installEventFilter(self)
         for key,text in [('cpu','CPU'),('auto','自动'),('gpu','GPU')]:
             self.backend.addItem(text,key)
-        self.backend.setToolTip('FFT 计算后端。自动优先使用本机 cuFFT，GPU 模式不可用时明确报错。')
-        self.backend.setAccessibleName('FFT 计算后端')
+        self.backend.setToolTip(BACKEND_SCOPE + '\n自动模式下小矩阵使用 CPU，GPU 失败时回退。强制 GPU 不可用时会报错。')
+        self.backend.setAccessibleName('FFT 和 RCWA 计算后端')
         self.backend.activated.connect(lambda _:self.requested.emit('backend'))
-        row.addWidget(W.QLabel("FFT"))
+        row.addWidget(W.QLabel("计算后端"))
         row.addWidget(self.backend)
         details=control('模型设置…','details')
         details.setObjectName('details')
-        details.setToolTip('选择物理效应、导入膜层或偏振、编辑五镜位姿和成像质量权重')
+        details.setToolTip('选择 RCWA 方法、检查阶数和成本，编辑膜层、偏振、五镜位姿和成像质量权重')
         self.case=control('小窗口算例','case')
         self.case.setToolTip('切换到独立的高精度曝光算例，可一键恢复切换前的配置。')
 
@@ -86,13 +116,12 @@ class ModelBar(W.QFrame):
         warn=False
         if c.get('em_on'):
             try:
-                h=precision.required_order(c)
-                if h>c['rcwa_order']:
-                    warn=True
-                    message=f"当前光源至少需要 ±{h} 级。请调整窗口或载入小窗口算例。"
-            except (TypeError,ValueError,ArithmeticError):
-                message="请检查照明方向、权重及波长。"
-                warn=True
+                required = precision.required_order(c)
+                status, warn = rcwa_status(c, required)
+                message = status if warn else f"{message}  ·  通光至少需 h = {required}"
+            except (TypeError, ValueError, ArithmeticError) as exc:
+                message = f"RCWA 无法评估通光阶数。{exc}"
+                warn = True
         name='modelWarning' if warn else 'modelState'
         w=self.note
         if w.objectName()!=name:

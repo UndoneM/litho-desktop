@@ -1,4 +1,4 @@
-# V2.0 光刻模型的原始资料与复核基准
+# V2.1 光刻模型的原始资料与复核基准
 
 本页区分三类证据。**原始资料**说明物理方法、公开设计或特定样品的测量结果。**本地实现**以链接的代码为准。**复核值**来自下列指定输入，限于核对约定、离散误差和回归。未用量产机台、实测掩模或晶圆数据标定端到端误差。
 
@@ -14,7 +14,7 @@
 - Peng 与 Morris（1995），[Efficient implementation of rigorous coupled-wave analysis for surface-relief gratings](https://doi.org/10.1364/JOSAA.12.001087)。支持用耦合波与边界匹配处理表面浮雕光栅，关注数值稳定性。
 - Li（1997），[New formulation of the Fourier modal method for crossed surface-relief gratings](https://doi.org/10.1364/JOSAA.14.002758)，式 (33)–(35)、第 7 节例 1 与例 3。支持二维交叉光栅的矢量模态求解，说明介电常数跳变处的 Fourier 因子分解和截断方式会改变收敛速度。表 1 可作无损介质基准，表 4、5 的金属斜晶格不可直接套用到方形周期。
 
-**本地实现**　[`rcwa.solve`](../litho/imaging/rcwa.py) 处理方形周期、单层等高二值吸收体，下方按级次接平面膜系。像素内常值积分给出介电常数卷积矩阵，截断后求逆并求解切向场模态。这里采用普通 Fourier 展开，未逐项实现 Li 的改进因子分解。每轴保留 `-h…h`，`h=rcwa_order`，范围 1–7。矩阵索引为 `[my+h, mx+h, 出偏振, 入偏振]`。传播级按法向功率归一，给定单位入射态时应把各输出偏振的模方相加。倏逝级参与耦合，不能计入远场功率。
+**本地实现**　[`rcwa.solve`](../litho/imaging/rcwa.py) 处理方形周期、单层等高二值吸收体，下方按级次接平面膜系。像素内常值积分给出介电常数卷积矩阵，截断后求逆并求解切向场模态。这里采用普通 Fourier 展开，未逐项实现 Li 的改进因子分解。每轴保留 `-h…h`，`h=rcwa_order`，范围 1–20。矩阵索引为 `[my+h, mx+h, 出偏振, 入偏振]`。传播级按法向功率归一，给定单位入射态时应把各输出偏振的模方相加。倏逝级参与耦合，不能计入远场功率。
 
 ### 外部数值基准 · Li 表 1
 
@@ -28,7 +28,7 @@ from litho.imaging import rcwa
 
 lam = 13.5
 mask = np.array([[1, 0], [0, 1]])
-for h in (3, 5, 7):
+for h in (3, 5, 7, 10, 12):
     c = dict(wavelength=lam, angle=0, mag=4, size=3.75*lam/4,
              mask_height=1.5*lam, absorber_n=2/3, absorber_k=0,
              ml_layers=[], ml_substrate=[2/3, 0], rcwa_order=h)
@@ -43,6 +43,8 @@ for h in (3, 5, 7):
 | 3 | 49 | 10.3995% | +0.3335 |
 | 5 | 121 | 10.2899% | +0.2239 |
 | 7 | 225 | 10.2304% | +0.1644 |
+| 10 | 441 | 10.1783% | +0.1123 |
+| 12 | 625 | 10.1558% | +0.0898 |
 
 论文采用 441 级及不同的因子分解。这里只核对总量，未复现逐级透射或相位。即使此例随增阶接近参考值，也不能给金属边缘、窄缝或任意 EUV 图形指定统一误差上限。实际复核还应固定图形和源点，分别增加阶数和细化几何，记录零级、关键非零级及交叉偏振的复数差。以首像素中心为原点，沿列方向循环右移一像素应使各级乘以 `exp(+2πi mx/Nx)`，功率不变。
 
@@ -100,8 +102,9 @@ for h in (3, 5, 7):
 在主工作区用 PowerShell 运行。第 1 节的 Python 片段也使用同一环境。单元测试只覆盖本地行为，文献对照需按上述输入单独计算。
 
 ```powershell
-. .\tmp\mirror196\env.ps1
-$env:TMP = $env:TEMP = $env:MPLCONFIGDIR = "$PWD\tmp\v200"
+$env:PYTHONPATH = (Resolve-Path .deps).Path
+New-Item -ItemType Directory -Force tmp\v210 | Out-Null
+$env:TMP = $env:TEMP = $env:MPLCONFIGDIR = "$PWD\tmp\v210"
 $env:OPENBLAS_NUM_THREADS = $env:MKL_NUM_THREADS = '1'
 python -B -m tools.trace_mirror_reference --check
 python -B -m unittest tests.imaging.test_rcwa tests.imaging.test_multilayer tests.imaging.test_jones

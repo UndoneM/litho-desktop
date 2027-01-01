@@ -15,6 +15,11 @@ from litho.scanning import objective_matrix
 _X = np.arange(-12., 13., 2.)
 
 
+def z4_focus_scale(na):
+    """近轴等效离焦 nm / Z4 nm。正离焦朝物镜，k f (1−q) 与正 Z4 曲率同号。"""
+    return 4*np.sqrt(3)/na**2
+
+
 @lru_cache(maxsize=1)
 def _coefficients():
     """网页 build18 首次生成的标称灵敏度，不引入网页随机初始波像差。"""
@@ -171,8 +176,8 @@ class _Optics:
         self.cols = cols
         self.lo, self.hi = self.lo[cols], self.hi[cols]
         self.speed, self.reg = self.speed[cols], self.reg[cols]
-        # residual 已扣除静态 Z4。正 Z4 使正离焦减小，Z2/Z3 对应正 X/Y。
-        self.z = (-4*np.sqrt(3)/na**2*sensitivity[:, :, 3, cols]).reshape(-1, dim)
+        # residual 已含静态 Z4。动态指令增加的 Z4 与正离焦同号，Z2/Z3 对应正 X/Y。
+        self.z = (z4_focus_scale(na)*sensitivity[:, :, 3, cols]).reshape(-1, dim)
         xy = (2/na*sensitivity[:, :, 1:3, cols]).reshape(-1, 2, dim)
         drift = np.array([c.get('drift_x', 0.), c.get('drift_y', 0.)])
         error = wave[:, :, 1:3]*(2/na)+pos[:, None]*drift
@@ -251,7 +256,7 @@ def _dm(x, pos, gain):
     return gain*np.exp(-r2/.36)
 
 
-def prepare(c, p, x_mm, pos, weights, *, cancel=None):
+def prepare(c, p, x_mm, pos, weights, *, cancel=None, static=None):
     """固定 13 列拟合静态指令，再在 x_mm 求值。pos 为缝内归一化 Y。
 
     weights 为共享的 (S,) 或静态拟合网格 X = −12:2:+12 mm 的 (13, S)。
@@ -276,17 +281,23 @@ def prepare(c, p, x_mm, pos, weights, *, cancel=None):
         grid = objective_matrix.evaluate(calibration, x_axis, pos)
         return grid[..., 1:, :30], grid[..., 30:] if grid.shape[-1] == 46 else None
 
-    wave = _wave(c, _X, pos, cancel=cancel)
-    # 无需静态拟合时直接在目标网格求灵敏度，跳过 13 列中心差分。
-    rigid = dm = None
-    if gain and wave[..., 1:].any():
-        rigid, dm = response(_X)
-        static = _static(wave, rigid, weights, gain)
+    rigid = dm = wave = None
+    if static is None:
+        wave = _wave(c, _X, pos, cancel=cancel)
+        # 无需静态拟合时直接在目标网格求灵敏度，跳过 13 列中心差分。
+        if gain and wave[..., 1:].any():
+            rigid, dm = response(_X)
+            static = _static(wave, rigid, weights, gain)
+        else:
+            static = np.zeros(30)
     else:
-        static = np.zeros(30)
+        # 仅复用规划在原始 13 列上拟合的指令，不插值 17 列波前或灵敏度。
+        static = np.array(static, float, copy=True)
+        if static.shape != (30,) or not np.isfinite(static).all():
+            raise ValueError("静态五镜指令须为 30 个有限数")
     # 以静态修正后的真实位姿重新线性化。追迹波前已包含静态响应。
     q = static*objective_matrix.SCALES[:30] if traced and static.any() else None
-    if q is not None or not np.array_equal(x, _X):
+    if wave is None or q is not None or not np.array_equal(x, _X):
         rigid = dm = None
         wave = _wave(c, x, pos, q=q, cancel=cancel)
     if rigid is None:

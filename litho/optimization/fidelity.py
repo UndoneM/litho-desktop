@@ -11,12 +11,14 @@ from PySide6.QtWidgets import (
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
+from litho.core import precision
+from litho.imaging import compute_backend
 import litho.imaging.layout as layout
 import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.source as source
 import litho.imaging.zernike as zernike
-from litho.optimization.illumination_solve import has_states
+from litho.optimization.illumination_solve import covered, has_states, rcwa_report
 
 
 def _counts(c):
@@ -35,10 +37,14 @@ def _counts(c):
         shapes = data.get("shapes", []) if isinstance(data, dict) else data
         if len(shapes) > 2048:
             raise ValueError("对比限 2048 个自绘图元")
-    beams = len(source.samples(c))
+    points = source.samples(c)
+    beams = len(points)
     if beams > 512 or beams * scans > 4096:
         raise ValueError("照明限 512 点，光源与扫描点数乘积限 4096")
-    # 光学内核在衍射级次小网格上逐源、逐场积分。
+    if c.get("em_on"):
+        # 加密网格会改变像素取整后的局部周期，照明加密也可能引入新的斜入射方向。
+        covered(c, points, fixed=True)
+    # 分区只改变掩模求解的周期，成像仍按全域通光带宽逐源、逐场积分。
     width = 2 * int(2 * float(c.get("size", 256)) * float(c.get("na", .33))
                     / float(c.get("wavelength", 13.5))) + 1
     channels = {"scalar": 1, "unpolarized": 6}.get(c.get("polarization", "scalar"), 3)
@@ -77,15 +83,17 @@ def _refinements(c, counts):
         yield "扫描加密", change, ""
 
 
-def _aligned(image, n):
+def _aligned(image, n, backend="cpu"):
     """光学强度带宽低于基准 Nyquist。截取频谱并补偿两网格首像素中心差。"""
     m = len(image)
     if m == n:
         return image
     k = fft.fftfreq(n, 1 / n).astype(int)
     phase = np.exp(1j * np.pi * k * (1 / n - 1 / m))
-    spectrum = fft.fft2(image, norm="forward")[np.ix_(k, k)]
-    return fft.ifft2(spectrum * phase[:, None] * phase, norm="forward").real
+    cfg = {"compute_backend": backend}
+    spectrum = compute_backend.fft2(image, cfg)[np.ix_(k, k)]
+    spectrum *= phase[:, None] * phase * (n / m)**2
+    return compute_backend.fft2(spectrum, cfg, inverse=True).real
 
 
 def _check(cancel):
@@ -96,7 +104,10 @@ def _check(cancel):
 def _simulate(c, cancel):
     mask = layout.raster(c)
     _check(cancel)
-    image = optics.Optics(c, mask, cancel=cancel).image(c.get("focus", 0))
+    engine = optics.Optics(c, mask, cancel=cancel)
+    image = engine.image(c.get("focus", 0))
+    report = rcwa_report(engine)[0] if c.get("em_on") else ""
+    del engine
     _check(cancel)
     developed = resist.develop(c, image, c.get("dose", 40), stochastic=False)
     _check(cancel)
@@ -104,7 +115,7 @@ def _simulate(c, cancel):
     measurement = resist.measure(c, mask, developed)["all" if target == "both" else target]
     _check(cancel)
     cd = float(measurement["cd"]) if measurement["valid"] else np.nan
-    return image, cd, measurement.get("reason", "")
+    return image, cd, " · ".join(filter(None, (measurement.get("reason"), report)))
 
 
 def _preview(delta, peak):
@@ -118,6 +129,7 @@ def _preview(delta, peak):
 def compare(c, progress=lambda fraction, message: None, cancel=lambda: False):
     """返回基准和三个单项结果。仅保留缩略图及可单独应用的配置差异。"""
     _check(cancel)
+    precision.validate(c)
     base = dict(c, stochastic_on=False)
     counts = _counts(base)
     progress(0., "正在计算基准")
@@ -138,7 +150,7 @@ def compare(c, progress=lambda fraction, message: None, cancel=lambda: False):
         except ValueError as error:
             row["skip"] = str(error)
             continue
-        delta = _aligned(image, counts[0]) - ref
+        delta = _aligned(image, counts[0], base.get("compute_backend", "cpu")) - ref
         peak = float(np.max(np.abs(delta)))
         step = max(1, counts[0] // 256)
         thumb = delta.reshape(counts[0]//step, step, -1, step).mean(axis=(1, 3))

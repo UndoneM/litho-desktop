@@ -53,7 +53,7 @@ def oblique():
                        ("unpolarized", .5)):
         engine = optics.Optics(dict(BASE, coeff=coeff, polarization=pol), mask)
         for f in (-61., 0., 43.):
-            phase = 2*pi/WL * (f*(z-1) + 2*sqrt(3)*z4*(s/NA)**2)
+            phase = 2*pi/WL * (f*(1-z) + 2*sqrt(3)*z4*(s/NA)**2)
             # 两侧级次的横向分量同号，纵向分量反号。
             ref = (.25 + .35*(1-ratio*(1-z))*np.cos(u)*np.cos(phase)
                    + .35**2*(np.cos(u)**2 - ratio*s*s*np.cos(2*u)))
@@ -130,7 +130,7 @@ def exposure():
 # 周期为 64 nm 的 3/8 占空比二值光栅。仅 0、±1 级通过。
 P, A = 64., 3/8
 B = 2*np.sin(pi*A)/pi
-SLOPE = 2*pi/WL*(sqrt(1-(WL/P)**2)-1)
+SLOPE = 2*pi/WL*(1-sqrt(1-(WL/P)**2))
 
 
 def line_image(x, focus, amplitude=B):

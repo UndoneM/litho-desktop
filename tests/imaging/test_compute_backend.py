@@ -185,27 +185,107 @@ class ResponseTests(unittest.TestCase):
         build.assert_called_once()
         self.assertTrue(all(np.shares_memory(values[0], v) for v in values))
 
-    def test_waiter_receives_failure_and_can_retry(self):
+    def test_waiter_cancels_while_owner_is_running(self):
+        started, finish, polling, stop = Event(), Event(), Event(), Event()
+
+        def solve():
+            started.set()
+            self.assertTrue(finish.wait(5))
+            return np.array([7])
+
+        def cancel():
+            # 回调可重入查询缓存，且只有加入等待后才通知主线程。
+            if backend.response_cache_info()["hits"]:
+                polling.set()
+            return stop.is_set()
+
+        with ThreadPoolExecutor(3) as pool:
+            owner = pool.submit(backend.cached_response, 1, solve)
+            try:
+                self.assertTrue(started.wait(5))
+                waiter = pool.submit(backend.cached_response, 1, self.fail, cancel=cancel)
+                self.assertTrue(polling.wait(2))
+                other = pool.submit(backend.cached_response, 1, self.fail)
+                stop.set()
+                with self.assertRaises(InterruptedError):
+                    waiter.result(timeout=2)
+                self.assertFalse(owner.done())
+            finally:
+                finish.set()
+            value = owner.result(timeout=5)
+            self.assertTrue(np.shares_memory(value, other.result(timeout=5)))
+        assert_array_equal(backend.cached_response(1, self.fail), [7])
+
+    def test_waiters_share_retry_after_owner_cancel(self):
+        started, stop = Event(), Event()
+        joined = Barrier(4, timeout=5)
+        retry = Mock(return_value=np.array([2]))
+        wait_response = backend._wait_response
+
+        def wait(future, cancel):
+            if not stop.is_set():
+                joined.wait()
+            return wait_response(future, cancel)
+
+        def solve():
+            started.set()
+            self.assertTrue(stop.wait(5))
+            raise InterruptedError("owner cancelled")
+
+        with patch.object(backend, "_wait_response", wait), ThreadPoolExecutor(4) as pool:
+            owner = pool.submit(backend.cached_response, 1, solve)
+            self.assertTrue(started.wait(5))
+            first = pool.submit(backend.cached_response, 1, retry)
+            second = pool.submit(backend.cached_response, 1, retry, lambda: False)
+            cancelled = pool.submit(backend.cached_response, 1, self.fail, stop.is_set)
+            joined.wait()
+            stop.set()
+            with self.assertRaisesRegex(InterruptedError, "owner cancelled"):
+                owner.result(timeout=5)
+            with self.assertRaisesRegex(InterruptedError, "电磁响应"):
+                cancelled.result(timeout=5)
+            a, b = first.result(timeout=5), second.result(timeout=5)
+        retry.assert_called_once()
+        self.assertTrue(np.shares_memory(a, b))
+        self.assertFalse(a.flags.writeable)
+        assert_array_equal(backend.cached_response(1, self.fail), [2])
+
+    def test_waiter_receives_factory_timeout(self):
         started, waiter = Event(), Event()
 
         def solve():
             started.set()
             self.assertTrue(waiter.wait(5))
-            raise InterruptedError("cancelled")
+            raise TimeoutError("factory timeout")
 
         class WaitingFuture(backend.Future):
-            def result(self, timeout=None):
+            def exception(self, timeout=None):
                 waiter.set()
-                return super().result(timeout=5)
+                return super().exception(timeout=timeout)
 
         with patch.object(backend, "Future", WaitingFuture), ThreadPoolExecutor(2) as pool:
             first = pool.submit(backend.cached_response, 1, solve)
             self.assertTrue(started.wait(5))
-            second = pool.submit(backend.cached_response, 1, self.fail)
+            second = pool.submit(backend.cached_response, 1, self.fail, lambda: False)
             for job in (first, second):
-                with self.assertRaisesRegex(InterruptedError, "cancelled"):
+                with self.assertRaisesRegex(TimeoutError, "factory timeout"):
                     job.result(timeout=5)
         assert_array_equal(backend.cached_response(1, lambda: np.eye(2)), np.eye(2))
+
+    def test_cancel_before_hit_and_during_factory(self):
+        stop = Event()
+
+        def solve():
+            stop.set()
+            return np.array([1])
+
+        with self.assertRaises(InterruptedError):
+            backend.cached_response(1, solve, stop.is_set)
+        self.assertEqual(backend.response_cache_info()["entries"], 0)
+        backend.cached_response(1, lambda: np.array([2]))
+        with self.assertRaises(InterruptedError):
+            backend.cached_response(1, self.fail, cancel=stop.is_set)
+        assert_array_equal(backend.cached_response(1, self.fail), [2])
 
     def test_clear_during_solve(self):
         started, finish = Event(), Event()

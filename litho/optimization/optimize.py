@@ -18,6 +18,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from litho.core import precision
+from litho.imaging import compute_backend
 import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.source as source
@@ -55,20 +56,26 @@ def _errors(goal, binary, roi, area):
                 full_error_nm2=np.count_nonzero(binary != goal)*area)
 
 
-def _smooth(a, sigma):
+def _smooth(a, sigma, backend="cpu"):
     # 周期边界与曝光、胶扩散一致。大半径使用频域高斯滤波。
     if sigma <= 8:
         return ndi.gaussian_filter(a, sigma, mode="wrap")
+    if backend != "cpu":
+        cfg = {"compute_backend": backend}
+        spectrum = compute_backend.fft2(a, cfg)
+        ndi.fourier_gaussian(spectrum, sigma, output=spectrum)
+        return compute_backend.fft2(spectrum, cfg, inverse=True).real.copy()
+    # CPU 沿用实数半谱，减少大网格的内存峰值。
     from scipy import fft
     spectrum = fft.rfft2(a)
     ndi.fourier_gaussian(spectrum, sigma, n=a.shape[1], output=spectrum)
     return fft.irfft2(spectrum, s=a.shape)
 
 
-def _edge_trials(main, residual, px, scale):
+def _edge_trials(main, residual, px, scale, backend="cpu"):
     # 正残差表示漏印，在邻域内扩张。每轮最多移动约一个光学尺度的 1/10。
     radius = max(1, round(.1*scale/px))
-    signal = _smooth(residual, max(.6, .12*scale/px))
+    signal = _smooth(residual, max(.6, .12*scale/px), backend)
     for r in dict.fromkeys((radius, max(1, radius//2), 1)):
         size = 2*r+1
         trial = np.where(signal > .02, ndi.maximum_filter(main, size, mode="wrap"),
@@ -82,7 +89,7 @@ def _edge_trials(main, residual, px, scale):
             yield trial
 
 
-def _end_trials(main, goal, residual, px, scale):
+def _end_trials(main, goal, residual, px, scale, backend="cpu"):
     """从固定目标识别孤立矩形线端和任意直角凸角。"""
     labels, _ = ndi.label(goal)
     heads = np.zeros_like(goal)
@@ -98,7 +105,7 @@ def _end_trials(main, goal, residual, px, scale):
             if target[(end+sign) % len(goal), across].any():
                 continue
             view[end, across] = True
-    signal = _smooth(residual, max(.6, .08*scale/px))
+    signal = _smooth(residual, max(.6, .08*scale/px), backend)
     heads &= signal > .02
     # 每个 2×2 邻域只有一个亮像素时，该亮像素为凸角。
     corners = np.zeros_like(goal)
@@ -118,7 +125,7 @@ def _end_trials(main, goal, residual, px, scale):
                 yield kind, np.maximum(main, patch)
 
 
-def _assist_trials(main, goal, bars, residual, px, scale, iteration, minimum=1):
+def _assist_trials(main, goal, bars, residual, px, scale, iteration, minimum=1, backend="cpu"):
     occupied = (main > 0) | goal
     if not occupied.any() or occupied.all():
         return
@@ -129,7 +136,7 @@ def _assist_trials(main, goal, bars, residual, px, scale, iteration, minimum=1):
     del padded
     allowed = ndi.maximum_filter(bars, 2*width+3, mode="wrap") == 0 if bars.any() else True
     # 沿局部欠印处的外法线尝试辅助段，无需将任意轮廓拆成矩形。
-    signal = _smooth(residual, max(.6, .15*scale/px))
+    signal = _smooth(residual, max(.6, .15*scale/px), backend)
     reach = max(1, round(.85*scale/px))
     near = ndi.maximum_filter(signal, 2*reach+1, mode="wrap") > .035
     # 轴向投影截去环绕端头的弧段，优先尝试分离的平行条。
@@ -267,13 +274,23 @@ def run(c, mask, progress, cancel):
         c = dict(c, jones_on=True)
     if isinstance(c.get("source_jones"), np.ndarray):
         c = dict(c, source_jones=c["source_jones"].tolist())
-    em = c.get("em_on", False)
-    order = c.get("rcwa_order", 3)
-    top_k = c.get("opt_verify_top_k", 0) if em else 0
     grid = _number(c, "n", 256)
     if grid < 2 or not grid.is_integer():
         raise ValueError("n 须为不小于 2 的整数")
     n = int(grid)
+    em = c.get("em_on", False)
+    backend = c.get("compute_backend", "cpu")
+    if em:
+        # 仅显示时补齐缺省值，保留与原配置复算一致的电磁响应缓存键。
+        c = dict(c, n=n)
+        settings = {**precision.defaults(), **c}
+        order = settings["rcwa_order"]
+        rcwa_method = settings["rcwa_method"]
+        solver = precision.RCWA_METHODS[rcwa_method] + " RCWA"
+        truncation = f"±{order}"
+        if settings["rcwa_adaptive"]:
+            truncation = f"自适应上限 ±{order}，容差 {settings['rcwa_tol']:g}"
+    top_k = c.get("opt_verify_top_k", 0) if em else 0
     if np.iscomplexobj(mask):
         raise ValueError("优化仅支持实振幅掩模")
     main = np.array(mask, dtype=float, copy=True)
@@ -332,7 +349,7 @@ def run(c, mask, progress, cancel):
             excluded = int((~keep).sum())
             pool = pool[keep]
         points=illum.start(c,pool)
-        note = f" · RCWA ±{order} 排除 {excluded} 个未覆盖方向" if em else ""
+        note = f" · {solver} {truncation} 排除 {excluded} 个未覆盖方向" if em else ""
         report(0.,f"自由照明 · {len(pool)} 个可用方向 · 起始正权 {len(points)} 个"+note)
     else:
         points,dark=_initial_source(c,expand)
@@ -344,10 +361,17 @@ def run(c, mask, progress, cancel):
     fixed_xy = points[:, :2].copy() if states else None
     if em:
         count = len(pool) if pool is not None else len(points)
-        cost = (f"RCWA ±{order} · 每方向 {(2*order+1)**2} 个二维级次 · {count} 个方向"
-                f" × {len(focuses)} 个焦面 · {rounds} 轮 · 逐掩模逐源求解可能耗时较长，可取消")
+        cost = f"{solver} {truncation} · 单次最多 {(2*order+1)**2} 个二维级次"
+        if rcwa_method != "full":
+            from litho.imaging.rcwa_tiles import tile_geometry
+            side, overlap, tiles = tile_geometry(c, n)
+            cost += f" · {tiles}×{tiles} 块，边长 {side} px（含每侧重叠 {overlap} px）"
+            if rcwa_method == "hybrid":
+                cost += f" · 严格块比例 {settings['rcwa_fraction']:.1%}"
+        cost += (f" · {count} 个方向 × {len(focuses)} 个焦面 · {rounds} 轮"
+                 f" · 后端 {backend} · 逐掩模逐源求解可能耗时较长，可取消")
         if top_k and (c.get("opc_on") or c.get("sraf_on")):
-            cost += f" · OPC/SRAF 先关闭 RCWA 预筛，每阶段最多全精度复核 {top_k} 个"
+            cost += f" · OPC/SRAF 先关闭 RCWA 预筛，每阶段最多按原配置复核 {top_k} 个"
         elif count > 16 or order >= 4:
             cost += " · 建议少量固定源 locked、单轮、opt_verify_top_k=3"
         report(0., cost)
@@ -377,21 +401,40 @@ def run(c, mask, progress, cancel):
             raise ValueError("当前 Optics 缺少逐源清场 clear_by_source，无法复核 Jones/TMM/RCWA")
         return engine
 
+    warned = False
+
+    def diagnose(engine):
+        # 同一掩模与照明的多个焦面共享电磁响应。未入选的候选也可能影响排序。
+        nonlocal warned
+        message, unconverged = illum.rcwa_report(engine)
+        if unconverged and not warned:
+            warned = True
+            note = f"优化中存在未收敛的 RCWA 求解，候选排序可能受影响 · {message}"
+            if progress:
+                report(last_report[0], note)
+            else:
+                warnings.warn(note, stacklevel=3)
+        return message
+
     def evaluate(a, p, b):
         engine = make(np.maximum(a, b), p)
         guard = ndi.maximum_filter(b, 3, mode="wrap") if b.any() else None
         worst = full = loss = peak = 0.
         conditions = []
         nominal = None
+        diagnostic = ""
         # 与平均损失使用相同工况，标称无误差时仍可发现窗口边缘的漏印。
         residual = np.zeros_like(a)
-        for z in focuses:
+        for index, z in enumerate(focuses):
             check()
             image = engine.image(z)
             if not np.isfinite(image).all():
                 raise ValueError("曝光强度出现非有限值")
-            if top_k and z == focus:
-                nominal = image
+            if index == 0:
+                if em:
+                    diagnostic = diagnose(engine)
+                if top_k:
+                    nominal = image
             for d in doses:
                 check()
                 result = resist.develop(cfg, image, d, stochastic=False)
@@ -412,14 +455,19 @@ def run(c, mask, progress, cancel):
                 conditions.append(dict(focus=z, dose=d, **errors))
         metrics = dict(**conditions[0], loss=loss/len(conditions), worst_nm2=worst,
                        full_worst_nm2=full, sraf_peak=peak, conditions=conditions)
+        if diagnostic:
+            metrics["rcwa_report"] = diagnostic
         residual[roi] /= len(conditions)
         return metrics, residual, nominal
 
     stages = [name for key, name in (("smo_on", "光源"), ("opc_on", "边缘"), ("sraf_on", "辅助图形"))
               if c.get(key, False)]
     def summary(metrics):
-        return (f"标称错印 {metrics['error_nm2']:.6g} nm²，最坏 {metrics['worst_nm2']:.6g} nm²，"
+        text = (f"标称错印 {metrics['error_nm2']:.6g} nm²，最坏 {metrics['worst_nm2']:.6g} nm²，"
                 f"损失 {metrics['loss']:.6g}")
+        if metrics.get("rcwa_report"):
+            text += " · " + metrics["rcwa_report"]
+        return text
 
     report(.01, f"计算原始曝光误差 · {len(focuses)*len(doses)} 个工况")
     current, residual, nominal = evaluate(main, points, bars)
@@ -441,7 +489,8 @@ def run(c, mask, progress, cancel):
                 combined = np.maximum(main, bars)
                 if pool is not None:
                     def info(t):report(.05+.94*step/total,label+" · "+t)
-                    yield from illum.proposals(cfg,pool,points,combined,goal,roi,make,focuses,doses,check,info)
+                    yield from illum.proposals(cfg, pool, points, combined, goal, roi, make,
+                                               focuses, doses, check, info, diagnose if em else None)
                     return
                 for p in _source_trial(points, combined, residual, make, focus, check, cfg):
                     yield "调权", p
@@ -454,13 +503,14 @@ def run(c, mask, progress, cancel):
                         yield from segment_opc.proposals(main,goal,residual,roi,px,scale,width,gap,bar,bars)
                     yield from mask_rules.structured(main,goal,residual,roi,px,scale,rule,width,gap,bar,bars)
                     return
-                for a in _edge_trials(main, residual, px, scale):
+                for a in _edge_trials(main, residual, px, scale, backend):
                     yield "移边", a
-                yield from _end_trials(main, goal, residual, px, scale)
+                yield from _end_trials(main, goal, residual, px, scale, backend)
             else:
                 if constrained:
                     yield from assist_rules.proposals(main,goal,bars,residual,roi,px,scale,i,width,gap,bar)
-                for b in _assist_trials(main, goal, bars, residual, px, scale, i, bar if constrained else 1):
+                for b in _assist_trials(main, goal, bars, residual, px, scale, i,
+                                        bar if constrained else 1, backend):
                     if constrained:b=mask_rules.straight_bars(b,bars,roi,bar,gap,main,width)
                     yield "辅助条", b
 
@@ -476,9 +526,9 @@ def run(c, mask, progress, cancel):
                 check()
                 a, p, b = main, points, bars
                 if name == "光源":
-                    if em and len(trial) > len(points):
+                    if em and expand and len(trial) > len(points):
                         extra = trial[len(points):]
-                        if np.any(precision.required_orders(c, extra) > order):
+                        if np.any(precision.solver_orders(c, extra) > order):
                             uncovered += 1
                             continue
                     yield kind, a, trial, b
@@ -550,7 +600,7 @@ def run(c, mask, progress, cancel):
             # 候选总数未知，进度渐近阶段终点，无需提前生成所有掩模。
             substep = .45+.5*tested/top_k if screened else .95*tested/(tested+5)
             fraction = (step + substep)/total
-            detail = f" · RCWA 全精度复核 {len(p)} 个方向" if em else ""
+            detail = f" · {solver} 复核 {len(p)} 个方向" if em else ""
             report(.05+.94*fraction, f"{label} · 候选 {tested}（{kind}）"+detail)
             candidate = evaluate(a, p, b)
             if candidate is None:
@@ -576,9 +626,9 @@ def run(c, mask, progress, cancel):
                             removed_nm2=removed*area, sraf_nm2=int(bars.sum())*area, **current))
         decision = f"采纳{method}" if best else "保留原方案"
         if uncovered:
-            decision += f" · RCWA ±{order} 排除 {uncovered} 个未覆盖的扩展方案"
+            decision += f" · {solver} {truncation} 排除 {uncovered} 个未覆盖的扩展方案"
         if screened:
-            decision += f" · 预筛 {screened} 个，全精度复核 {tested} 个"
+            decision += f" · 预筛 {screened} 个，按原配置复核 {tested} 个"
         report(.05+.94*(step+.98)/total,
                f"{label} · 测试 {tested} 个，规则复核排除 {rejected} 个，辅助区超限 {unsafe} 个，无净改善 {dominated} 个，{decision} · {summary(current)}")
         if j == len(stages)-1:
@@ -591,7 +641,7 @@ def run(c, mask, progress, cancel):
     if stages:
         report(.992,f"主图增加 {np.count_nonzero((main>=.5)&~goal)*area:g} nm²，移除 {np.count_nonzero((main<.5)&goal)*area:g} nm²，辅助条 {bars.sum()*area:g} nm² · 正权方向 {len(points)} 个")
     if early:report(.997,early)
-    report(1., "优化完成")
+    report(1., "优化完成 · 搜索中有 RCWA 未收敛，请核对阶数和容差" if warned else "优化完成")
     return dict(mask=np.maximum(main, bars), source_points=points.tolist(), history=history,
                 initial_source_points=initial, source_basis=None if pool is None else pool.tolist(),
                 sraf=bars, before=history[0], after=history[-1])

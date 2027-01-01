@@ -140,12 +140,22 @@ RS = (   M²βS,    MβB,    −MβA)
 
 ## 结果字段与符号
 
+晶圆靠近物镜时离焦 f 为正，沿出射光传播方向的轴向位移为 ΔZ = −f。台面补偿已在 NCEz 中扣除。对每个缝内样本，先算传播离焦，再算近轴等效离焦（单位 nm）。
+
+```text
+NCEz = height − reference − 合成台面高度
+f = NCEz + c["focus"] + pos × c["scan_tilt"]
+f_eff = f + 4√3 × Z4 / NA²
+```
+
+Z4 为该位置和时刻的第四项 Fringe 系数（单位 RMS 基底，含所选方案的静态及动态响应）。正 Z4 增大等效离焦。若要抵消这一增量，所需的离焦改变量为负。[晶圆成像](IMAGE_API.md#轴向虚化横向波动与实际成像)用 f 和完整波前传播，等效离焦供补偿和诊断使用。
+
 令 `F` 为场数，`R,C` 为当前网格行列数，`S = samples × sub`。默认 96 场 A、5 个缝内样本。`extent` 可选 `"96"/"shift"/"87"/"single"/"custom"`。首场向 +Y，`route="nn"` 可重排后续场。场序按访问顺序，行从 −Y 到 +Y，列从 −X 到 +X，索引从 0 开始。
 
 - `grid, scheme, settings, model, reference, total` 分别为网格名、方案码、扫描设置副本、可调用面形模型、基准高度 nm、总时长 ms。`datum="center"/"zero"/"manual"` 分别取模型中心高度、零、`origin`。
 - `x, y, valid, height, ma, msd, focus_ma, focus_msd` 形状均为 `(F,R,C)`。全片坐标单位 mm，`valid` 表示半径 150 mm 内含边界。高度和离焦统计单位 nm，片外为 NaN。可选 `grid_dx, grid_dy` 是各场中心偏移，形状 `(F,)`。
 - `pos, weights` 为 `(S,)`，按缝内 Y 递增的小区中心归一化位置和中心列的归一化权重。`weights_by_x` 为 `(C,S)`，各列的权重和为 1。计算场内第 k 列的 MA、MSD 和成像时使用 `weights_by_x[k]`。`time, nce` 为 `(F,R,C,S)`，分别是绝对时刻 ms 和几何残差 nm，片外为 NaN。正扫样本时刻递减，反扫递增，无需翻转权重。
-- `NCEz = height − reference − 合成台面高度`，向上、向物镜为正。`ma, msd` 是 NCEz 的曝光加权均值、标准差。`focus_ma, focus_msd` 对逐样本的 `NCEz + focus + pos × scan_tilt − 4√3 × Z4 / NA²` 做相同统计，Z4 含该方案的静态及动态响应。仅一个正权样本时两种标准差均为 NaN。
+- `ma, msd` 是 NCEz 的曝光加权均值、标准差。`focus_ma, focus_msd` 对逐样本的 `f_eff` 做相同统计。仅一个正权样本时两种标准差均为 NaN。
 - `fields[i]` 给出中心 `x,y`、方向 `sign`、场内起止 Y `entry,exit`、匀速段起止时刻 `start,end` 和此前转场耗时 `transfer`。`path` 为 `(P,3)` 的绝对时间、弧缝顶点全片 X、Y，含转场和稳定段。总时长包括转场、等待、缓冲和扫描。
 - `curves[i]` 为合成台面样条，`trajectory[i]` 为匀速段 `(N,5)`，依次为时间 ms、场内 Y mm、Z nm、X 和 Y 方向斜率 μrad。`commands[i]` 在方案 0～2 为 `None`，方案 3、4 为同时间节点的 `(N,46)` 动态增量。前 30 列按 M1、M2、M3、M4、M6 各 Tx、Ty、Tz、Rx、Ry、Rz 排列，后 16 列仅方案 4 启用。
 - `etc` 在方案 0、1 为 `None`。其余方案的 `etc.static` 为 30 项静态指令，已计入 `etc.wave`，形状 `(C,S,64)`。`etc.sensitivity` 形状为 `(C,S,64,46)`，用于把动态增量映射到波前。

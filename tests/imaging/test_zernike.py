@@ -67,6 +67,19 @@ class WaveTests(unittest.TestCase):
         for d,g in ((1,x),(1j,y)):
             close((opd(p+d*1e-6)-opd(p-d*1e-6))/2e-6,.33*g,atol=2e-6)
 
+    def test_best_focus_cancels_equivalent_defocus(self):
+        na = .33
+        for z4 in (-.4, .4):
+            a = np.eye(64)[3]*z4
+            # f_eff = f + 4√3 Z4/NA²，最小弥散要求 f_eff = 0。
+            focus = -4*np.sqrt(3)*z4/na**2
+            close(z.xyz(a,na),[0.,0.,focus],atol=1e-13)
+            close(z.inverse([0.,0.,focus],na),a,atol=1e-13)
+            x,y,_ = z.rays(a,na,focus)
+            close([x,y],0.,atol=1e-13)
+            self.assertGreater(z.psf(a,na,focus=focus)[0].max(),
+                               z.psf(a,na,focus=-focus)[0].max())
+
     def test_psf(self):
         for n in (127,128,256):
             a = np.zeros(64)

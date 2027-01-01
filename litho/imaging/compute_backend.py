@@ -266,6 +266,27 @@ def _cost(value):
     return sys.getsizeof(value)
 
 
+def _check_cancel(cancel):
+    if cancel is not None and cancel():
+        raise InterruptedError("电磁响应计算已取消")
+
+
+def _wait_response(future, cancel):
+    """仅轮询自己的取消状态。计算方取消时返回 None，交给调用方重新竞争。"""
+    timeout = None if cancel is None else 0.05
+    while True:
+        try:
+            # exception() 返回工厂抛出的 TimeoutError，只有等待超时才会抛出它。
+            error = future.exception(timeout=timeout)
+        except TimeoutError:
+            _check_cancel(cancel)
+            continue
+        _check_cancel(cancel)
+        if isinstance(error, InterruptedError):
+            return None
+        return future.result()
+
+
 class _ResponseCache:
     """按字节淘汰，计算和等待都在锁外。清空后旧任务仍可返回，但不会重新入库。"""
 
@@ -287,26 +308,31 @@ class _ResponseCache:
             return dict(entries=len(self.entries), bytes=self.used, max_bytes=self.max_bytes,
                         hits=self.hits, misses=self.misses)
 
-    def get(self, key, factory):
-        with self.lock:
-            if key in self.entries:
-                self.hits += 1
-                self.entries.move_to_end(key)
-                return self.entries[key][0]
-            job = self.pending.get(key)
-            if job is None:
-                self.misses += 1
-                future = Future()
-                owner = self.pending[key] = (get_ident(), future)
-            else:
+    def get(self, key, factory, cancel=None):
+        while True:
+            _check_cancel(cancel)
+            with self.lock:
+                if key in self.entries:
+                    self.hits += 1
+                    self.entries.move_to_end(key)
+                    return self.entries[key][0]
+                job = self.pending.get(key)
+                if job is None:
+                    self.misses += 1
+                    future = Future()
+                    owner = self.pending[key] = (get_ident(), future)
+                    break
                 if job[0] == get_ident():
                     raise RuntimeError("不能递归计算同一响应")
                 self.hits += 1
-        if job is not None:
-            return job[1].result()
+            value = _wait_response(job[1], cancel)
+            if value is not None:
+                return value
 
         try:
-            value = _snapshot(factory())
+            value = factory()
+            _check_cancel(cancel)
+            value = _snapshot(value)
             # 键建议用物理参数元组和掩模摘要。另为映射、数组视图等预留开销。
             cost = _cost(key) + _cost(value) + 512
             with self.lock:
@@ -330,9 +356,13 @@ class _ResponseCache:
 _responses = _ResponseCache(128 << 20)
 
 
-def cached_response(key, factory):
-    """按含源点及完整物理参数的可哈希键复用只读响应。factory 无参数。"""
-    return _view(_responses.get(key, factory))
+def cached_response(key, factory, cancel=None):
+    """按含源点及完整物理参数的可哈希键复用只读响应。
+
+    cancel() 为真时仅中止本次调用。计算方取消后，其余调用可用自己的
+    无参 factory 重试。长时间计算需在 factory 内自行检查取消。
+    """
+    return _view(_responses.get(key, factory, cancel))
 
 
 def clear_response_cache():

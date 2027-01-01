@@ -12,6 +12,8 @@
 
 图像为 n × n 数组，默认 n = 256，可选 128、256、512、1024、2048。默认边长 `size` 为 256 nm。像素中心坐标为 `(arange(n) - (n-1)/2) * size/n`。掩模振幅用 float64 表示，0 暗、1 亮。H 为水平亮线，V 为竖直亮线。
 
+**V2.1 离焦约定**　晶圆靠近物镜为正离焦 f，沿出射光传播方向的轴向位移 ΔZ = −f。令 k = 2π/λ，q = √(1 − NA²ρ²)，波前光程差为 W。略去公共相位后，传播相位为 `φ = k f(1 − q) + kW`。第四项 Fringe 系数 Z4 即 `coeff[3]`，单位 nm。近轴等效离焦 `f_eff = f + 4√3 Z4/NA²` 用于诊断，传播时保留 f 与完整 W。详见[模型手册](HANDBOOK.md#从掩模到空间像)。
+
 ## 曝光成像
 
 **layout.raster**(c) -> np.ndarray (n,n) 透光率0~1振幅。pattern='H'/'V'/'HV'/'dot'/'custom'，cd=20,gap=24,count=3,length=110，HV 坐标约定：H中心(-size/4,0)，V中心(+size/4,0)，H沿X长不超过size*.45，V组总宽不超过size*.46，超限提示；count每组。custom数据键 layout。cad_ui.edit。

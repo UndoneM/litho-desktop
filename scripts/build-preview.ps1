@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $source = Join-Path $root 'native\gds_preview.cpp'
 $work = Join-Path $root 'tmp\native'
-if ($ReleaseBuild) { $work = Join-Path $root 'tmp\v200\native' }
+if ($ReleaseBuild) { $work = Join-Path $root 'tmp\v210\native' }
 $exe = Join-Path $work 'gds_preview.exe'
 if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "缺少源文件 $source" }
 

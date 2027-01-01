@@ -93,10 +93,13 @@ def fields(c):
 
 
 def sensitivity(na=.33):
-    """分部积分得到满瞳平均斜率与最小均方弥散焦移。"""
+    """满瞳平均斜率与近轴最小均方弥散所需的晶圆焦移（向物镜为正）。
+
+    纯 Z4 时等效离焦为 f + 4√3 Z4/NA²，第三行给出使其归零的 f。
+    """
     na = _positive(na)
     m = np.array([m for _,m in MODES])
-    s = np.array([(m==1)/na,(m==-1)/na,4*(m==0)/na**2])*NORM
+    s = np.array([(m==1)/na,(m==-1)/na,-4*(m==0)/na**2])*NORM
     s[:,0] = 0
     return s
 
@@ -123,7 +126,7 @@ def rays(coeff,na=.33,focus=0.,samples=24):
     u,w = np.polynomial.legendre.leggauss(samples)
     t = np.arange(4*samples)*np.pi/(2*samples)
     z = np.sqrt((1+u[:,None])/2)*np.exp(1j*t)
-    grad = -float(_array(focus,()))*na*z
+    grad = float(_array(focus,()))*na*z
     for i in np.flatnonzero(a):
         n,m = MODES[i]
         k = abs(m)
@@ -154,7 +157,7 @@ def psf(coeff,na=.33,wavelength=13.5,focus=0.,n=256,shift=(0.,0.)):
         raise ValueError("真空标量模型要求 NA ≤ 1")
     a[1:3] += _array(shift,(2,))*na/2
     t = (na*r)**2
-    defocus = -t/(1+np.sqrt(np.maximum(0,1-t)))
+    defocus = t/(1+np.sqrt(np.maximum(0,1-t)))
     opd = wave(r,np.arctan2(y,x),a)+float(_array(focus,()))*defocus
     cycles = opd/wl - (x+y)*(.5 if n%2==0 else 0)/n
     pupil = np.zeros((n,n),complex)

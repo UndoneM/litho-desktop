@@ -1,12 +1,15 @@
 """Bridge periodic mask scattering, projection-pupil Jones matrices and Abbe imaging."""
 from hashlib import blake2b
 from copy import deepcopy
+from collections import OrderedDict
+import json
 
 import numpy as np
 
-from litho.core.precision import check_coverage
+from litho.core import precision
 from litho.imaging import jones
 from litho.imaging.compute_backend import cached_response
+from litho.imaging.rcwa_linalg import capture_backends
 
 
 def _frozen(v):
@@ -18,7 +21,111 @@ def _frozen(v):
 
 
 _MASK_KEYS = ("size", "mag", "angle", "mask_axis", "na", "wavelength", "mask_height",
-              "absorber_n", "absorber_k", "ml_pairs", "ml_layers", "ml_substrate", "rcwa_order")
+              "absorber_n", "absorber_k", "ml_pairs", "ml_layers", "ml_substrate",
+              "compute_backend", "rcwa_order", "rcwa_method", "rcwa_adaptive",
+              "rcwa_tol", "rcwa_tile_nm", "rcwa_overlap", "rcwa_fraction")
+
+
+def _solve(c, mask, sx, sy, cancel):
+    from . import rcwa
+    from .rcwa_adaptive import solve_adaptive
+
+    method = c.get("rcwa_method", "full")
+    adaptive = c.get("rcwa_adaptive", False)
+    stats = dict(order=0, min_order=precision.MAX_ORDER, checked=0, failed=0, reused=0,
+                 error=None, converged=None, method=method, adaptive=adaptive)
+    # 仅在同一照明点、同一物理尺寸、加窗前按块复用。最多约 27 MiB。
+    repeated = OrderedDict()
+
+    def local(cfg, patch, u, v, stop):
+        rcwa._check(stop)
+        if method != "full":
+            key = blake2b(np.ascontiguousarray(patch), digest_size=24).digest()
+            if key in repeated:
+                repeated.move_to_end(key)
+                stats["reused"] += 1
+                return repeated[key]
+        if adaptive:
+            matrix, record = solve_adaptive(cfg, patch, u, v, stop, rcwa.solve)
+            if record["reason"] == "insufficient_coverage":
+                raise ValueError("局部 RCWA 未覆盖通光级次，请检查分区和阶数。")
+            stats["checked"] += 1
+            if not record["converged"]:
+                stats["failed"] += 1
+            if record["error"] is not None:
+                stats["error"] = max(stats["error"] or 0., record["error"])
+            stats["converged"] = stats["failed"] == 0
+            if method == "full":
+                stats.update(record)
+            elif record["reason"] == "solver_failed":
+                stats["message"] = record.get("message", "局部模态求解失败")
+        else:
+            matrix = rcwa.solve(cfg, patch, u, v, stop)
+        used = matrix.shape[0] // 2
+        stats["order"] = max(stats["order"], used)
+        stats["min_order"] = min(stats["min_order"], used)
+        if method != "full":
+            if len(repeated) >= 256:
+                repeated.popitem(last=False)
+            repeated[key] = matrix
+        return matrix
+
+    rcwa._check(cancel)
+    with capture_backends() as backends:
+        if method == "full":
+            matrix = local(c, mask, sx, sy, cancel)
+        else:
+            from .rcwa_tiles import solve_tiles
+            matrix, info = solve_tiles(c, mask, sx, sy, cancel, local)
+            stats.update({k: v for k, v in info.items() if k not in stats})
+            if not stats["order"]:
+                stats["min_order"] = 0
+        stats["backend"] = " / ".join(sorted(backends)) or "均匀层解析解"
+    stats["spectrum_order"] = matrix.shape[0] // 2
+    rcwa._check(cancel)
+    return matrix, stats
+
+
+def solve_mask(c, mask, sx, sy, cancel=None):
+    """逐源诊断入口，谱的索引中心由返回矩阵尺寸决定。"""
+    from .rcwa import _check
+    _check(cancel)
+    precision.validate_rcwa(c)
+    mask = np.asarray(mask)
+    if mask.ndim != 2 or not mask.size or mask.shape[0] != mask.shape[1]:
+        raise ValueError("成像窗口须为非空正方形")
+    if not np.all((mask == 0) | (mask == 1)):
+        raise ValueError("RCWA 需要 0/1 二值掩模")
+    c = dict(c, n=mask.shape[0])
+    precision.check_coverage(c, [[sx, sy]])
+    return _solve(c, np.ascontiguousarray(mask.real, dtype=np.uint8), sx, sy, cancel)
+
+
+def format_reports(reports):
+    if not reports:
+        return ""
+    rows = list(reports.values())
+    method = rows[0]["method"]
+    name = precision.RCWA_METHODS[method]
+    lo = min(r["min_order"] for r in rows)
+    hi = max(r["order"] for r in rows)
+    parts = [f"RCWA {name} · {len(rows)} 个源",
+             f"实际 h = {lo}" + (f"–{hi}" if hi > lo else "") if hi else "仅解析项"]
+    if method != "full":
+        parts.append(f"每源局部 RCWA {rows[0]['strict_tiles']}/{rows[0]['total_tiles']} 块")
+        parts.append(f"重复块累计复用 {sum(r['reused'] for r in rows)} 次")
+    if rows[0]["adaptive"]:
+        checked = sum(r["checked"] for r in rows)
+        failed = sum(r["failed"] for r in rows)
+        errors = [r["error"] for r in rows if r["error"] is not None]
+        if checked:
+            parts.append(f"{failed}/{checked} 次未确认收敛" if failed else "通光复谱连续两次达标")
+            if errors:
+                parts.append(f"最大末次相对变化 {max(errors):.3%}")
+            if any(r.get("message") for r in rows):
+                parts.append("有数值求解失败，保留最后有效阶")
+    parts.extend(sorted({r["backend"] for r in rows}))
+    return " · ".join(parts)
 
 
 class Electromagnetic:
@@ -38,6 +145,8 @@ class Electromagnetic:
         self.cancel = cancel
         self.em = c.get("em_on", False)
         self.order = c.get("rcwa_order", 3)
+        self.reports = {}
+        self.on_source = None
         if c.get("jones_on", True) and c.get("source_jones") is not None:
             states = c["source_jones"]
             self.per_source = len(states) > 0
@@ -47,9 +156,8 @@ class Electromagnetic:
         if c.get("jones_on", True) and c.get("jones_map") is not None:
             self.c["jones_map"] = np.array(c["jones_map"], float, copy=True)
         if self.em:
-            if not (isinstance(self.order, (int, np.integer)) and 1 <= self.order <= 7):
-                raise ValueError("RCWA 阶数须为 1 到 7。")
-            check_coverage(c, beams)
+            precision.validate_rcwa(c)
+            precision.check_coverage(c, beams)
             if not np.all((mask == 0) | (mask == 1)):
                 raise ValueError("RCWA 需要 0/1 二值掩模，请先将灰度图转为二值版图。")
             self.mask = np.ascontiguousarray(mask.real, dtype=np.uint8)
@@ -77,13 +185,25 @@ class Electromagnetic:
     def vectors(self, index, x, y, z, i, j):
         mask_jones = None
         if self.em:
-            from .rcwa import solve, _geometry
+            from .rcwa import _geometry, _check
             sx, sy = self.beams[index, :2]
             key = ("pattern", self.key, self.mask_id, sx, sy)
-            matrix = cached_response(key, lambda: solve(self.c, self.mask, sx, sy, self.cancel))
-            if np.any(np.maximum(np.abs(i), np.abs(j)) > self.order):
+            def compute():
+                m, info = _solve(self.c, self.mask, sx, sy, self.cancel)
+                # 谱与诊断一起缓存，命中时保留真实阶数和未收敛警告。
+                raw = json.dumps(info, ensure_ascii=False, allow_nan=False,
+                                 default=lambda v: v.tolist()).encode("utf8")
+                return m, np.frombuffer(raw, dtype=np.uint8)
+            _check(self.cancel)
+            matrix, details = cached_response(key, compute, cancel=self.cancel)
+            _check(self.cancel)
+            self.reports[int(index)] = json.loads(details.tobytes())
+            if self.on_source is not None:
+                self.on_source(index, len(self.beams), self.reports[int(index)])
+            h = matrix.shape[0] // 2
+            if np.any(np.maximum(np.abs(i), np.abs(j)) > h):
                 raise ValueError("RCWA 截断不足，无法合成全部通光级次。")
-            mask_jones = matrix[j+self.order, i+self.order]
+            mask_jones = matrix[j+h, i+h]
             # 倏逝级参与近场耦合，没有向物镜传播的远场功率。
             u, v, step, _ = _geometry(self.c, sx, sy)
             mask_jones[np.hypot(u+step*i, v+step*j) >= 1.] = 0.

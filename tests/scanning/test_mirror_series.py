@@ -106,7 +106,7 @@ class MirrorSeries(unittest.TestCase):
             self.assertNotIn(ms, t)
             q = sample_at(t, values, ms)
             z4 = .12 + .08 * q[29] + .25 * q[45]
-            focus = 10. - 4 * np.sqrt(3) / .33**2 * z4
+            focus = 10. + 4 * np.sqrt(3) / .33**2 * z4
             self.assertAlmostEqual(focus, result["focus_ma"][point], places=11)
 
     def test_interpolation_clamping_and_independent_arrays(self):

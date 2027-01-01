@@ -7,6 +7,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 from scipy import ndimage as ndi
 
+from litho.core import precision
 import litho.imaging.source as source
 import litho.imaging.resist as resist
 
@@ -39,17 +40,30 @@ def relative_clear(c, engine, xy):
     return power / engine.clear
 
 
+def rcwa_report(engine):
+    """在各光源完成第一次成像后读取，缓存命中时也保留解算诊断。"""
+    reports = getattr(getattr(engine, "electromagnetic", None), "reports", None)
+    if not reports:
+        return "", False
+    from litho.imaging.em_response import format_reports
+    return format_reports(reports), any(info.get("converged") is False for info in reports.values())
+
+
 def covered(c, beams, *, fixed=False):
     """仅对搜索池筛选方向，固定光源必须整体覆盖。"""
-    from litho.core.precision import required_orders
     order = c.get("rcwa_order", 3)
-    needed = required_orders(c, beams)
+    needed = precision.solver_orders(c, beams)
     keep = needed <= order
     if (fixed and not keep.all()) or not keep.any():
         limit = int(needed.max() if fixed else needed.min())
         what = "固定光源" if fixed else "搜索池所有方向"
-        advice = "请缩小视场或降低 NA" if limit > 7 else "请提高阶数或缩小视场"
-        raise ValueError(f"RCWA ±{order} 未覆盖{what}入瞳级次，至少需要 h={limit}（上限 7），{advice}")
+        local = c.get("rcwa_method", "full") != "full"
+        advice = "缩小分区边长或降低 NA" if local else "缩小视场、改用分区或降低 NA"
+        if limit <= precision.MAX_ORDER:
+            advice = "提高阶数上限，或" + advice
+        scope = "局部" if local else "全域"
+        raise ValueError(f"{scope} RCWA ±{order} 未覆盖{what}入瞳级次，至少需要 h={limit}"
+                         f"（上限 {precision.MAX_ORDER}），请{advice}")
     return keep
 
 
@@ -143,7 +157,7 @@ def _objective(w,A,transmission,target,penalty,levels):
     return float(loss),g
 
 
-def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
+def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log,diagnose=None):
     check()
     if not np.ptp(mask):return
     px=c.get("size",256)/len(mask)
@@ -171,6 +185,8 @@ def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
             check()
             if k%interval==0 or k+1==len(xy):
                 log(f"逐方向曝光 · 焦面 {j+1}/{len(focuses)} · 方向 {k+1}/{len(xy)}")
+        if j == 0 and diagnose:
+            diagnose(engine)
     target=np.tile(goal.ravel()[ii],len(focuses))
     importance=np.tile(importance,len(focuses))
     importance/=importance.sum()*len(doses)

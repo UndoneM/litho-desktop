@@ -1,11 +1,11 @@
 r"""V2 小窗口独立交叉验证，在仓库根目录加载环境后运行。
 
-    . .\tmp\mirror196\env.ps1
+    $env:PYTHONPATH = (Resolve-Path .deps).Path
     python -B -m tools.verify_v2 --report
     python -B -m tools.verify_v2 film rcwa_uniform
 
 退出码 1 表示失败，2 表示仅有覆盖缺口，0 表示所选项全部通过。
---report 只写 tmp/v200/qa/verify_v2.json。无需 GUI、安装或外部数据。
+--report 只写 tmp/v210/qa/verify_v2.json。无需 GUI、安装或外部数据。
 """
 import argparse
 from copy import deepcopy
@@ -27,7 +27,7 @@ BASE = dict(n=128, size=64., wavelength=13.5, na=.33, mag=4., angle=6.,
             resist_on=True, blur=0., dose=34., threshold=12., contrast=8.)
 TAU = 2*np.pi
 CASES = {}
-QA = Path(__file__).resolve().parents[1]/"tmp/v200/qa"
+QA = Path(__file__).resolve().parents[1]/"tmp/v210/qa"
 
 
 class Gap(Exception):
@@ -93,7 +93,9 @@ def presets():
                     "em_on", "tmm_on"):
             if key in c:
                 require(validated.get(key) == c[key], f"校验覆盖手动值 {key}")
-    for h in (0, 8, 2.5, True):
+    for h in (1, 8, 20):
+        p.validate(dict(BASE, rcwa_order=h))
+    for h in (0, 21, 2.5, True):
         try:
             p.validate(dict(BASE, rcwa_order=h))
         except ValueError:
@@ -184,7 +186,7 @@ def vector_test(mode):
                 field = 0.
                 for m, a in ((-1, .16), (0, .5), (1, .16)):
                     v = np.ones(1) if i is None else lift(m*s, -m*s)[:, i]
-                    phase = TAU*f*np.sqrt(1-2*(m*s)**2)/c["wavelength"] - m*t
+                    phase = -TAU*f*np.sqrt(1-2*(m*s)**2)/c["wavelength"] - m*t
                     field += a*v[:, None, None]*np.exp(1j*phase)
                 ref += np.sum(abs(field)**2, axis=0)/len(indices)
             errors.append(error(engine.image(f), ref))
@@ -471,7 +473,7 @@ def coverage():
         h = int(np.maximum(abs(x), abs(y))[passed].max())
         require(p.required_order(c) == h, f"{size} nm 窗口应覆盖 ±{h}")
         needed.append(h)
-        c["rcwa_order"] = min(7, h-1)
+        c["rcwa_order"] = min(20, h-1)
         try:
             optics.Optics(c, np.ones((128, 128))).image()
         except ValueError as exc:
@@ -761,7 +763,7 @@ def line_image(f, dx=0.):
     n = BASE["n"]
     t = TAU*((np.arange(n)+.5)/n - .5 - dx/64)
     amp = 2*np.sin(np.pi*3/8)/(n*np.sin(np.pi/n))
-    phase = TAU*f/13.5*(np.sqrt(1-(13.5/64)**2)-1)
+    phase = TAU*f/13.5*(1-np.sqrt(1-(13.5/64)**2))
     row = abs(3/8 + amp*np.cos(t)*np.exp(1j*phase))**2
     return np.tile(row, (n, 1))
 
@@ -796,7 +798,7 @@ def exposure():
 def line_cd(f, dose):
     # 连续边界根，对照像素上显影后插值的 CD，容差为 0.1 个像素。
     a = 3/8
-    phase = TAU*f/13.5*(np.sqrt(1-(13.5/64)**2)-1)
+    phase = TAU*f/13.5*(1-np.sqrt(1-(13.5/64)**2))
     b = 2*np.sin(np.pi*a)/np.pi
     r = (np.sqrt(12/dose-(a*np.sin(phase))**2)-a*np.cos(phase))/b
     return 64/np.pi*np.arccos(r)
@@ -906,7 +908,7 @@ def high_test(mode):
     u, v = np.meshgrid(np.linspace(-1, 1, 4), np.linspace(-1, 1, 4))
     wave[3] += .15*np.exp(-((x/13-u)**2+v**2)/.36).ravel() @ q[30:]
     geom = e["nce"][0, row, col, 0]
-    focus = geom - 4*np.sqrt(3)/c["na"]**2*wave[3]
+    focus = geom + 4*np.sqrt(3)/c["na"]**2*wave[3]
     local = wafer.local(c, e, index)
     error(e["focus_ma"][0, row, col], focus, 1e-8)
     error(local["effective_focus"], focus, 1e-8)
@@ -918,7 +920,7 @@ def high_test(mode):
     field = 0.
     for m in (-1, 0, 1):
         s = m*13.5/64
-        opd = fringe_x(wave, s/c["na"]) + geom*(np.sqrt(1-s*s)-1)
+        opd = fringe_x(wave, s/c["na"]) + geom*(1-np.sqrt(1-s*s))
         # 独立光栅的中心在 5.5/16，版图中心在 63.5/128。
         phase = opd/13.5 + m*((63.5-np.arange(128))/128 - 5.5/16)
         vec = lift(s, 0.) @ matrices[m+1, :, 1]

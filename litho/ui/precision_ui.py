@@ -2,14 +2,17 @@
 import json
 import math
 import os
+from decimal import Decimal
 from pathlib import Path
 
+import numpy as np
 from PySide6 import QtWidgets as Q
-from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtCore import QEvent, QLocale, QSignalBlocker, Qt
 from PySide6.QtGui import QFontDatabase
 
 from litho.core import config, precision
 from litho.imaging import source
+from litho.ui.model_bar import BACKEND_SCOPE, rcwa_status
 
 
 _STYLE = """
@@ -30,9 +33,11 @@ QTabWidget::pane, QScrollArea { border:0; }
 QTabBar::tab { background:#dae5ed; padding:8px 13px; color:#48647a; margin-right:3px;
                border-top-left-radius:5px; border-top-right-radius:5px; }
 QTabBar::tab:selected { background:#153f56; color:white; }
-QComboBox, QLineEdit, QSpinBox, QPlainTextEdit { background:white; color:#19334a;
+QComboBox, QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit { background:white; color:#19334a;
     border:1px solid #c6d4df; padding:4px; border-radius:4px; }
-QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color:#00887f; }
+QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color:#00887f; }
+QDoubleSpinBox:disabled, QCheckBox:disabled { color:#718496; }
+QDoubleSpinBox:disabled { background:#f1f4f6; }
 QPlainTextEdit { font-family:Consolas,'Microsoft YaHei UI'; font-size:14px; }
 """
 
@@ -52,9 +57,9 @@ _MODE_HINTS = {
     "high": "加入 RCWA、镜组追迹、动态灵敏度与成像 ETC，适合小窗口验证。",
 }
 _BACKENDS = {
-    "auto": "自动优先使用 GPU，失败时回退到 CPU。",
+    "auto": "小矩阵或 GPU 失败时用 CPU。",
     "cpu": "固定使用 CPU，不探测 GPU。",
-    "gpu": "强制使用 GPU，不可用时计算报错。",
+    "gpu": "强制 GPU，不可用时报错。",
 }
 
 
@@ -123,6 +128,14 @@ def _parse(text):
         raise ValueError(f"JSON 第 {exc.lineno} 行、第 {exc.colno} 列格式有误，请检查括号、逗号和双引号。") from exc
 
 
+class _DecimalBox(Q.QDoubleSpinBox):
+    def textFromValue(self, value):
+        # 允许导入高精度小数，常用输入只显示有效小数位。
+        locale = self.locale()
+        locale.setNumberOptions(locale.numberOptions() | QLocale.OmitGroupSeparator)
+        return locale.toString(value, "f", QLocale.FloatingPointShortest)
+
+
 class Editor(Q.QDialog):
     def __init__(self, parent, c):
         super().__init__(parent)
@@ -157,8 +170,9 @@ class Editor(Q.QDialog):
             self.mode_buttons[mode] = btn
         backend = self._combo("compute_backend", {"auto": "自动", "cpu": "CPU", "gpu": "GPU"})
         _row(bar, "精度预设", *self.mode_buttons.values(), None, "计算后端", backend)
-        self.backend_note = _label("", wrap=False)
-        _row(bar, _label("点击预设切换模型，随后可逐项调整。", wrap=False), None, self.backend_note)
+        backend.setToolTip(BACKEND_SCOPE)
+        self.backend_note = _label("")
+        bar.addWidget(self.backend_note)
         self.tabs = Q.QTabWidget()
         root.addWidget(self.tabs, 1)
         self._polarization()
@@ -178,11 +192,20 @@ class Editor(Q.QDialog):
                 widget.toggled.connect(self.refresh)
             elif isinstance(widget, Q.QComboBox):
                 widget.currentIndexChanged.connect(self.refresh)
-        self.controls["rcwa_order"].valueChanged.connect(self.refresh)
-        self.controls["ml_pairs"].valueChanged.connect(self.refresh)
+            elif isinstance(widget, Q.QAbstractSpinBox):
+                widget.valueChanged.connect(self.refresh)
+            if isinstance(widget, (Q.QComboBox, Q.QAbstractSpinBox)):
+                widget.installEventFilter(self)
         self.refresh()
         screen = self.screen().availableGeometry()
         self.resize(min(910, screen.width()-40), min(640, screen.height()-80))
+
+    def eventFilter(self, obj, event):
+        # 让滚轮继续滚动所在页面，避免经过阶数或方法控件时误改配置。
+        if event.type() == QEvent.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
 
     def _page(self, title):
         scroll = Q.QScrollArea()
@@ -216,6 +239,18 @@ class Editor(Q.QDialog):
         spin.setRange(low, high)
         spin.setValue(self.base[key])
         spin.setMinimumWidth(90)
+        return spin
+
+    def _decimal(self, key, title, low, high, step):
+        spin = self._control(key, _DecimalBox())
+        spin.setAccessibleName(title)
+        # 常规步进消除浮点尾差（混合块数会向上取整），保留载入值的全部小数位。
+        spin.setDecimals(max(12, -Decimal(str(self.base[key])).as_tuple().exponent))
+        spin.setRange(low, high)
+        spin.setSingleStep(step)
+        spin.setValue(self.base[key])
+        spin.setFixedWidth(106)
+        spin.setToolTip(f"{title}，范围 {low} 至 {high}")
         return spin
 
     def _real(self, key, title):
@@ -282,26 +317,52 @@ class Editor(Q.QDialog):
 
     def _rcwa(self):
         page = self._page("RCWA 掩模")
-        _row(page, self._check("em_on", "二维电磁衍射（RCWA）"), None,
-             self._check("mask3d_on", "几何阴影（非 RCWA）"))
-        page.addWidget(_label("二值掩模沿 X、Y 各保留 ±h 阶。吸收层复折射率 N = n + ik。"
-                             "厚度、入射角和方向沿用主窗口参数。"))
-        _row(page, "截断阶 h", self._int("rcwa_order", 1, 7), None,
-             "折射率 n", self._real("absorber_n", "吸收层折射率"), None,
-             "消光系数 k", self._real("absorber_k", "吸收层消光系数"))
+        method = self._combo("rcwa_method", precision.RCWA_METHODS)
+        method.setAccessibleName("RCWA 求解方法")
+        _row(page, self._check("em_on", "启用 RCWA"), method, None,
+             self._check("mask3d_on", "几何阴影（关闭 RCWA 时生效）"))
+        self.method_note = _label("")
+        page.addWidget(self.method_note)
+
+        order = self._int("rcwa_order", 1, precision.MAX_ORDER)
+        order.setToolTip("X、Y 各保留 ±h 阶。自适应时 h 为允许求解的最高阶。")
+        self.order_label = _label("", "caption", False)
+        self.order_label.setBuddy(order)
+        tol = self._decimal("rcwa_tol", "相对容差", .000001, .2, .001)
+        tol.setStepType(Q.QAbstractSpinBox.AdaptiveDecimalStepType)
+        tile = self._decimal("rcwa_tile_nm", "局部最大边长（含两侧重叠）/ nm", 8, 32768, 8)
+        overlap = self._decimal("rcwa_overlap", "每侧重叠比例", .05, .4, .05)
+        fraction = self._decimal("rcwa_fraction", "混合模式的严格求解块比例", .01, 1., .05)
+        grid = Q.QGridLayout()
+        page.addLayout(grid)
+        grid.setColumnStretch(2, 1)
+        grid.setColumnStretch(5, 1)
+        grid.addWidget(self.order_label, 0, 0)
+        grid.addWidget(order, 0, 1)
+        grid.addWidget(self._check("rcwa_adaptive", "自适应增阶"), 0, 3, 1, 2)
+        for row, col, title, box in ((0, 6, "相对容差", tol), (1, 0, "边长上限 / nm", tile),
+                                     (1, 3, "每侧重叠", overlap), (1, 6, "严格块比例", fraction)):
+            label = _label(title, "caption", False)
+            label.setBuddy(box)
+            grid.addWidget(label, row, col)
+            grid.addWidget(box, row, col+1)
         self.budget = _label("", "info")
         page.addWidget(self.budget)
-        page.addWidget(_label("通光覆盖只是最低要求，建议逐阶检查收敛。每源级次数 N = (2h + 1)²，"
-                             "稠密矩阵存储约随 N²、分解计算量约随 N³ 增长。请优先用小窗口和少量源点验证。"))
+        self.convergence = _label("")
+        page.addWidget(self.convergence)
+        page.addWidget(_label("每源 N = (2h + 1)² 级。存储随 N²、分解计算量随 N³ 增长。请先用小窗口和少量源点验证。"))
+        _row(page, "吸收层折射率 n", self._real("absorber_n", "吸收层折射率"), None,
+             "消光系数 k", self._real("absorber_k", "吸收层消光系数"), None)
+        page.addWidget(_label("二值掩模吸收层复折射率为 n + ik。厚度、入射角和方向沿用主窗口参数。"))
         _row(page, "优化候选复核上限 K", self._int("opt_verify_top_k", 0, 100000), None)
         page.addWidget(_label("K = 0 时全部候选用 RCWA 复核。K > 0 时 OPC / SRAF 每阶段先关闭 RCWA 预筛，"
                              "再对前 K 个候选完整复核，可能漏掉更优方案。SMO 仍用完整模型。"))
         page.addStretch()
         try:
-            self.nsrc = len(source.samples(self.base))
-            self.required = precision.required_order(self.base)
+            self.beams = source.samples(self.base)
+            self.nsrc = len(self.beams)
         except ValueError as exc:
-            self.required = self.nsrc = None
+            self.nsrc = None
             self.order_error = str(exc)
 
     def _mirrors(self):
@@ -370,7 +431,7 @@ class Editor(Q.QDialog):
                 out[key] = widget.isChecked()
             elif isinstance(widget, Q.QComboBox):
                 out[key] = widget.currentData()
-            elif isinstance(widget, Q.QSpinBox):
+            elif isinstance(widget, Q.QAbstractSpinBox):
                 out[key] = widget.value()
         return out
 
@@ -382,7 +443,7 @@ class Editor(Q.QDialog):
 
     def refresh(self):
         c = self._settings()
-        self.backend_note.setText(_BACKENDS[c["compute_backend"]])
+        self.backend_note.setText(_BACKENDS[c["compute_backend"]] + BACKEND_SCOPE)
         # 摘要只需要知道数组是否存在，不在每次击键时解析整张瞳图。
         for key in ("jones_map", "source_jones", "ml_layers"):
             if key in self.changed:
@@ -406,24 +467,86 @@ class Editor(Q.QDialog):
         self.controls["ml_pairs"].setEnabled("ml_layers" not in c)
         self.controls["tuned_coatings"].setEnabled(bool(c["tmm_on"] and not measured
                 and "ml_layers" not in c and c["ml_pairs"]))
+        self._refresh_rcwa(c)
+
+    def _rcwa_budget(self, c):
+        if self.nsrc is None:
+            raise ValueError(self.order_error)
+        orders = precision.solver_orders(c, self.beams)
+        required = int(orders.max())
         h = c["rcwa_order"]
-        if self.required is None:
-            message = f"无法评估通光阶数，请检查照明。{self.order_error}"
-            short = "无法评估 RCWA 阶数，请检查照明。"
+        size = c.get("size", 256.)
+        geometry = f"全域 {size:g} nm"
+        blocks = 1
+        if c["rcwa_method"] != "full":
+            from litho.imaging.rcwa_tiles import tile_geometry
+            n = c.get("n", 256)
+            side, margin, across = tile_geometry(c, n)
+            blocks = across**2
+            full = int(precision.required_orders(c, self.beams).max())
+            geometry += (f"（需 h ≥ {full}） · 局部 {size*side/n:.4g} nm（{side} px）"
+                         f" · 每侧重叠 {margin} px · {across} × {across} 块")
+            if c["rcwa_method"] == "hybrid":
+                # 与 rcwa_tiles 的选块预算一致，均匀块可少算。
+                blocks = math.ceil(blocks * c["rcwa_fraction"])
+                geometry += f" · 严格块 ≤ {blocks:,}"
+        count = (2*h + 1)**2
+        dim = 2*count
+        mib = dim**2 * 16 / 1024**2
+        # 每源从通光起阶（至少 1 阶）逐阶解到上限，忽略提前停止与复用。
+        solves = self.nsrc
+        if c["rcwa_adaptive"]:
+            solves = int(np.maximum(0, h + 1 - np.maximum(1, orders)).sum())
+        scope = "全域" if c["rcwa_method"] == "full" else "局部"
+        work = f"{self.nsrc} 个正权源 · {scope}通光至少需 h = {required}"
+        if h >= required:
+            work += f" · 每幅掩模最多 {solves * blocks:,} 次严格求解"
         else:
-            count = (2*h + 1)**2
-            message = (f"当前窗口 {c.get('size', 256):g} nm   ·   通光至少需 h = {self.required}   ·   已选 h = {h}\n"
-                       f"{self.nsrc} 个正权源 × 每源 {count} 级 = {self.nsrc*count:,} 个源与级次组合")
-            if self.required > h:
-                remedy = "已超上限 7，请缩小窗口" if self.required > 7 else f"请将 h 提至 {self.required} 或缩小窗口"
-                short = f"RCWA 需 h ≥ {self.required}，当前 h = {h}，禁止计算。{remedy}。"
-                message += "\n" + short
-            else:
-                short = f"RCWA 已覆盖通光级次   ·   h = {h}   ·   每源 {count} 级"
+            work += " · 当前阶数不足"
+        reference = (2*3 + 1)**2
+        ratio = (count / reference)**3
+        factor = f"{ratio:,.0f}" if ratio >= 100 else f"{ratio:.3g}"
+        cost = (f"最坏单次 h = {h} · 每源 {count} 级 · 复双精度矩阵 {dim} × {dim} · 每张 {mib:.3g} MiB"
+                f"\n稠密分解计算量约为 h = 3 的 {factor} 倍。峰值内存还需计入其他矩阵和工作区。")
+        return required, f"{geometry}\n{work}\n{cost}"
+
+    def _refresh_rcwa(self, c):
+        method = c["rcwa_method"]
+        local = method != "full"
+        adaptive = c["rcwa_adaptive"]
+        self.controls["mask3d_on"].setEnabled(not c["em_on"])
+        for key in ("rcwa_tile_nm", "rcwa_overlap"):
+            self.controls[key].setEnabled(local)
+        self.controls["rcwa_fraction"].setEnabled(method == "hybrid")
+        self.controls["rcwa_tol"].setEnabled(adaptive)
+        self.order_label.setText("阶数上限 h" if adaptive else "截断阶 h")
+        self.controls["rcwa_order"].setAccessibleName(self.order_label.text())
+        if local:
+            hint = ("各块用 RCWA 求解并加权拼接。" if method == "tiles" else
+                    f"优先对边缘多的块做 RCWA（预算 {c['rcwa_fraction']:.1%}，向上取整），其余忽略边缘耦合。")
+            hint += (f"局部边长含重叠，每侧占 {c['rcwa_overlap']:.1%}。"
+                     "局部增阶收敛仍可能有跨块误差，请用小窗口全域解复核。")
+        else:
+            hint = "把整个窗口作为一个周期，沿 X、Y 各保留 ±h 阶。适合小周期单元，窗口越大通常需要越高阶。"
+        self.method_note.setText(hint)
+        if adaptive:
+            self.convergence.setText(
+                f"逐源检查结构频谱峰，主峰后连续两次有效增阶的通光复谱变化均 ≤ {c['rcwa_tol']:.4g} 才判收敛。"
+                "到上限仍未收敛时，请检查逐源报告。")
+        else:
+            self.convergence.setText("手动截断只检查通光覆盖。请比较相邻阶结果，确认收敛后再用于优化。")
+        try:
+            self.required, message = self._rcwa_budget(c)
+            short, warn = rcwa_status(c, self.required)
+        except (TypeError, ValueError, ArithmeticError) as exc:
+            self.required = None
+            message = f"无法评估通光阶数。{exc}"
+            short = "无法评估 RCWA 阶数，请查看「RCWA 掩模」中的提示。"
+            warn = True
         self.budget.setText(message)
         self.notice.setText(short)
         self.notice.setVisible(c["em_on"])
-        style = "alert" if self.required is None or self.required > h else "info"
+        style = "alert" if warn else "info"
         for label in (self.budget, self.notice):
             if label.objectName() != style:
                 label.setObjectName(style)

@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 from numpy.testing import assert_allclose as close
 
-from litho.imaging import compute_backend, layout, mirror_trace, optics
+from litho.imaging import compute_backend, em_response, layout, mirror_trace, optics
 from litho.scanning import etc_optics, scan, wafer_imaging
 
 
@@ -28,8 +28,8 @@ class TraceETC(unittest.TestCase):
             lit[1, 0, 0] = lit[3, 0, 1] = 1.
             residual[1, 0, 0], residual[3, 0, 1] = 10., -10.
             cmd = model.solve(residual, lit, 1.)
-        close(cmd[:, 0], [0., .02, .02, .02, .02, .02, 0.])
-        close(cmd[:, 1], [0., 0., 0., -.02, -.02, -.02, 0.])
+        close(cmd[:, 0], [0., -.02, -.02, -.02, -.02, -.02, 0.])
+        close(cmd[:, 1], [0., 0., 0., .02, .02, .02, 0.])
         close(cmd[:, 2:], 0.)
 
     def test_relative_pose_and_relinearization(self):
@@ -171,6 +171,86 @@ class ScanExposure(unittest.TestCase):
             result = wafer_imaging.run(c, exp)
         close(result["effective_focus"], exp["focus_ma"].ravel(), atol=1e-10)
         close(result["effective_blur"], exp["focus_msd"].ravel(), atol=1e-10)
+
+    def test_rcwa_paths_shared_across_slit_and_dynamic_commands(self):
+        for scheme in ("0", "3"):
+            c = dict(self.c, trace_on=False, aberration_on=True, coeff=.25*np.eye(64)[3],
+                     source="custom", source_points=[[0., 0., 1.], [.4, 0., 2.]],
+                     em_on=True, rcwa_order=2, ml_pairs=4,
+                     scan12c=dict(self.c["scan12c"], scheme=scheme, samples=3))
+            with self.subTest(scheme=scheme), patch.object(etc_optics, "_static",
+                                                          wraps=etc_optics._static) as fit:
+                grid = scan.run(c, grid="exposure")
+                self.assertEqual(fit.call_count, int(scheme == "3"))
+                with patch.object(optics, "Optics", wraps=optics.Optics) as models, \
+                        patch.object(em_response.Electromagnetic, "vectors", autospec=True,
+                                     side_effect=em_response.Electromagnetic.vectors) as vectors:
+                    result = wafer_imaging.run(c, grid)
+                self.assertGreaterEqual(result["stats"]["images"], 3)
+                self.assertEqual(models.call_count, 1)
+                self.assertEqual(vectors.call_count, 2)
+
+    def test_rcwa_manual_limit_and_adaptive_early_stop(self):
+        # 贯穿周期的线条只激励一维衍射级次，适合实测 20 阶上限。
+        c = dict(self.c, trace_on=False, size=96., n=128, length=96., cd=28., ml_pairs=4,
+                 image_etc_on=True, image_etc_steps=3, em_on=True, rcwa_order=20, rcwa_tol=.2,
+                 scan12c=dict(self.c["scan12c"], scheme="2"))
+        mask = layout.raster(c)
+        self.assertTrue(np.all(mask == mask[:1]))
+        plan = scan.run(c)
+        for adaptive in (False, True):
+            cfg = dict(c, rcwa_adaptive=adaptive)
+            grid = scan.run(cfg, grid="exposure", planned=plan)
+            self.assertEqual(grid["planning"] is plan, not adaptive)
+            point = wafer_imaging.local(cfg, grid, 123)
+            direct = optics.Optics(cfg, mask)
+            direct.image()
+            record = direct.electromagnetic.reports[0]
+            if adaptive:
+                self.assertTrue(record["converged"])
+                self.assertLess(record["order"], 20)
+            else:
+                self.assertEqual(record["order"], 20)
+            self.assertEqual(point["rcwa_report"], em_response.format_reports(direct.electromagnetic.reports))
+            self.assertEqual(grid["image_etc"]["rcwa_report"], point["rcwa_report"])
+
+    def test_rcwa_modes_match_direct_propagation_and_log_nonconvergence(self):
+        self.addCleanup(compute_backend.clear_response_cache)
+        for method in ("full", "tiles", "hybrid"):
+            local = method != "full"
+            c = dict(self.c, trace_on=False, aberration_on=True, size=128. if local else 64.,
+                     em_on=True, rcwa_order=1, rcwa_method=method, rcwa_adaptive=True,
+                     rcwa_tile_nm=64., rcwa_overlap=.25, rcwa_fraction=.5, rcwa_tol=1e-6,
+                     image_etc_on=True, image_etc_steps=3, ml_pairs=4,
+                     scan12c=dict(self.c["scan12c"], scheme="0"))
+            events = []
+
+            def progress(fraction, message):
+                if fraction == 1.:
+                    events.append(message)
+
+            compute_backend.clear_response_cache()
+            with self.subTest(method=method), self.assertLogs("litho.scanning", level="INFO") as logs, \
+                    patch.object(em_response, "_solve", wraps=em_response._solve) as solve:
+                plan = scan.run(c, progress)
+                grid = scan.run(c, grid="exposure", planned=plan)
+                self.assertIs(grid["planning"], plan)
+                result = wafer_imaging.run(c, grid, progress)
+                point = wafer_imaging.local(c, grid, 123, progress)
+                direct = optics.Optics(dict(c, scan_count=2, scan_on=True), layout.raster(c))
+                close(point["image"], direct.image(c["focus"]), atol=2e-12, rtol=0)
+                # 查表、全片、精算、直接成像复用同一源点的完整掩模响应及诊断。
+                self.assertEqual(solve.call_count, 1)
+                report = em_response.format_reports(direct.electromagnetic.reports)
+                self.assertFalse(direct.electromagnetic.reports[0]["converged"])
+                self.assertRegex(report, "未(确认)?收敛")
+                for item in (plan["image_etc"], result, point):
+                    self.assertEqual(item["rcwa_report"], report)
+                self.assertEqual(len(events), 3)
+                self.assertTrue(all(report in msg for msg in events))
+                self.assertGreaterEqual(sum(report in msg for msg in logs.output), 3)
+                with self.assertRaisesRegex(ValueError, "不匹配"):
+                    wafer_imaging.local(dict(c, rcwa_tol=.02), grid, 123)
 
     def test_forced_backend_errors_propagate(self):
         c = dict(self.c, compute_backend="gpu")

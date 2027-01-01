@@ -1,4 +1,4 @@
-"""V2.0 扫描规划、晶圆曝光和精算的配置边界与报告。"""
+"""扫描规划、晶圆曝光和精算的配置边界与报告。"""
 from copy import deepcopy
 import os
 from time import monotonic, sleep
@@ -179,6 +179,96 @@ class PrecisionReport(unittest.TestCase):
             with self.subTest(k=k):
                 new = wafer_ui._exposure_inputs(dict(c, **{k: v}), p, .1)
                 self.assertFalse(wafer_ui._same_inputs(old, new))
+
+    def test_all_rcwa_settings_invalidate_image_plans_and_maps(self):
+        c = config(em_on=True, image_etc_on=True)
+        p = scan.options(c)
+        before = scan._signature(c, p)
+        inputs = wafer_ui._exposure_inputs(c, p, .1)
+        explicit = dict(c, **scan.rcwa_settings(c))
+        self.assertEqual(before, scan._signature(explicit, p))
+        self.assertTrue(wafer_ui._same_inputs(inputs, wafer_ui._exposure_inputs(explicit, p, .1)))
+        geometry = dict(c, image_etc_on=False)
+        for name, value in dict(rcwa_method="hybrid", rcwa_order=20, rcwa_adaptive=True,
+                                rcwa_tol=1e-6, rcwa_tile_nm=128., rcwa_overlap=.4,
+                                rcwa_fraction=1., compute_backend="auto").items():
+            with self.subTest(name=name):
+                changed = dict(c, **{name: value})
+                self.assertNotEqual(before, scan._signature(changed, p))
+                self.assertFalse(wafer_ui._same_inputs(inputs, wafer_ui._exposure_inputs(changed, p, .1)))
+                self.assertEqual(scan._signature(geometry, p), scan._signature(dict(geometry, **{name: value}), p))
+
+    def test_rcwa_report_uses_local_geometry_without_solver_or_gpu_probe(self):
+        from litho.imaging.rcwa_tiles import tile_geometry
+        c = config(em_on=True, image_etc_on=True, size=256., rcwa_method="hybrid",
+                   rcwa_tile_nm=80., rcwa_overlap=.25, rcwa_fraction=.42, rcwa_order=20,
+                   rcwa_adaptive=True, rcwa_tol=.003, compute_backend="auto")
+        side, overlap, count = tile_geometry(c, c["n"])
+        need = precision.required_order(c)
+        self.assertLess(need, precision.required_order(dict(c, rcwa_method="full")))
+        with patch("litho.imaging.compute_backend.backend_status", side_effect=AssertionError), \
+                patch("litho.imaging.optics.Optics", side_effect=AssertionError):
+            for ui in (scan_ui, wafer_ui):
+                d = self.editor(ui, c)
+                self.assertIn("混合", d.precision.text())
+                for term in ("自适应", "±20", "0.003", "80 nm", "25%", "42%", "特征分解 CPU",
+                             f"局部通光所需阶数 ±{need}", f"{count}×{count} 块",
+                             f"{side}×{side} 像素", f"每侧重叠 {overlap} 像素"):
+                    self.assertIn(term, d.precision.toolTip())
+                self.assertEqual(scan.rcwa_settings(d.config()), scan.rcwa_settings(c))
+
+    def test_wafer_reuses_own_etc_table_and_rejects_stale_rcwa(self):
+        c = config(em_on=True, image_etc_on=True, size=96., length=84., count=1,
+                   rcwa_order=2, rcwa_adaptive=True, image_etc_steps=3)
+        w = self.editor(wafer_ui, c)
+        w.start(False)
+        self.wait(w)
+        self.assertIsNotNone(w.data, w.status.text())
+        first = w.data.plan["planning"]
+        w.step.setValue(.25)
+        with patch("litho.scanning.image_etc._curve", side_effect=AssertionError):
+            w.start(False)
+            self.wait(w)
+        self.assertEqual(w.data.stats["step"], .25, w.status.text())
+        self.assertIs(w.data.plan["planning"], first)
+        w.start(True)
+        self.wait(w)
+        report = first["image_etc"]["rcwa_report"]
+        self.assertRegex(report, "未(确认)?收敛")
+        self.assertIn(report, w.status.text())
+        self.assertIn("ETC 查表 · " + report, w.info.toolTip())
+        self.assertIn("晶圆曝光 · " + report, w.info.toolTip())
+        self.assertIn(report, "\n".join(self.logs))
+        w.base["rcwa_tol"] = .015
+        w.settings_changed()
+        self.assertTrue(w.stale)
+        self.assertFalse(w.csv.isEnabled() or w.exact.isEnabled())
+        w.start(False)
+        self.wait(w)
+        self.assertIsNot(w.data.plan["planning"], first, w.status.text())
+        self.assertFalse(w.stale)
+
+    def test_sraf_limits_visible_and_reference_edit_invalidates_results(self):
+        from tests.scanning.test_scan_sraf import replay
+        c = replay(target="H", dose=100., focus=0.)
+        d = self.editor(scan_ui, c)
+        self.assertTrue(d.calculate(), d.summary.text())
+        self.assertIn("SRAF", d.nce_note.text())
+        self.assertIn("计量方向 V", d.summary.toolTip())
+        w = self.editor(wafer_ui, d.config())
+        w.planned = d.result
+        w.start(False)
+        self.wait(w)
+        self.assertIn("SRAF 超限 247 点", w.status.text())
+        self.assertIn("SRAF", w.reason.text())
+        w.start(True)
+        self.wait(w)
+        self.assertIn("SRAF", w.status.text())
+        w.base["mask_reference"]["sraf"] = w.base["mask_reference"]["ink"]
+        w.settings_changed()
+        self.assertTrue(w.stale)
+        self.assertIsNone(w.planned)
+        self.assertFalse(w.exact.isEnabled() or w.csv.isEnabled())
 
     def test_local_column_change_preserves_wafer_but_scan_column_expires_it(self):
         c = config(image_etc_on=True, image_etc_steps=3, slit_column=7,

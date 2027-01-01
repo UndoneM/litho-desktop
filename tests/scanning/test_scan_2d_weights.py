@@ -187,7 +187,7 @@ class Scan2DWeights(unittest.TestCase):
             for x, column in enumerate(grid['etc'].sensitivity):
                 for s, z4 in enumerate(column[:, 3]):
                     dz = np.interp(grid['time'][0, :, x, s], t, cmd @ z4)
-                    focus[0, :, x, s] -= 4*np.sqrt(3)/.33**2*dz
+                    focus[0, :, x, s] += 4*np.sqrt(3)/.33**2*dz
             check_stats(grid, focus, expected_weights(a, nx), 'focus_')
 
 

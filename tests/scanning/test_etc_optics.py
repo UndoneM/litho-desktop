@@ -72,7 +72,7 @@ class EtcTests(unittest.TestCase):
                 self.assertEqual(q[:, 30:].any(), scheme == '4')
                 self.assertEqual(q[:, :30].any(), gain > 0)
                 dz = K*np.einsum('xsk,tk->txs', a.sensitivity[:, :, 3], q)
-                self.assertLess(np.linalg.norm(r-dz), .55*np.linalg.norm(r))
+                self.assertLess(np.linalg.norm(r+dz), .55*np.linalg.norm(r))
                 if gain:
                     self.assertTrue((a.sensitivity[:, :, 4:] @ q[70]).any())
 
@@ -97,7 +97,7 @@ class EtcTests(unittest.TestCase):
             a.solve(r, w, 1.)
         r[:, 3, 2] = 1.
         q = a.solve(r, w, 1.)
-        self.assertGreater(a.sensitivity[3, 2, 3] @ q[4], 0)
+        self.assertLess(a.sensitivity[3, 2, 3] @ q[4], 0)
         close(q, a.solve(r, w*3, 1.))
         with self.assertRaises(InterruptedError):
             a.solve(r, w, 1., cancel=iter([False, False, True]).__next__)
@@ -140,9 +140,9 @@ class EtcTests(unittest.TestCase):
 
         rigid, focus, image = expose('3')
         active = expose('4')[0]
-        # P1-1 修复前正常启用时的数值。
+        # 正 Z4 增大等效离焦。保持原面形、设定离焦和倾斜，只更新轴向约定后的基准。
         close([np.linalg.norm(rigid), np.linalg.norm(active)],
-              [5.361906021456305, 6.416087163106353], rtol=1e-10)
+              [5.560820383232089, 8.479407864239759], rtol=1e-10)
         for key in ('dm_gain', 'dm_rate'):
             with self.subTest(disabled=key):
                 q, ma, im = expose('4', **{key: 0})

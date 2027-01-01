@@ -147,6 +147,8 @@ class Optics:
         self.clear = fsum(w * self.clear_by_source)
         if not np.isfinite(self.clear) or self.clear <= 0:
             raise ValueError("全亮场无有效透射，无法归一化")
+        if c.get("em_on") and self.clear <= np.finfo(float).eps**2 * 1024:
+            raise ValueError("RCWA 全亮场功率已接近浮点噪声，无法可靠归一化。请检查反射率、入射角和偏振。")
         groups = {}
         drift = np.array([_number(c.get(key, 0), key) for key in
                           ("drift_x", "drift_y", "scan_tilt")])
@@ -204,7 +206,9 @@ class Optics:
         theta = np.arctan2(y, x)
         t = (self.na*rho)**2
         z = np.sqrt(1-t)
-        slope = -self.k*t/(1+z)
+        # 晶圆向物镜移动 f 时 ΔZ=-f。去掉轴上公共相位后为 k f (1-z)，
+        # 用 t/(1+z) 避免近轴相减损失精度。波前 OPD 仍以 +kW 叠加。
+        slope = self.k*t/(1+z)
         if self.electromagnetic is None:
             vec = _vectors(self.na*x, self.na*y, z, self.pol)
         else:

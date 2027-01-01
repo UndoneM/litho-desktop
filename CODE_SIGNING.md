@@ -1,8 +1,8 @@
 # Code signing policy
 
-**V2.0 的安装包、主程序和 GDS 预览助手尚未正式签名。** 如需检查下载是否完整，请在 [GitHub Releases](https://github.com/UndoneM/litho-desktop/releases) 找到对应版本的 SHA-256 清单。文件摘要可用于核对下载内容，无法证明发布者身份。请勿为运行本程序而将测试证书加入受信任的根证书列表。
+**V2.1 的安装包、主程序和 GDS 预览助手尚未正式签名。** 如需检查下载是否完整，请在 [GitHub Releases](https://github.com/UndoneM/litho-desktop/releases) 找到对应版本的 SHA-256 清单。文件摘要可用于核对下载内容，无法证明发布者身份。请勿为运行本程序而将测试证书加入受信任的根证书列表。
 
-The Windows installer, main executable and GDS preview helper for v2.0 have not been signed with a production certificate. The project has prepared a signing workflow. It does not currently claim a signing certificate or sponsorship.
+The Windows installer, main executable and GDS preview helper for v2.1 have not been signed with a production certificate. The project has prepared a signing workflow. It does not currently claim a signing certificate or sponsorship.
 
 ## Build and review
 
@@ -13,6 +13,6 @@ The Windows installer, main executable and GDS preview helper for v2.0 have not 
 
 ## Privacy policy
 
-计算光刻工具 V2.0 在本机处理版图、光学参数、晶圆面形与仿真结果。程序不会自动向维护者发送项目数据、使用统计或崩溃报告。导出的结果可能包含配置、日志、文件路径和程序窗口截图，请在分享前检查。启动失败时，临时目录可能留有 `Litho-error.log`。点击帮助中的外部链接会打开浏览器。使用网盘或网络共享目录时，文件由你选择的服务处理。
+计算光刻工具 V2.1 在本机处理版图、光学参数、晶圆面形与仿真结果。程序不会自动向维护者发送项目数据、使用统计或崩溃报告。导出的结果可能包含配置、日志、文件路径和程序窗口截图，请在分享前检查。启动失败时，临时目录可能留有 `Litho-error.log`。点击帮助中的外部链接会打开浏览器。使用网盘或网络共享目录时，文件由你选择的服务处理。
 
-LithoDesktop v2.0 processes layouts, optical parameters, wafer data and simulation results locally. The application does not automatically send analytics, project files or crash reports to its maintainers. Exports may include settings, logs, file paths and an application window screenshot. Review them before sharing. A startup failure can leave `Litho-error.log` in the system temporary directory. External help links open in your browser when clicked. Files saved to network shares or cloud-synced folders are subject to the policies of the storage providers you select.
+LithoDesktop v2.1 processes layouts, optical parameters, wafer data and simulation results locally. The application does not automatically send analytics, project files or crash reports to its maintainers. Exports may include settings, logs, file paths and an application window screenshot. Review them before sharing. A startup failure can leave `Litho-error.log` in the system temporary directory. External help links open in your browser when clicked. Files saved to network shares or cloud-synced folders are subject to the policies of the storage providers you select.

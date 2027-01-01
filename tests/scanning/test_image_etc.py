@@ -34,7 +34,7 @@ class ImageETC(unittest.TestCase):
         # 对每个缝内位置独立传播，再按扫描中心列光强积分，避免沿用查表路径。
         pos = np.array([-2/3, 0., 2/3])
         w = np.array([0., .2, .8])
-        offset = w @ (7*pos-4*np.sqrt(3)/.33**2*rows[:, 3])
+        offset = w @ (7*pos+4*np.sqrt(3)/.33**2*rows[:, 3])
         models = [optics.Optics(dict(c, coeff=row, field_coeff=[], scan_count=2,
                                     scan_on=True, profile="custom", weights=[0., 1.],
                                     scan_tilt=0., drift_y=3*y), mask)
@@ -187,7 +187,7 @@ class ImageETC(unittest.TestCase):
         with patch("litho.imaging.mirror_trace.wave_delta", return_value=wave):
             for scheme in ("0", "1"):
                 d = dict(config(scheme), trace_on=True, aberration_on=False, image_etc_on=False)
-                assert_allclose(scan.run(d)["focus_ma"], -.2*4*np.sqrt(3)/.33**2)
+                assert_allclose(scan.run(d)["focus_ma"], .2*4*np.sqrt(3)/.33**2)
             with patch.object(optics, "Optics", wraps=optics.Optics) as model:
                 scan.run(dict(d, image_etc_on=True))
                 self.assertTrue(model.call_args.args[0]["_trace_applied"])

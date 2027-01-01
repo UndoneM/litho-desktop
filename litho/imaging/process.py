@@ -453,7 +453,7 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     # 同一实数掩模只保留一份快照。共享存储的不同视图或复振幅须保留原光学值。
     if shared and not np.iscomplexobj(mask):
         mask = target
-    elif np.may_share_memory(mask, design):
+    else:
         mask = np.array(mask, dtype=np.complex128, copy=True)
     del design
     if cfg.get("pattern") == "custom":
@@ -469,6 +469,14 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     mode = "自动" if auto else "固定" if nd == 1 else "范围"
     report(0., f"准备工艺窗口计算   {nf} 个焦面 × {nd} 个剂量点（{mode}）")
     engine = Optics(cfg, mask, cancel=cancel)
+    rcwa_reports = {}
+    if cfg.get("em_on"):
+        rcwa_reports = engine.electromagnetic.reports
+        def on_source(index, count, info):
+            if index == 0 or index+1 == count or (index+1) % max(1, count//10) == 0:
+                report(.55*(index+1)/(nf*count)*.45,
+                       f"掩模电磁响应   照明点 {index+1}/{count}   h = {info['order']}   {info['backend']}")
+        engine.electromagnetic.on_source = on_source
     del mask
     images = np.empty((nf, n, n))
     # 仅在小网格缓存第二遍计量要用的单位剂量潜像，避免大矩阵内存翻倍。
@@ -477,6 +485,10 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     for i, f in enumerate(focus):
         report(.55*(i/nf), f"传播计算   {i+1}/{nf}    离焦 {f:+.10g} nm")
         images[i] = engine.image(float(f))
+        if i == 0 and rcwa_reports:
+            from .em_response import format_reports
+            report(.55*.48/nf, format_reports(rcwa_reports))
+            engine.electromagnetic.on_source = None
         check()
         if not np.isfinite(images[i]).all():
             raise ValueError("光强有非有限值，请检查导入数据")
@@ -575,6 +587,8 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     if fixed_preview is not None:
         result["_fixed_preview"] = fixed_preview
     if guard is not None:result['sraf_peak']=ratios
+    if rcwa_reports:
+        result["rcwa_reports"] = rcwa_reports
     i, j = best[1]
     w = window(focus, passed[:, j], i)
     limits = None if w is None else tuple(float(focus[k]) for k in w)

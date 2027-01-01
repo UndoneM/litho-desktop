@@ -11,7 +11,8 @@ import litho.imaging.layout as layout
 import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.zernike as zernike
-from litho.scanning.etc_optics import _wave
+from litho.scanning.etc_optics import _wave, z4_focus_scale
+from litho.scanning.image_etc import SRAF_LIMIT, measurement_inputs, rcwa_report, sraf_peak
 
 
 _log = logging.getLogger(__name__)
@@ -22,46 +23,24 @@ def _check(cancel):
         raise InterruptedError("晶圆曝光已取消")
 
 
-def _engine(c, mask, cancel):
-    """常规 Optics，按完整波前、漂移和焦面缓存，不持有整片的光路。"""
-    @lru_cache(maxsize=1)
-    def model(coeff_bytes, dx, dy):
-        coeff = np.frombuffer(coeff_bytes, dtype=float)
-        # 曝光成像 双点中仅启用 +0.5 处，精确施加该点横向漂移。
-        # 波前已插值，倾斜已并入绝对离焦，不再做第二次扫描平均。
-        cfg = dict(c, scan_on=bool(dx or dy), slit_map_on=False, scan_count=2,
-                   profile="custom", weights=[0, 1],
-                   aberration_on=True, _trace_applied=True,
-                   coeff=[0., *coeff], field_coeff=[], arc_delta=None, scan_tilt=0,
-                   drift_x=2*dx, drift_y=2*dy)
-        return optics.Optics(cfg, mask, cancel=cancel)
-
-    @lru_cache(maxsize=max(1, (96 << 20)//(mask.size*8+1024)))
-    def intensity(coeff_bytes, dx, dy, focus):
-        return model(coeff_bytes, dx, dy).image(focus)
-
-    return intensity
-
-
-def _corrected_engine(c, mask, cancel):
-    """共用光路，在无混叠小网格缓存单样本强度，积分后只展开一次。"""
-    # 特殊光路由 Optics 完整处理源偏振、级次复振幅、清场归一化及后端选择。
-    if (c.get("em_on") or c.get("jones_on") or c.get("tmm_on")
-            or c.get("source_jones") is not None or c.get("jones_map") is not None
-            or c.get("compute_backend", "cpu") != "cpu"):
-        return _engine(c, mask, cancel), None
+def _corrected_engine(c, mask, cancel, *, batch=True):
+    """一次曝光只建一条光路。各样本只改变相位，狭缝积分后再展开。"""
+    # Optics._path 已含逐源偏振、RCWA 复振幅、Jones 瞳和清场归一化。
+    # 不能随台面位移或动态指令重建掩模、清场和源响应。
     model = optics.Optics(dict(c, scan_on=False, slit_map_on=False, aberration_on=False,
                                _trace_applied=True),
                           mask, cancel=cancel)
     m = model.m
     count = len(model.beams)
-    channels = model._path(0)[7].shape[0]
     # 常规尺寸合并各源的通光级次，一批 FFT。大瞳或密集源退回逐源传播，
     # 避免分配 源数 × 偏振 × 网格 或 64 × 全部级次 的大数组。
-    batch = count*m*m*channels <= (1 << 19) and count*len(model.freq)**2 <= 160000
+    batch = batch and count*len(model.freq)**2 <= 160000
     if batch:
-        paths = []
-        for k in range(count):
+        paths = [model._path(0)]
+        channels = paths[0][7].shape[0]
+        batch = count*m*m*channels <= (1 << 19)
+    if batch:
+        for k in range(1, count):
             _check(cancel)
             paths.append(model._path(k))
         beam = np.repeat(np.arange(count), [len(p[0]) for p in paths])
@@ -80,7 +59,7 @@ def _corrected_engine(c, mask, cancel):
         _check(cancel)
         coeff = np.frombuffer(coeff_bytes, dtype=float)
         if not batch:
-            # _power 的相位缓存按场序号索引，同一波前内可跨焦面复用。
+            # 直接调用 _power，不使用仅按焦面索引的 image 缓存。
             params = ((0., *coeff), dx, dy, 0.)
             if params not in model.fields:
                 model._remaining += sum(a.nbytes+320 for a in model._phases.values())
@@ -182,7 +161,7 @@ class _Slit:
 
     def optical_spread(self, coeff, na):
         # 近轴 Z4 仅作诊断。实际传播由 Optics 使用完整波前。
-        focus_shift = (4*np.sqrt(3)/na**2)*coeff[:, 3]
+        focus_shift = z4_focus_scale(na)*coeff[:, 3]
         xy = self.shifts + (2/na)*coeff[:, 1:3]
         return float(self.weights @ focus_shift), focus_shift, self._spread(xy)
 
@@ -260,37 +239,24 @@ def _expose(c, plan, index, progress, cancel, mask):
     if mask.ndim != 2 or not mask.size or mask.shape[0] != mask.shape[1]:
         raise ValueError("曝光掩模须为非空方阵")
     mask = mask.astype(complex if np.iscomplexobj(mask) else float, copy=False)
-    # 传播保留相位，显影测量仅用振幅确定目标区域。
-    measurement_mask = np.abs(mask) if np.iscomplexobj(mask) else mask
-    if c.get("mask_reference"):
-        measurement_mask,_=layout.reference(c,measurement_mask)
-        c=dict(c,pattern=c["mask_reference"]["pattern"])
+    c, measurement_mask, target, guard = measurement_inputs(c, mask)
     large_map = mask.shape[0] >= 2048 and not local_mode
     if large_map and progress:
         progress(0., f"大网格扫描曝光 · {len(points)} 个有效点，共 {jobs} 个狭缝样本，重复工况可复用。")
     if not local_mode and c.get("pattern") == "custom" and len(points)>1:
         c = dict(c, _target_distances=(measurement_mask, resist._target_distances(measurement_mask)))
         _check(cancel)
-    if etc is None:
-        intensity, model = _engine(c, mask, cancel), None
-    else:
-        intensity, model = _corrected_engine(c, mask, cancel)
-        if dynamic:
-            message = f"动态物镜 {len(points)} 点，共 {jobs} 样本"
-            if model is not None:
-                message += (f" × {len(model.beams)} 光源方向，"
-                            f"最多 {jobs*len(model.beams)} 次方向传播")
-            _log.info(message)
-            if progress:
-                progress(0., message)
-    target = c.get("target", "both")
-    if target == "both":
-        target = "all"
-    if target not in ("H", "V", "all"):
-        raise ValueError("测量方向须为 H、V 或 both")
+    # 单点精算无需预计算 63 项基底；动态整片曝光则可在各点共用。
+    intensity, model = _corrected_engine(c, mask, cancel, batch=etc is not None and not local_mode)
+    if dynamic:
+        message = (f"动态物镜 {len(points)} 点，共 {jobs} 样本 × {len(model.beams)} 光源方向，"
+                   f"最多 {jobs*len(model.beams)} 次方向传播")
+        _log.info(message)
+        if progress:
+            progress(0., message)
     note = ("逐点精算" if not step else f"规划残差按 {step:g} nm 就近量化，误差为最大离焦偏差，非线宽误差")
     note += "。离焦含设定焦移和扫描倾斜，轴向虚化为加权标准差，单样本不可估计。"
-    note += "外加漂移单列。等效横向波动含 Z2/Z3，等效离焦及轴向虚化含 Z4。"
+    note += "外加漂移单列。等效横向波动含 Z2/Z3，等效离焦与轴向虚化按 f + 4√3 Z4/NA² 统计。"
     if c.get("stochastic_on", False):
         note += "各点共用随机种子。"
     keys = ("cd", "ler", "lwr", "epe")
@@ -298,6 +264,8 @@ def _expose(c, plan, index, progress, cancel, mask):
         out = {k: np.full(flat.size, np.nan) for k in (*keys, "focus", "blur", "error",
                                                         "motion", "effective_focus","effective_motion","effective_blur")}
         out.update(valid=np.zeros(flat.size, bool), reason=np.full(flat.size, "片外", object))
+        if guard is not None:
+            out["sraf_peak"] = np.full(flat.size, np.nan)
     if etc is not None:
         note += ("动态" if dynamic else "静态") + "物镜指令参与传播。关闭输入波像差仍保留主动校正。"
     cache = {} if etc is None else OrderedDict()
@@ -345,11 +313,11 @@ def _expose(c, plan, index, progress, cancel, mask):
             # 与 Optics 一样忽略活塞。
             optical_key = coeff[:, 1:].tobytes()
         key = slit.weight_key, optical_key, sampled.tobytes()
-        delta_eff = delta-(z4_trace-z4_trace[anchor])
+        delta_eff = delta+(z4_trace-z4_trace[anchor])
         axial = float(np.sqrt(weights@((delta_eff-weights@delta_eff)**2))) if len(weights)>1 else np.nan
         if key not in cache:
             unique += 1
-            image = np.zeros(mask.shape if model is None else (model.m, model.m), float)
+            image = np.zeros((model.m, model.m), float)
             for j, (z, weight) in enumerate(zip(sampled, weights)):
                 _check(cancel)
                 image += weight*intensity(coeff[j, 1:].tobytes(), *slit.shifts[j], float(z))
@@ -358,25 +326,40 @@ def _expose(c, plan, index, progress, cancel, mask):
                     progress(fraction, f"晶圆曝光 {done}/{len(points)} · 狭缝样本 {j+1}/{len(weights)}")
                 if local_mode and progress:
                     progress((j+1)/(len(weights)+1), f"积分狭缝样本 {j+1}/{len(weights)}")
-            if model is not None:
-                image = model._expand(image)
+            image = model._expand(image)
             _check(cancel)
             developed = resist.develop(c, image, c.get("dose", 40))
             metrics = resist.measure(c, measurement_mask, developed)
+            values = {}
+            if guard is not None:
+                peak = values["sraf_peak"] = sraf_peak(developed, guard)
+                if peak > SRAF_LIMIT:
+                    # 保留实测 CD 等供诊断，任何方向均不能以主图可测绕过辅助区限制。
+                    warning = f"SRAF 辅助区峰比 {peak} 超过 {SRAF_LIMIT:g}"
+                    for item in metrics.values():
+                        reason = item.get("reason")
+                        item.update(valid=False, reason=warning + ("，" + reason if reason else ""))
             m = metrics[target]
-            values = {k: float(m[k]) for k in keys}
+            values.update((k, float(m[k])) for k in keys)
             values.update(valid=bool(m["valid"]), reason=m.get("reason", ""))
             if local_mode:
                 _check(cancel)
                 summary = f"局部曝光完成，点 {i}，有效样本 {len(weights)}，离焦 {mean:.6g} nm"
-                _log.info("%s，测量%s", summary, values["reason"] or "完成")
+                if guard is not None and peak <= SRAF_LIMIT:
+                    summary += f" · SRAF 辅助区峰比 {peak:.6g}"
+                if values["reason"]:
+                    summary += " · " + values["reason"]
+                report = rcwa_report(model)
+                if report:
+                    summary += " · " + report
+                _log.info("%s，测量%s", summary, "有效" if values["valid"] else "无效")
                 if progress:
                     progress(1., summary)
                 return dict(values, image=image, developed=developed, metrics=metrics,
                             focus=mean, blur=blur, error=0., focuses=rows[i]+offset,
-                            motion=slit.motion, effective_focus=mean-correction,
+                            motion=slit.motion, effective_focus=mean+correction,
                             effective_motion=lateral, effective_blur=axial,
-                            weights=weights_by_x[column], note=note)
+                            weights=weights_by_x[column], note=note, rcwa_report=report)
             cache[key] = values
             if limit and len(cache) > limit:
                 cache.popitem(last=False)
@@ -387,7 +370,7 @@ def _expose(c, plan, index, progress, cancel, mask):
         out["effective_motion"][i] = lateral
         out["effective_blur"][i] = axial
         out["motion"][i] = slit.motion
-        out["effective_focus"][i] = mean-correction
+        out["effective_focus"][i] = mean+correction
         out["focus"][i], out["blur"][i], out["error"][i] = mean, blur, error
         if progress and done % max(1, len(points)//500) == 0 and done < len(points):
             progress(done/len(points), f"晶圆曝光 {done}/{len(points)}，独立显影 {unique}")
@@ -395,10 +378,20 @@ def _expose(c, plan, index, progress, cancel, mask):
     out["stats"] = dict(points=len(points), unique=unique, images=intensity.cache_info().misses,
                         max_error=float(np.nanmax(out["error"])), step=step)
     out["note"] = note
+    out["rcwa_report"] = rcwa_report(model)
     stats = out["stats"]
     summary = (f"晶圆曝光完成，片内 {len(points)} 点，测量有效 {out['valid'].sum()} 点，"
                f"独立显影 {unique} 次，光学计算 {stats['images']} 次，"
                f"最大离焦偏差 {stats['max_error']:.6g} nm")
+    if guard is not None:
+        peaks = out["sraf_peak"]
+        unsafe = stats["sraf_unsafe"] = int(np.count_nonzero(peaks > SRAF_LIMIT))
+        message = (f"SRAF 辅助区峰比最高 {np.nanmax(peaks):.6g}，"
+                   f"{unsafe}/{len(points)} 点超过 {SRAF_LIMIT:g}，超限点计为无效。")
+        out["note"] += message
+        summary += " · " + message
+    if out["rcwa_report"]:
+        summary += " · " + out["rcwa_report"]
     _log.info("%s，缓存步长 %.6g nm", summary, step)
     if progress:
         progress(1., summary)

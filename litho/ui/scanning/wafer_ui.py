@@ -14,7 +14,7 @@ import litho.scanning.scan as scan
 
 from litho.core.config import snapshot
 from litho.ui.scanning.scan_ui import (
-    _backend_text, _etc_summary, _matrix_origin, _matches_plan, _precision_report, _precision_text,
+    _FOCUS, _backend_text, _etc_summary, _matrix_origin, _matches_plan, _precision_report, _precision_text,
 )
 
 
@@ -28,7 +28,7 @@ def _exposure_inputs(c, p, step):
     if c.get("trace_on") or c.get("dynamic_jacobian"):
         keys.add("mirror_pose")
     if c.get("em_on"):
-        keys.update("rcwa_order absorber_n absorber_k mask_height angle mask_axis".split())
+        keys.update("absorber_n absorber_k mask_height angle mask_axis".split())
     if c.get("jones_on", True):
         keys.update(("jones_map", "source_jones"))
     if c.get("tmm_on") or c.get("em_on"):
@@ -53,6 +53,8 @@ def _exposure_inputs(c, p, step):
         elif source in ("x", "y", "quad", "quad45"):
             keys.update(("pole", "radius"))
     inputs = {"focus_step": step}
+    if c.get("em_on"):
+        inputs.update(scan.rcwa_settings(c))
     for switch, fields in (
             ("aberration_on", "coeff field_coeff arc_delta"), ("mask3d_on", "mask_height angle mask_axis"),
             ("jitter_on", "jitter"), ("apo_on", "apo_edge"), ("pupil_on", "pupil_map"),
@@ -184,11 +186,11 @@ _METRIC_TIPS = {
     "lwr": "线宽粗糙度（LWR，Line Width Roughness）\n衡量两侧边缘间距的起伏，取两侧去趋势残差之差的 3σ。",
     "epe": "边缘位置误差（EPE，Edge Placement Error）\n取显影边缘相对目标边缘的最大绝对偏差。",
     "focus": "平均离焦（Mean Defocus）\n对过缝期间的离焦量按光强加权平均，含设定离焦与扫描倾斜。",
-    "effective_focus": "等效离焦（Effective Defocus）\n计入波前离焦项 Z4 后的加权均值。",
+    "effective_focus": _FOCUS + "\n显示过缝期间的光强加权均值。",
     "blur": "几何轴向虚化（Axial Blur）\n过缝期间离焦量的加权标准差，未计入 Z4。",
     "motion": "横向漂移均方根（RMS，Root Mean Square）\n仅统计外加横向漂移相对加权均值的二维偏差。",
     "error": "离焦量化误差取各有效样本量化前后的最大绝对离焦偏差。逐狭缝精算时为 0。",
-    "effective_blur": "等效轴向虚化（Effective Axial Blur）\n计入波前离焦项 Z4 后，等效离焦的加权标准差。",
+    "effective_blur": "等效轴向虚化（Effective Axial Blur）为等效离焦的光强加权标准差。\n" + _FOCUS,
     "effective_motion": "外加漂移叠加波前倾斜项 Z2/Z3 的等效位移后，\n计算相对加权均值的二维均方根偏差（RMS，Root Mean Square）。",
 }
 
@@ -215,8 +217,9 @@ class Results:
         self.inside = np.asarray(plan["valid"], bool)
         self.stats = result["stats"]
         self.note = result["note"]
+        self.rcwa_report = result.get("rcwa_report", "")
         self.grid = {key: np.asarray(result[key]).reshape(self.inside.shape)
-                     for key in (*METRICS, "reason", "valid") if key in result}
+                     for key in (*METRICS, "reason", "valid", "sraf_peak") if key in result}
         if "reason" not in self.grid:
             self.grid["reason"] = np.full(self.inside.shape, "")
         for key in METRICS:
@@ -224,7 +227,11 @@ class Results:
                 self.grid[key] = np.full(self.inside.shape, np.nan)
 
     def values(self, key):
-        return np.where(self.inside, self.grid[key], np.nan)
+        inside = self.inside
+        if "sraf_peak" in self.grid and key in ("cd", "ler", "lwr", "epe"):
+            # 超限点保留原始计量供选点和导出诊断，但不计入有效地图和场均值。
+            inside = inside & self.grid["valid"]
+        return np.where(inside, self.grid[key], np.nan)
 
     def nearest(self, field, x, y):
         d = (self.plan["x"][field]-x)**2 + (self.plan["y"][field]-y)**2
@@ -247,9 +254,10 @@ class Results:
     def _write_csv(self, file, cancel, progress):
         _, height, width = self.inside.shape
         rows = csv.writer(file)
+        peaks = self.grid.get("sraf_peak")
         rows.writerow(["场序", "扫描方向", "行", "列", "X_mm", "Y_mm", "片内", "测量有效",
                        "原因", *(k+"_nm" for k in METRICS), "离焦步长_nm", "方案编号", "补偿方案",
-                       "曝光网格", "每场点数"])
+                       "曝光网格", "每场点数"] + (["sraf_peak"] if peaks is not None else []))
         for idx in np.ndindex(self.inside.shape):
             i, r, c = idx
             if r == c == 0:
@@ -264,7 +272,8 @@ class Results:
                            int(inside and self.grid["valid"][idx]),
                            self.grid["reason"][idx] if inside else "片外",
                            *(v if inside and np.isfinite(v) else "" for v in vals), self.stats["step"],
-                           self.scheme_code, self.scheme, f"{width}×{height}", width*height])
+                           self.scheme_code, self.scheme, f"{width}×{height}", width*height]
+                          + ([peaks[idx] if inside else ""] if peaks is not None else []))
 
 
 class Map(Q.QWidget):
@@ -796,7 +805,12 @@ class Editor(Q.QDialog):
             if self.planned is not None and not _matches_plan(config, params, self.planned):
                 self.planned = None
             self.job.planned = self.planned
-            self.status.setText("复用规划，按当前光学配置曝光…" if self.planned is not None else "正在规划扫描…")
+            # 直接从晶圆页启动时也保留上次已完成的规划。仅改离焦步长无需重建 ETC 焦面表。
+            if self.job.planned is None and self.data is not None:
+                previous = self.data.plan.get("planning")
+                if previous is not None and _matches_plan(config, params, previous):
+                    self.job.planned = previous
+            self.status.setText("复用规划，按当前光学配置曝光…" if self.job.planned is not None else "正在规划扫描…")
         self.update_scheme()
         self.job.progress.connect(self.report)
         self.job.finished.connect(self.finish)
@@ -897,11 +911,15 @@ class Editor(Q.QDialog):
                           f"步长 {stats['step']:g} nm   ·   最大离焦偏差 {number(stats['max_error'])} nm\n{data.note}")
         report = _precision_report(self.map_config or self.base, data.scheme_code, p.get("objective_matrix"),
                                    data.plan, data.backend)
+        if data.rcwa_report:
+            report += "\n晶圆曝光 · " + data.rcwa_report
         self.info.setToolTip(report)
         if self.log:
             self.log("晶圆曝光 · 地图方案 · " + data.scheme + " · " + report)
         etc = data.plan.get("image_etc")
         outcome = f" · 成像质量 ETC · {_etc_summary(etc)}" if etc else ""
+        if stats.get("sraf_unsafe"):
+            outcome += f" · SRAF 超限 {stats['sraf_unsafe']} 点"
         self.status.setText(f"曝光完成{outcome}，点击晶圆地图查看场内分布。")
 
     def refresh_wafer(self):
@@ -937,8 +955,10 @@ class Editor(Q.QDialog):
             self.labels[k, 1].setText(number(self.data.grid[k][idx]))
         self._clear_local()
         self.status.setText("点击场内位置可切换采样点，精算结果仅用于对比。")
-        self.reason.setText(str(self.data.grid["reason"][idx]) or
-                            ("测量有效" if self.data.grid["valid"][idx] else "测量无效"))
+        msg = str(self.data.grid["reason"][idx]) or ("测量有效" if self.data.grid["valid"][idx] else "测量无效")
+        if "sraf_peak" in self.data.grid and self.data.grid["valid"][idx]:
+            msg += " · SRAF 辅助区峰比 " + number(self.data.grid["sraf_peak"][idx])
+        self.reason.setText(msg)
 
     def _clear_local(self):
         for k in METRICS:
@@ -957,6 +977,10 @@ class Editor(Q.QDialog):
             img = QImage(pixels.data, w, h, pixels.strides[0], QImage.Format_Grayscale8)
             label.setPixmap(QPixmap.fromImage(img).scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
         msg = result["reason"] or ("测量有效" if result["valid"] else "测量无效")
+        if "sraf_peak" in result and result["valid"]:
+            msg += " · SRAF 辅助区峰比 " + number(result["sraf_peak"])
+        if result.get("rcwa_report"):
+            msg += " · " + result["rcwa_report"]
         self.status.setText("所选点精算完成 · "+msg)
 
     def export(self):
