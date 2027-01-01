@@ -1,5 +1,6 @@
-"""几何扫描编辑器。结果只用于预览和导出，接受时仅写入参数。"""
+"""扫描规划与成像 ETC。结果只用于预览和导出，接受时仅写入参数。"""
 from copy import deepcopy
+from litho.core import precision
 from litho.core.config import snapshot
 import csv
 from pathlib import Path
@@ -95,6 +96,91 @@ def _value(v):
     return f"{v:.5g}" if np.isfinite(v) else "—"
 
 
+def _matrix_origin(c, spec):
+    if spec is None and c.get("dynamic_jacobian"):
+        return "追迹动态 Jacobian（五镜）"
+    from litho.scanning.objective_matrix import describe
+    return describe(spec)
+
+
+def _backend_text(c):
+    """仅在实际成像后查询，进入页面不触发 GPU 探测。"""
+    try:
+        from litho.imaging.compute_backend import backend_status
+        status = backend_status({"compute_backend": c.get("compute_backend", "cpu")})
+    except (ImportError, RuntimeError, ValueError) as exc:
+        return f"成像后端状态未知（{exc}）"
+    active = status.get("active") or status.get("backend", "")
+    extra = status.get("device") or status.get("reason")
+    return "成像后端 " + active.upper() + (f"（{extra}）" if extra else "")
+
+
+def _precision_text(c, code):
+    mode = {"fast": "快速", "engineering": "工程", "high": "高精度"}.get(c.get("precision_mode"), "手动")
+    backend = str(c.get("compute_backend", "cpu")).upper()
+    goal = "成像质量 ETC" if c.get("image_etc_on") else "几何 NCE"
+    if code == "0":
+        goal += "（对照）"
+    return f"{mode} · {backend} · {goal}"
+
+
+def _etc_summary(report):
+    focus = report.get("target_focus_nm")
+    if focus is None or not np.isfinite(focus):
+        return "查表无有效焦面，保留几何方案" if report.get("note") else "未取得有效目标离焦"
+    return f"目标离焦 {_value(focus)} nm · 采用成像解 {report.get('changed_fields', '—')} 场"
+
+
+def _etc_result(report):
+    """查表结果属于规划域，不能当成 13×19 曝光实测值。"""
+    def fmt(obj, key):
+        v = obj.get(key)
+        return _value(v) if v is not None else "—"
+
+    before, after = report.get("baseline") or {}, report.get("optimized") or {}
+
+    def pair(key):
+        return f"{fmt(before, key)} → {fmt(after, key)}"
+
+    return (f"成像质量 ETC · 目标 CD {fmt(report, 'target_cd_nm')} nm · 目标离焦 "
+            f"{fmt(report, 'target_focus_nm')} nm · 采用成像解 {report.get('changed_fields', '—')} 场\n"
+            f"17×65 规划（基线 → 最终） · 查表估计损失 {pair('loss')}\n"
+            f"几何 NCEz RMS {pair('nce_rms_nm')} nm · 等效离焦 RMS {pair('focus_rms_nm')} nm"
+            + (f"\n{report['note']}" if report.get("note") else ""))
+
+
+def _precision_report(c, code, spec, result=None, backend=""):
+    """页眉提示和任务日志共用同一套说明。旧工程只读已有设置。"""
+    # 缺省偏振的旧工程沿用 Optics 标量路径。只补显示值，不改动输入或应用预设。
+    display = c if "polarization" in c else dict(c, polarization="scalar")
+    description = precision.describe(display)
+    source = _matrix_origin(c, spec) if code in ("2", "3", "4") else "未启用物镜补偿"
+    lines = [_precision_text(c, code), description, f"物镜矩阵 · {source}"]
+    if backend:
+        lines.append(backend)
+    if c.get("image_etc_on"):
+        lines.append(f"成像目标 · CD 偏差 / EPE / 离焦权重 {c.get('image_cd_weight', 1):g} / "
+                     f"{c.get('image_epe_weight', 1):g} / {c.get('image_focus_weight', .05):g} · "
+                     f"查表 ±{c.get('image_etc_span', 60):g} nm，{c.get('image_etc_steps', 9)} 点")
+    if code == "0":
+        lines.append("对照方案不施加补偿。")
+    elif not c.get("image_etc_on"):
+        lines.append("几何规划 · 双台拟合面形，方案③至⑤另计光学离焦和五镜修正。")
+    lines.append("NCEz 始终报告几何残差，等效离焦含设定离焦、扫描倾斜和 Z4，均未扣除成像目标。")
+    if result is not None:
+        report = result.get("image_etc")
+        if report:
+            lines.append(_etc_result(report))
+        elif c.get("image_etc_on"):
+            lines.append("未返回成像 ETC 统计。")
+    return "\n".join(lines)
+
+
+def _matches_plan(c, params, plan):
+    return (plan.get("grid") == "plan" and
+            plan.get("_signature") == scan._signature(c, params))
+
+
 # 与 etc_optics 的刚体灵敏度列顺序一致，每面镜依次为 Tx Ty Tz Rx Ry Rz。
 MIRROR_CHANNELS = (("M1", TEAL), ("M2", "#4063b3"), ("M3", "#994ca2"),
                    ("M4", "#39833f"), ("M6", "#b64151"))
@@ -164,6 +250,7 @@ class Job(QThread):
         self.operation, self.args = operation, args
         self.stop = Event()
         self.data = self.error = None
+        self.backend = ""
         self.last_update = 0.
 
     def report(self, value, message):
@@ -177,6 +264,8 @@ class Job(QThread):
             if not self.stop.is_set():
                 self.data = self.operation(*self.args, progress=self.report, cancel=self.stop.is_set)
                 if self.operation is _plan and not self.stop.is_set():
+                    if self.args[0].get("image_etc_on"):
+                        self.backend = _backend_text(self.args[0])
                     # Load the non-GUI renderer before result delivery. Qt and
                     # actual figure construction stay on the application thread.
                     self.progress.emit(1., "正在准备规划图…")
@@ -259,7 +348,7 @@ class Editor(Q.QDialog):
         self.log = None
         # The embedded view follows live exposure inputs. Detach only its
         # editable scan parameters here, then take a full snapshot in config().
-        self.base = dict(c, scan12c=deepcopy(c.get("scan12c", {}))) if embedded else snapshot(c)
+        self._base = dict(c, scan12c=deepcopy(c.get("scan12c", {}))) if embedded else snapshot(c)
         self.result_config = self.result = None
         saved = self.base.get("scan12c", {})
         self.params = scan.DEFAULTS | saved
@@ -300,7 +389,9 @@ class Editor(Q.QDialog):
         self.scheme.currentIndexChanged.connect(self.changed)
         self.scheme.setMinimumWidth(300)
         header.addWidget(self.scheme, 1)
-        grid_note = Q.QLabel("每场列 × 行    规划 17 × 65    /    曝光 13 × 19")
+        self.precision = Q.QLabel()
+        header.addWidget(self.precision)
+        grid_note = Q.QLabel("规划 17×65 / 曝光 13×19")
         header.addWidget(grid_note)
         body = Q.QHBoxLayout()
         root.addLayout(body, 1)
@@ -404,8 +495,7 @@ class Editor(Q.QDialog):
         self._plot_layout = right
         self.detail = _label("")
         right.addWidget(self.detail)
-        self.nce_note = _label("Z 向不可补偿误差（NCEz）为几何残差，晶圆向上为正。等效离焦另含 Z4、设定离焦和扫描倾斜。"
-                              "MA 为光强加权均值，MSD 为加权标准差。")
+        self.nce_note = _label("")
         root.addWidget(self.nce_note)
         footer = Q.QHBoxLayout()
         root.addLayout(footer)
@@ -415,13 +505,57 @@ class Editor(Q.QDialog):
         self.cancel_btn = _button(footer, "取消", self.reject)
         self.save_btn = _button(footer, "确定", self.save, True)
         self._compact_items = (self.settings, self.run_btn, self.stop_btn, self.summary,
-                               self.nce_note, *self.exports, title, self.scheme, grid_note)
+                               self.nce_note, *self.exports, title, self.scheme, self.precision, grid_note)
         self.tabs.currentChanged.connect(self._view_changed)
         self._view_changed()
         self.metric_box.currentIndexChanged.connect(self.schedule_draw)
         self.field.valueChanged.connect(self.select)
         self.changed()
         self.initial_preview = not embedded
+
+    @property
+    def base(self):
+        return self._base
+
+    @base.setter
+    def base(self, c):
+        # 主窗口重新进入扫描页时替换公共设置，扫描参数仍由本页控件管理。
+        self._base = c
+        self.settings_changed()
+
+    def settings_changed(self):
+        if (self.result is not None and "_signature" in self.result and
+                not _matches_plan(self.base, self.result["settings"], self.result)):
+            self.changed()
+            self._status("光学或规划输入已变更，请重新计算。")
+        else:
+            self._update_precision()
+
+    def _update_precision(self):
+        code = self.scheme.currentData()
+        spec = self.params.get("objective_matrix")
+        source = self._matrix_source
+        if spec is None and self.base.get("dynamic_jacobian"):
+            source = _matrix_origin(self.base, spec) + " · 内置变形镜"
+        state = "当前生效" if code in ("2", "3", "4") else "当前暂不生效"
+        self.matrix_info.setText(f"{source}\n{state} · 适用③④⑤，变形镜仅⑤")
+        self.precision.setText(_precision_text(self.base, code))
+        report = _precision_report(self.base, code, spec, self.result, self._backend)
+        self.precision.setToolTip(report)
+        self.summary.setToolTip(f"{_NCE_STATS}\n{report}")
+        note = ("NCEz 为几何残差，晶圆向上为正。等效离焦另含 Z4、设定离焦和扫描倾斜。"
+                "MA 为光强加权均值，MSD 为加权标准差。")
+        if self.base.get("image_etc_on"):
+            info = (self.result or {}).get("image_etc")
+            target = "对照方案不施加补偿" if code == "0" else "按 CD、EPE 和离焦权重优化"
+            if info:
+                target = _etc_summary(info)
+            elif self.result is not None:
+                target = "未返回成像统计"
+            note = f"成像质量 ETC · {target}　|　几何 NCEz 与等效离焦均未扣除目标。"
+        self.nce_note.setText(note)
+        self.nce_note.setToolTip(self.summary.toolTip())
+        return report
 
     @property
     def canvas(self):
@@ -458,6 +592,7 @@ class Editor(Q.QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.settings_changed()
         if self.initial_preview:
             self.start()
 
@@ -817,8 +952,6 @@ class Editor(Q.QDialog):
         tip = f"{_DM}\n46 列矩阵已包含变形镜响应，不再乘增益。" if self._custom_dm else _PARAM_TIPS["dm_gain"]
         gain.setToolTip(tip)
         self.mirrors.layout().labelForField(gain).setToolTip(tip)
-        state = "当前生效" if scheme in ("2", "3", "4") else "当前暂不生效"
-        self.matrix_info.setText(f"{self._matrix_source}\n{state} · 适用③④⑤，变形镜仅⑤")
         self._update_imported()
         self.redraw.stop()
         self._point_artists = None
@@ -826,6 +959,8 @@ class Editor(Q.QDialog):
         self._last_field = None
         self.overviews.clear()
         self.result = self.surface_preview = None
+        self._backend = ""
+        self._update_precision()
         self.mirror_wide.setEnabled(False)
         if self.mirror_wide.isChecked():
             self._expand_mirrors(False)
@@ -919,7 +1054,8 @@ class Editor(Q.QDialog):
     def export(self, trajectory):
         name = "scan_path.csv" if trajectory else "scan_nce.csv"
         path, _ = Q.QFileDialog.getSaveFileName(self, "导出结果", name, "CSV (*.csv)")
-        if path:
+        self.settings_changed()
+        if path and self.result is not None:
             self._start(_export_file, (path, self.result, trajectory))
 
     def _status(self, text):
@@ -941,6 +1077,7 @@ class Editor(Q.QDialog):
 
     def start(self):
         if not self.busy and self._check_weights():
+            self.settings_changed()
             self._start(_plan, (self.config(),))
 
     def _start(self, operation, args):
@@ -953,6 +1090,8 @@ class Editor(Q.QDialog):
         self._busy(True)
         message = {_plan: "正在计算扫描规划…", _read_file: "正在导入数据…", _export_file: "正在导出 CSV…"}
         self._status(message[operation])
+        if self.log and operation is _plan:
+            self.log(f"扫描规划 · {self.scheme.currentText()} · {self.precision.text()}")
         self.job.start()
 
     def _busy(self, active):
@@ -1000,8 +1139,11 @@ class Editor(Q.QDialog):
             self._status(f"{message[job.operation]} · {job.error}")
         elif job.operation is _read_file:
             self._apply_file(*job.args[:2], job.data)
+        elif not _matches_plan(self.base, job.data[0]["settings"], job.data[0]):
+            self.changed()
+            self._status("计算期间配置已变更，规划已作废。")
         else:
-            self._show_plan(*job.data)
+            self._show_plan(*job.data, backend=job.backend)
             if save:
                 self.save()
 
@@ -1010,17 +1152,20 @@ class Editor(Q.QDialog):
         if self.busy or not self._check_weights():
             return False
         self.initial_preview = False
+        self.settings_changed()
         try:
             data = _plan(self.config())
-        except (ValueError, TypeError, ArithmeticError, np.linalg.LinAlgError, InterruptedError) as exc:
+        except (ValueError, TypeError, ArithmeticError, RuntimeError, np.linalg.LinAlgError, InterruptedError) as exc:
             self._status(f"请检查参数　{exc}")
             return False
-        self._show_plan(*data)
+        self._show_plan(*data, backend=_backend_text(self.base) if self.base.get("image_etc_on") else "")
         self.draw()
         return True
 
-    def _show_plan(self, r, preview):
+    def _show_plan(self, r, preview, backend=""):
         self.result, self.surface_preview = r, preview
+        self._backend = backend
+        report = self._update_precision()
         self.mirror_wide.setEnabled(True)
         if self.mirror_player is not None:
             self.mirror_player.clear()
@@ -1052,7 +1197,9 @@ class Editor(Q.QDialog):
                      + integration + (f" · {limited} 场补偿系数触限" if limited else "")
                      + (" · 没有片内点" if not ma.size else
                         " · 单个有效样本无法估计 MSD" if not msd.size else "")
-                     + f"\n基准 {r['reference']:.5g} nm · NCEz 最大 |MA| {peak} nm · 最大 MSD {spread} nm")
+                     + f"\n基准 {r['reference']:.5g} nm · 几何 NCEz 最大 |MA| {peak} nm · 最大 MSD {spread} nm")
+        if self.log:
+            self.log(f"扫描规划 · {self.scheme.currentText()} · {report}")
         with QSignalBlocker(self.field):
             first = self.field.maximum() == 1
             self.field.setMaximum(len(r["fields"]))
@@ -1065,6 +1212,7 @@ class Editor(Q.QDialog):
         self.select()
 
     def save(self):
+        self.settings_changed()
         if self.busy:
             self.pending_save = self.job.operation is _plan
         elif self.result is None:

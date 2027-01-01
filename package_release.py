@@ -1,4 +1,4 @@
-"""V1.96 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V2.0 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -6,15 +6,18 @@ import re
 from pathlib import Path
 import shutil
 import sys
+from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from tools import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.95(?![A-Za-z0-9]|\.\d)")
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.(?:95|96)(?![A-Za-z0-9]|\.\d)")
 ROOT = licenses.ROOT
 APP = licenses.APP
-OUTPUT = ROOT.parent / "计算光刻工具-1.96"
-HELP = ("README.md", "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md")
+WORK = ROOT / "tmp/v200"
+OUTPUT = ROOT.parent / "计算光刻工具-2.0"
+HELP = ("README.md", "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
+        "docs/V2_REFERENCES.md", "docs/V2_MODELS.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
 
@@ -24,7 +27,7 @@ def require(path):
 
 
 def examples():
-    from litho.core import config
+    from litho.core import config, precision
     from main import dump
     from math import exp
 
@@ -38,6 +41,9 @@ def examples():
     # One common Y profile replicated along the arc. All 65 entries remain editable.
     slit = [[round(exp(-2*y*y), 5)]*13 for y in (-.8,-.4,0.,.4,.8)]
     presets = {
+        "20 V2.0 快速标量": precision.preset(config.defaults(), "fast"),
+        "21 V2.0 工程矢量": precision.preset(config.defaults(), "engineering"),
+        "22 V2.0 高精度小窗口": dict(precision.benchmark(), target="V"),
         "18 弧形狭缝逐点光强": dict(slit_map_on=True, slit_map=slit, slit_column=7,
             scan_tilt=60., focus=30., scan12c=dict(single, slit_map_on=True, slit_map=slit)),
         "01 规则锤头": {"mask_rule": "regular"},
@@ -81,6 +87,18 @@ def examples():
         if config.validate(json.loads(content)) != data:
             raise SystemExit(f"示例配置回读不一致：{name}")
         yield APP / "示例配置" / f"{name}.json", content
+
+
+def check_loadable(samples):
+    """使用桌面文件入口验证字段、版图和光源，避免只通过 JSON 语法校验。"""
+    from litho.core import project_io
+
+    with TemporaryDirectory(dir=WORK) as folder:
+        for dest, content in samples.items():
+            path = Path(folder) / dest.name
+            path.write_text(content, encoding="utf-8")
+            if project_io.load_config(path, {}) != json.loads(content):
+                raise SystemExit(f"桌面载入后示例配置不一致：{dest.name}")
 
 
 def document_copies(docs):
@@ -143,24 +161,31 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["PYQTGRAPH_QT_LIB"] = "PySide6"
     os.environ["QT_API"] = "pyside6"
+    if APP != ROOT / "dist-v200/计算光刻工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
+        raise SystemExit("许可收集目录与 V2.0 构建目录不一致")
+    WORK.mkdir(parents=True, exist_ok=True)
     for key in ("TEMP", "TMP", "TMPDIR"):
-        os.environ[key] = str(ROOT / "tmp")
-    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v196"))
+        os.environ[key] = str(WORK)
+    os.environ.setdefault("MPLCONFIGDIR", str(WORK / "matplotlib"))
     docs = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md")), ROOT / "LICENSE"]
     for name in (*HELP, "CODE_SIGNING.md", "THIRD_PARTY.md", "requirements.txt", "app.ico",
                  "LithoDesktop.spec", "main.py", "installer.iss", "scripts/build-preview.ps1",
-                 "native/gds_preview.cpp", "tools/bench_reticle.py", "tools/collect_licenses.py"):
+                 "native/gds_preview.cpp", "tools/bench_reticle.py", "tools/collect_licenses.py",
+                 "tools/__init__.py", "tools/trace_mirror_reference.py"):
         require(ROOT / name)
     for path in docs:
         require(path)
+    if '#define Version "2.0"' not in (ROOT / "installer.iss").read_text("utf-8-sig").splitlines():
+        raise SystemExit("installer.iss 与 V2.0 发布版本不一致")
     old = []
     for path in [ROOT / "main.py", *docs]:
         content = path.read_text("utf-8-sig")
         if OLD_VERSION.search(content if path.name == "main.py" else content.partition("\n")[0]):
             old.append(path.relative_to(ROOT).as_posix())
     if old:
-        print("请核对旧版标识 V1.95：" + "、".join(old))
+        print("请核对旧版标识 V1.95/V1.96：" + "、".join(old))
     samples = dict(examples())
+    check_loadable(samples)
     if not (args.prepare or args.verify or args.zip):
         print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")
         return

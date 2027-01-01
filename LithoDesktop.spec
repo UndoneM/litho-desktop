@@ -68,10 +68,18 @@ modules = (
     "litho.ui.scanning.wafer_ui",
     "litho.ui.optimization.optimization_ui",
 )
-preview = "tmp/native/gds_preview.exe"
+v2_modules = (
+    "litho.core.precision", "litho.ui.precision_ui", "litho.ui.model_bar",
+    "litho.imaging.rcwa", "litho.imaging.multilayer", "litho.imaging.jones",
+    "litho.imaging.compute_backend", "litho.imaging.em_response", "litho.imaging.coating_pupil",
+    "litho.imaging.mirror_trace", "tools.trace_mirror_reference", "litho.scanning.image_etc",
+)
+modules += v2_modules
+preview = "tmp/v200/native/gds_preview.exe"
 required = [
-    "main.py", preview, "app.ico", "README.md", "CODE_SIGNING.md", "THIRD_PARTY.md",
+    "main.py", "tools/__init__.py", preview, "app.ico", "README.md", "CODE_SIGNING.md", "THIRD_PARTY.md",
     "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
+    "docs/V2_REFERENCES.md", "docs/V2_MODELS.md",
     *(module.replace(".", "/") + ".py" for module in modules),
 ]
 missing = [file for file in required if not (root / file).is_file()]
@@ -84,7 +92,7 @@ a = Analysis(
     # onedir 模式下 "." 对应运行时的 sys._MEIPASS。
     binaries=[(str(root / preview), ".")],
     datas=[(str(file), str(file.parent.relative_to(root))) for file in resources],
-    hiddenimports=[*modules, "gdstk", "pyqtgraph", "scipy.fft", "scipy.ndimage",
+    hiddenimports=[*modules, "tools", "gdstk", "pyqtgraph", "scipy.fft", "scipy.ndimage",
                    "scipy.special", "scipy.optimize"],
     hooksconfig={"matplotlib": {"backends": ["QtAgg"]}},
     # 阻止可选计算后端和其他 Qt 绑定从开发机混入发布目录。
@@ -95,6 +103,10 @@ a = Analysis(
     ],
 )
 
+# PyInstaller 对未解析的 hidden import 可能只记录日志，发布时必须阻止缺模块的包。
+missing = {"tools", *v2_modules} - {entry[0] for entry in a.pure}
+if missing:
+    raise SystemExit("未收集 V2 模块 " + ", ".join(sorted(missing)))
 pyz = PYZ(a.pure)
 exe = EXE(
     pyz, a.scripts, [],

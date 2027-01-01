@@ -539,9 +539,19 @@ def _dynamic_z4(etc, commands, column, u):
 
 
 def _signature(c,p):
-    # 规划仅依赖这些光路输入，剂量、图形和离焦缓存步长不影响已拟合轨迹。
-    keys = ("mag","na","focus","scan_tilt","aberration_on","coeff","field_coeff",
-            "arc_delta","scan_count","drift_x","drift_y")
+    # 几何规划只依赖扫描和追迹输入。成像规划还依赖版图、源、掩模、剂量与胶等。
+    keys = ("mag na focus scan_tilt aberration_on coeff field_coeff arc_delta scan_count "
+            "drift_x drift_y wavelength trace_on dynamic_jacobian precision_mode mirror_pose").split()
+    if c.get("image_etc_on"):
+        # 焦面/剂量搜索、SMO 参数与曝光量化步长不参与固定剂量的局部查表。
+        keys += ("image_etc_on image_etc_span image_etc_steps image_cd_weight image_epe_weight "
+                 "image_focus_weight pattern size n cd gap length count layout mask_reference "
+                 "dose target polarization source source_points source_count outer inner pole radius "
+                 "mask3d_on mask_height angle mask_axis jitter_on jitter apo_on apo_edge pupil_on "
+                 "pupil_map flare_on flare flare_sigma oob_on oob resist_on blur threshold contrast "
+                 "stochastic_on absorption seed compute_backend em_on rcwa_order absorber_n absorber_k "
+                 "jones_on jones_map source_jones tmm_on tuned_coatings ml_pairs ml_layers ml_substrate").split()
+    inputs = {k:c.get(k) for k in keys}
     def freeze(value):
         if isinstance(value,dict):return {k:freeze(v) for k,v in value.items()}
         if isinstance(value,np.ndarray):return freeze(value.tolist())
@@ -562,7 +572,7 @@ def _signature(c,p):
         from hashlib import sha256
         values = np.asarray(spec["values"], dtype="<f8", order="C")
         params["objective_matrix"] = (spec["units"], values.shape, sha256(values).hexdigest())
-    return freeze(({k:c.get(k) for k in keys}, params))
+    return freeze((inputs, params))
 
 
 def _stats(values, weights):
@@ -581,15 +591,19 @@ def _stats(values, weights):
     return anchor+mean,msd
 
 
-def _uncorrected_z4(c,pos,x_axis):
-    # 输入的弧场是 13 列，规划时沿 X 插值到 17 列，禁止把旧列号直接当作新列号。
-    if not c.get("aberration_on",True):
-        return np.zeros((len(x_axis),len(pos)))
-    from litho.scanning.wafer_imaging import _profiles
-    states, columns = _profiles(c,pos,13)
-    z = np.array([[states[j][0][3] for j in col] for col in columns])
-    if len(z)==1:return np.broadcast_to(z,(len(x_axis),len(pos)))
-    return np.array([np.interp(x_axis,_axes("exposure")[0],row) for row in z.T]).T
+def _uncorrected_z4(c,pos,x_axis,cancel=None):
+    from litho.scanning.etc_optics import _wave
+    return _wave(c,x_axis,pos,cancel=cancel)[...,3]
+
+
+@dataclass
+class _Solution:
+    curve: np.ndarray
+    path: np.ndarray
+    cmd: np.ndarray | None
+    geom: np.ndarray
+    effective: np.ndarray
+    limited: bool
 
 
 def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
@@ -645,18 +659,38 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
     if not 0<na<=1:raise ValueError("NA 须大于零且不超过 1")
     factor = 4*np.sqrt(3)/na**2
     etc = None
+    image_on = c.get("image_etc_on", False)
     if int(scheme)>=2:
         import litho.scanning.etc_optics as etc_optics
         from litho.scanning.objective_matrix import describe
-        report(.29, title+" · "+describe(p.get("objective_matrix"))+" · 计算五镜静态修正")
+        spec = p.get("objective_matrix")
+        source = "追迹动态 Jacobian" if spec is None and c.get("dynamic_jacobian") else describe(spec)
+        report(.29, title+" · "+source+" · 计算五镜静态修正")
         # 静态五镜始终拟合原始 13 列，不能从 17 列反插值。
         static_weights = weights
         if mapped:
             static_weights = weights_by_x if reuse else column_weights(p, _axes("exposure")[0])
-        etc = etc_optics.prepare(c,p,ax,pos,static_weights)
-    z4 = etc.wave[:,:,3] if etc is not None else _uncorrected_z4(c,pos,ax)
-    correction = float(c.get("focus",0)) + pos*float(c.get("scan_tilt",0)) - factor*z4
+        etc = etc_optics.prepare(c,p,ax,pos,static_weights,cancel=cancel)
+        wave = etc.wave
+        z4 = wave[...,3]
+    elif image_on and not reuse:
+        from litho.scanning.etc_optics import _wave
+        wave = _wave(c,ax,pos,cancel=cancel)
+        z4 = wave[...,3]
+    else:
+        z4 = _uncorrected_z4(c,pos,ax,cancel)
+    setting = float(c.get("focus",0))
+    correction = setting + pos*float(c.get("scan_tilt",0)) - factor*z4
     if not np.isfinite(correction).all():raise ValueError("曝光离焦或 Z4 非有限")
+    objective = None
+    start = .30
+    if image_on and not reuse:
+        from litho.scanning.image_etc import Objective
+        center = len(ax)//2
+        offset = weights @ (correction[center]-setting)
+        objective = Objective(c,wave[center],offset,weights,
+                              lambda v,msg:report(.30+.20*v,msg),cancel)
+        start = .50
     nce = np.full((*x.shape,len(weights)),np.nan)
     time = np.full_like(nce,np.nan)
     ma,msd,focus_ma,focus_msd = (np.full_like(x,np.nan) for _ in range(4))
@@ -673,28 +707,49 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         u = (ly[use,None]-dy-f.entry)/(f.exit-f.entry)
         time[i,use] = f.start+f.duration*u
         optical = correction[column]
-        if reuse:
-            curve,path,cmd = (planned[k][i] for k in ("curves","trajectory","commands"))
-        else:
-            target = deviation[i,use,None] + (optical if etc is not None else np.zeros_like(u))
-            curve,path = _fit(f,p,lx[use],dy,u,target,point_weights,cancel,
-                              designs if use.all() else None)
-            cmd = None
-        trajectory.append(path)
-        curves.append(curve)
-        z,sx,sy = np.moveaxis(_evaluate(curve,u),-1,0)
-        compensation = z+sx*lx[use,None]+sy*dy
-        geom = deviation[i,use,None]-compensation
-        nce[i,use]=geom
-        ma[i,use],msd[i,use]=_stats(geom,point_weights)
-        effective = geom+optical
-        if int(scheme)>=3:
-            if not reuse:
-                cmd = _dispatch(etc,effective,column,u,path,point_weights,cancel)
-            effective -= factor*_dynamic_z4(etc,cmd,column,u)
-        commands.append(cmd)
-        focus_ma[i,use],focus_msd[i,use]=_stats(effective,point_weights)
-        report(.30+.69*(i+1)/len(fs),f"{title} · 第 {i+1}/{len(fs)} 场 · {use.sum()} 个片内点")
+        dz = deviation[i,use,None]
+        local_x = lx[use]
+
+        def solve(goal=None):
+            # None 是原几何解。成像目标只改拟合右端，不改变几何高度、曝光设定或约束。
+            if reuse:
+                curve,path,cmd = (planned[k][i] for k in ("curves","trajectory","commands"))
+            else:
+                if goal is None:
+                    target = dz + (optical if etc is not None else np.zeros_like(u))
+                else:
+                    target = dz + optical - goal
+                curve,path = _fit(f,p,local_x,dy,u,target,point_weights,cancel,
+                                  designs if use.all() else None)
+                cmd = None
+            z,sx,sy = np.moveaxis(_evaluate(curve,u),-1,0)
+            geom = dz-(z+sx*local_x[:,None]+sy*dy)
+            effective = geom+optical
+            if int(scheme)>=3:
+                if not reuse:
+                    error = effective if goal is None else effective-goal
+                    cmd = _dispatch(etc,error,column,u,path,point_weights,cancel)
+                effective -= factor*_dynamic_z4(etc,cmd,column,u)
+            return _Solution(curve,path,cmd,geom,effective,f.limited)
+
+        solution = solve()
+        if objective is not None:
+            goal = objective.target
+            candidate = None
+            if goal is not None and scheme != "0" and len(column):
+                # 方案 2–4 的原拟合已含光学项，目标为零时不用重复求解。
+                different = goal != 0 if etc is not None else np.any(optical != goal)
+                if different:
+                    candidate = solve(goal)
+            solution = objective.select(solution,candidate,point_weights)
+            f.limited = solution.limited
+        trajectory.append(solution.path)
+        curves.append(solution.curve)
+        commands.append(solution.cmd)
+        nce[i,use]=solution.geom
+        ma[i,use],msd[i,use]=_stats(solution.geom,point_weights)
+        focus_ma[i,use],focus_msd[i,use]=_stats(solution.effective,point_weights)
+        report(start+(.99-start)*(i+1)/len(fs),f"{title} · 第 {i+1}/{len(fs)} 场 · {use.sum()} 个片内点")
     result = dict(fields=fs,settings=deepcopy(p),x=x,y=y,valid=valid,height=height,
                   nce=nce,time=time,ma=ma,msd=msd,weights=weights,weights_by_x=weights_by_x,pos=pos,
                   focus_ma=focus_ma,focus_msd=focus_msd,reference=ref,total=fs[-1].end,
@@ -704,12 +759,21 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         _stage_commands(path, p["share_z"]/100, float(c.get("mag",4.))) for path in trajectory])
     if reuse:
         result["planning"]=planned
+    if image_on:
+        result["image_etc"] = planned["image_etc"] if reuse else objective.result()
     if p.get("grid"):
         from litho.scanning.wafer_inputs import grid_offsets
         result["grid_dx"],result["grid_dy"]=grid_offsets(
             p["grid"],np.array([f.x for f in fs]),np.array([f.y for f in fs]))
     summary=(f"{title} · {len(ax)}×{len(ay)}，共 {len(fs)} 场，片内 {valid.sum()} 点，"
              f"限幅 {sum(f.limited for f in fs)} 场，总时长 {fs[-1].end:.3f} ms")
+    if image_on:
+        info = result["image_etc"]
+        before,after = info["baseline"],info["optimized"]
+        summary += (f" · 成像 ETC {info['changed_fields']} 场，规划估计损失 "
+                    f"{before['loss']:.5g} → {after['loss']:.5g}，几何 NCE RMS "
+                    f"{before['nce_rms_nm']:.5g} → {after['nce_rms_nm']:.5g} nm"
+                    if info["valid"].any() else " · "+info["note"])
     _log.info("%s",summary)
     report(1.,summary)
     return result

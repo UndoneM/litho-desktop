@@ -1,4 +1,4 @@
-"""全源衍射投射。显示层只处理颜色和视口，读数始终来自原始功率格。"""
+"""全源标量 FFT 投射。显示层只处理颜色和视口，读数始终来自原始功率格。"""
 from threading import Event
 from time import monotonic
 
@@ -409,7 +409,7 @@ class AllOrders(Q.QWidget):
         self.pitch.setKeyboardTracking(False)
         field(row, "衍射级次（Order）", self.band,
               "直流（DC）只取频谱原点 (0,0)。零级带按法向频率分组，还包含邻频。\n"
-              "选 X 时，Y 方向的一级也可能计入零级带。选二维衍射级次可将它们分开。")
+              "选 X 时，Y 方向的一级也可能计入零级带。选二维分格可将它们分开。")
         band_fields(row, self.axis, self.pitch)
         row.addStretch()
         row = Q.QHBoxLayout()
@@ -538,13 +538,13 @@ class AllOrders(Q.QWidget):
         self._clear_probe()
         pupil = "已启用" if op.pupil is not None else "未启用"
         explanation = (
-            "有效曝光掩模频谱（含已启用的掩模三维修正）按全源加权。归一化瞳坐标 +Y 向上，图示为衍射功率，非光源形状或实机瞳面几何。\n"
-            f"两图未做清场归一。出瞳总功率除以清场功率 {op.clear:.6g} 即为归一值。"
+            f"版图标量 FFT 按全源加权，{getattr(data, 'shadow_note', '沿用输入频谱')}。两图只统计圆瞳内的频点，+Y 向上。\n"
+            f"未筛选时，出瞳总功率除以标量清场功率 {op.clear:.6g} 可与单点页全源加权出瞳比较。"
             "瞳相位影响成像干涉，不改变图中功率。\n"
             f"切趾边缘振幅 {op.edge:.5g}   ·   实测瞳振幅 {pupil}   ·   "
             "缩图按各侧原始格功率取邻域最大值，并列时按行列索引从小到大取首格。"
             "放大或筛选可分辨被覆盖的弱点。")
-        note = _label(f"全源衍射功率 · +Y 向上 · 未归一（清场 {op.clear:.6g}） · 悬停查看计算说明\n"
+        note = _label(f"全源标量 FFT · 不含 RCWA 或投影 Jones/TMM · +Y 向上 · 未归一（清场 {op.clear:.6g}） · 悬停查看计算说明\n"
                       "滚轮缩放，拖动平移，双击复位，单击锁定或解锁。", "hint")
         note.setToolTip(explanation)
         note.setWordWrap(True)

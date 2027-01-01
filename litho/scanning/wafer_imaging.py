@@ -5,12 +5,13 @@ from functools import lru_cache
 from operator import index as integer
 
 import numpy as np
-from scipy import fft
 
+from litho.imaging import compute_backend
 import litho.imaging.layout as layout
 import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.zernike as zernike
+from litho.scanning.etc_optics import _wave
 
 
 _log = logging.getLogger(__name__)
@@ -21,64 +22,36 @@ def _check(cancel):
         raise InterruptedError("晶圆曝光已取消")
 
 
-def _profiles(c, pos, columns):
-    """公共波前、纵向场差和可选的 13 列弧场增量，均按小区中心插值。"""
-    def sample(rows):
-        t = np.clip((pos+1)*len(rows)/2-.5, 0, len(rows)-1)
-        lo = t.astype(int)
-        part = (t-lo).reshape((-1,) + (1,)*(rows.ndim-1))
-        return rows[lo]*(1-part) + rows[np.minimum(lo+1, len(rows)-1)]*part
-
-    base = zernike.fields(dict(c, scan_on=False, slit_map_on=False, field_coeff=[]))[0][2]
-    wave = np.tile(base, (len(pos), 1))
-    if c.get("aberration_on", True):
-        rows = np.asarray(c.get("field_coeff", []), float)
-        if rows.size:
-            if rows.ndim != 2 or rows.shape[1] != 64 or not np.isfinite(rows).all():
-                raise ValueError("多场波像差每行须为 64 个有限数")
-            wave += sample(rows)
-    grid = wave[:, None, :]
-    if c.get("aberration_on", True) and c.get("arc_delta") is not None:
-        delta = np.asarray(c["arc_delta"], float)
-        if (columns != 13 or delta.shape != (c.get("scan_count", 5), 13, 64)
-                or not delta.size or not np.isfinite(delta).all()):
-            raise ValueError("弧场增量须为 曝光成像 扫描点数 × 13 × 64 的有限数组")
-        grid = grid + sample(delta)
-
-    # 同一光学状态共用编号。无横向场差时，所有列共用同一条狭缝。
-    states, profiles = {}, []
-    for column in grid.transpose(1, 0, 2):
-        ids = []
-        for h, coeff in zip(pos, column):
-            key = (tuple(coeff), h*c.get("drift_x", 0), h*c.get("drift_y", 0))
-            ids.append(states.setdefault(key, len(states)))
-        profiles.append(tuple(ids))
-    return list(states), profiles
-
-
-def _engine(c, mask, states, cancel):
-    """缓存限于一次运行，避免跨配置污染。只留一个含 FFT 工作区的成像器。"""
+def _engine(c, mask, cancel):
+    """常规 Optics，按完整波前、漂移和焦面缓存，不持有整片的光路。"""
     @lru_cache(maxsize=1)
-    def model(state):
-        coeff, dx, dy = states[state]
+    def model(coeff_bytes, dx, dy):
+        coeff = np.frombuffer(coeff_bytes, dtype=float)
         # 曝光成像 双点中仅启用 +0.5 处，精确施加该点横向漂移。
         # 波前已插值，倾斜已并入绝对离焦，不再做第二次扫描平均。
         cfg = dict(c, scan_on=bool(dx or dy), slit_map_on=False, scan_count=2,
                    profile="custom", weights=[0, 1],
-                   coeff=list(coeff), field_coeff=[], scan_tilt=0,
+                   aberration_on=True, _trace_applied=True,
+                   coeff=[0., *coeff], field_coeff=[], arc_delta=None, scan_tilt=0,
                    drift_x=2*dx, drift_y=2*dy)
         return optics.Optics(cfg, mask, cancel=cancel)
 
-    @lru_cache(maxsize=max(1, (96 << 20)//mask.nbytes))
-    def intensity(state, focus):
-        return model(state).image(focus)
+    @lru_cache(maxsize=max(1, (96 << 20)//(mask.size*8+1024)))
+    def intensity(coeff_bytes, dx, dy, focus):
+        return model(coeff_bytes, dx, dy).image(focus)
 
     return intensity
 
 
 def _corrected_engine(c, mask, cancel):
     """共用光路，在无混叠小网格缓存单样本强度，积分后只展开一次。"""
-    model = optics.Optics(dict(c, scan_on=False, slit_map_on=False, aberration_on=False),
+    # 特殊光路由 Optics 完整处理源偏振、级次复振幅、清场归一化及后端选择。
+    if (c.get("em_on") or c.get("jones_on") or c.get("tmm_on")
+            or c.get("source_jones") is not None or c.get("jones_map") is not None
+            or c.get("compute_backend", "cpu") != "cpu"):
+        return _engine(c, mask, cancel), None
+    model = optics.Optics(dict(c, scan_on=False, slit_map_on=False, aberration_on=False,
+                               _trace_applied=True),
                           mask, cancel=cancel)
     m = model.m
     count = len(model.beams)
@@ -123,7 +96,7 @@ def _corrected_engine(c, mask, cancel):
             phase += scale*(ix*dx+iy*dy)
         grid = np.zeros((channels, count, m, m), complex)
         grid[:, beam, row, col] = vec*(amp*np.exp(1j*phase))
-        field = fft.fft2(grid, overwrite_x=True)
+        field = compute_backend.fft2(grid, model._backend)
         return np.einsum("b,cbij->ij", source_weights, field.real**2+field.imag**2)
 
     return power, model
@@ -266,13 +239,12 @@ def _expose(c, plan, index, progress, cancel, mask):
     etc = plan.get("etc")
     dynamic = None
     if etc is None:
-        states, profiles = _profiles(c, pos, nx)
-        diagnostics = {}
-        for x, slit in slits.items():
-            full = profiles[x % len(profiles)]
-            profile = tuple(full[j] for j in slit.live)
-            coeff = np.asarray([states[j][0] for j in profile])
-            diagnostics[x] = profile, *slit.optical_spread(coeff, na)
+        if nx != 13 and c.get("aberration_on", True) and c.get("arc_delta") is not None:
+            raise ValueError("弧场增量须对应曝光域 13 列")
+        # 只追迹本次曝光使用的列和亮点。单列局部输入取场中心。
+        axis = np.linspace(-12., 12., nx) if nx > 1 else np.zeros(1)
+        waves = {x: _wave(c, [axis[x]], pos[slit.live], cancel=cancel)[0]
+                 for x, slit in slits.items()}
     else:
         wave = np.asarray(etc.wave, float)
         if nx != 13 or wave.shape != (13, len(pos), 64):
@@ -281,6 +253,9 @@ def _expose(c, plan, index, progress, cancel, mask):
         if not all(np.isfinite(v).all() for v in waves.values()):
             raise ValueError("物镜波前须为有限数")
         dynamic = _command_sampler(plan, inside.shape, len(pos))
+    if not dynamic:
+        diagnostics = {x: (waves[x][:, 1:].tobytes(), *slit.optical_spread(waves[x], na))
+                       for x, slit in slits.items()}
     mask = np.asarray(layout.raster(c) if mask is None else mask)
     if mask.ndim != 2 or not mask.size or mask.shape[0] != mask.shape[1]:
         raise ValueError("曝光掩模须为非空方阵")
@@ -297,12 +272,14 @@ def _expose(c, plan, index, progress, cancel, mask):
         c = dict(c, _target_distances=(measurement_mask, resist._target_distances(measurement_mask)))
         _check(cancel)
     if etc is None:
-        intensity = _engine(c, mask, states, cancel)
+        intensity, model = _engine(c, mask, cancel), None
     else:
         intensity, model = _corrected_engine(c, mask, cancel)
         if dynamic:
-            message = (f"动态物镜 {len(points)} 点，共 {jobs} 样本 × "
-                       f"{len(model.beams)} 光源方向，最多 {jobs*len(model.beams)} 次方向传播")
+            message = f"动态物镜 {len(points)} 点，共 {jobs} 样本"
+            if model is not None:
+                message += (f" × {len(model.beams)} 光源方向，"
+                            f"最多 {jobs*len(model.beams)} 次方向传播")
             _log.info(message)
             if progress:
                 progress(0., message)
@@ -355,12 +332,11 @@ def _expose(c, plan, index, progress, cancel, mask):
             sampled = slit.base + approx
         else:
             sampled, error = focus, 0.
-        if etc is None:
-            profile, correction, z4_trace, lateral = diagnostics[column]
-            optical_key = profile
+        coeff = waves[column]
+        if not dynamic:
+            optical_key, correction, z4_trace, lateral = diagnostics[column]
         else:
-            coeff = waves[column]
-            delta_wave = dynamic(i, column, slit.live) if dynamic else None
+            delta_wave = dynamic(i, column, slit.live)
             if delta_wave is not None:
                 coeff = coeff+delta_wave
                 if not np.isfinite(coeff).all():
@@ -373,19 +349,16 @@ def _expose(c, plan, index, progress, cancel, mask):
         axial = float(np.sqrt(weights@((delta_eff-weights@delta_eff)**2))) if len(weights)>1 else np.nan
         if key not in cache:
             unique += 1
-            image = np.zeros(mask.shape if etc is None else (model.m, model.m), float)
+            image = np.zeros(mask.shape if model is None else (model.m, model.m), float)
             for j, (z, weight) in enumerate(zip(sampled, weights)):
                 _check(cancel)
-                if etc is None:
-                    image += weight*intensity(profile[j], float(z))
-                else:
-                    image += weight*intensity(coeff[j, 1:].tobytes(), *slit.shifts[j], float(z))
+                image += weight*intensity(coeff[j, 1:].tobytes(), *slit.shifts[j], float(z))
                 if large_map and progress:
                     fraction = (done-1+(j+1)/(len(weights)+1))/len(points)
                     progress(fraction, f"晶圆曝光 {done}/{len(points)} · 狭缝样本 {j+1}/{len(weights)}")
                 if local_mode and progress:
                     progress((j+1)/(len(weights)+1), f"积分狭缝样本 {j+1}/{len(weights)}")
-            if etc is not None:
+            if model is not None:
                 image = model._expand(image)
             _check(cancel)
             developed = resist.develop(c, image, c.get("dose", 40))

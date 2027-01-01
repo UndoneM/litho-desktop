@@ -20,6 +20,9 @@ import litho.imaging.layout as layout
 import litho.imaging.source as source
 import litho.imaging.zernike as zernike
 import litho.core.config as config
+from litho.core import precision
+from litho.imaging import compute_backend
+from litho.ui.model_bar import ModelBar
 import litho.imaging.process as process
 import litho.imaging.resist as resist
 import litho.optimization.optimize as optimize
@@ -105,6 +108,14 @@ def dump(obj):
     return json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False,default=lambda a:a.tolist())
 def calculate(c,kind,notify,stop):
     started=time.perf_counter()
+    backend = compute_backend.backend_status(c)
+    if not backend['available']:
+        raise RuntimeError("无法使用指定的 GPU。"+backend['reason'])
+    notify(0., 'FFT · ' + (backend['device'] or backend['active'].upper()) +
+           (' · ' + backend['reason'] if backend['reason'] else ''))
+    if c.get("em_on"):
+        h=c["rcwa_order"]
+        notify(0., f"RCWA · 每源 {(2*h+1)**2} 个二维谐波 · 两个正交入射态 · 复反射振幅")
     # Check the final sweep budget before rasterization or the first optimization round.
     if kind != "single":
         process._axes(c)
@@ -132,7 +143,13 @@ def calculate(c,kind,notify,stop):
     offset=.68 if opt is not None else 0
     result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal,assist_mask=bars)
     if stop():raise InterruptedError()
-    return dict(original=c,c=cfg,result=result,sraf=bars,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
+    if c.get('em_on'):
+        cache=compute_backend.response_cache_info()
+        notify(1., f"电磁响应缓存（进程累计） · 命中 {cache['hits']} · 新算 {cache['misses']}")
+    actual_backend=compute_backend.backend_status(c)
+    if actual_backend['active']!=backend['active']:
+        notify(1., '自动切换至 CPU · '+actual_backend['reason'])
+    return dict(original=c,c=cfg,backend=actual_backend,result=result,sraf=bars,mask=actual,goal=goal,opt=opt,kind=kind,seconds=time.perf_counter()-started)
 
 def axial_stack(record, notify, stop):
     """补算多个离焦面的光强，保留原单焦面曝光的掩模、光源、计量与剂量。"""
@@ -541,7 +558,8 @@ class Settings(W.QScrollArea):
         self.items['pattern'].setEnabled(not current.get('mask_reference'))
         self.diagonal_button.setEnabled(not current.get('mask_reference'))
         for k,items in {'flare_on':['flare','flare_sigma'],'oob_on':['oob'],'apo_on':['apo_edge'],'scan_on':['slit_width','scan_count','profile','drift_x','drift_y','scan_tilt'],'mask3d_on':['angle','mask_axis','mask_height'],'resist_on':['blur','contrast'],'jitter_on':['jitter'],'stochastic_on':['seed','absorption']}.items():
-            for item in items:self.items[item].setEnabled(current[k])
+            for item in items:
+                self.items[item].setEnabled(current[k] or (k=='mask3d_on' and current.get('em_on',False)))
         self._preview_slit(self.items['profile'].currentData(),count,width,enabled)
         for item in ['dose_min','dose_max']:self.items[item].setEnabled(current['dose_mode']=='range')
         self.items['dose_steps'].setEnabled(current['dose_mode']!='fixed')
@@ -578,6 +596,19 @@ class Settings(W.QScrollArea):
         else:
             for key in ('slit_map_on','slit_map','slit_column'):c.pop(key,None)
         return c
+    def apply_models(self,c):
+        self.filling=True
+        try:
+            for k in precision.OPTIONAL:
+                if k in c:self.params[k]=c[k]
+                else:self.params.pop(k,None)
+            self.items['mask3d_on'].setChecked(c['mask3d_on'])
+            box=self.items['polarization']
+            box.setCurrentIndex(box.findData(c['polarization']))
+        finally:
+            self.filling=False
+        self.touch()
+
     def check_slit(self):
         if not self.map_active and self.items['scan_on'].isChecked() and self.slit.profile=='custom' and self.slit.error:
             self.sections[3][0].setChecked(True)
@@ -588,7 +619,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻工具 V1.96');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻工具 V2.0');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -658,7 +689,9 @@ class Window(W.QMainWindow):
         bar.addWidget(self.tour_btn)
         self.export_btn=next(x for x in top.findChildren(W.QPushButton) if x.text()=='导出结果')
         splitter=W.QSplitter();row.addWidget(splitter)
-        self.settings=Settings(self);splitter.addWidget(self.settings);self.settings.changed.connect(self.mark)
+        self.settings=Settings(self)
+        self.settings.load(precision.preset(config.defaults(),'engineering'))
+        splitter.addWidget(self.settings);self.settings.changed.connect(self.mark)
         right=W.QWidget();panel=line(right,0,True);splitter.addWidget(right)
         splitter.setChildrenCollapsible(False);splitter.setSizes([337,1080]);splitter.setStretchFactor(1,1)
         quick=W.QHBoxLayout()
@@ -689,11 +722,20 @@ class Window(W.QMainWindow):
         self.integration.setStyleSheet('background:#e0f1ef;color:#16605d;border-radius:4px;padding:3px 8px;')
         panel.addWidget(self.integration)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
-        self.view=Viewer();self.tabs.addTab(self.view,'成像与计量')
+        # Reserve room for the panel headers, coordinate readouts and axes.
+        # On short screens only the result scrolls, leaving the controls visible.
+        def result_tab(page, title, height):
+            scroll=W.QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(W.QFrame.NoFrame)
+            page.setMinimumHeight(height)
+            scroll.setWidget(page)
+            self.tabs.addTab(scroll,title)
+        self.view=Viewer();result_tab(self.view,'成像与计量',345)
         self.view.request_stack.connect(self.start_section)
-        self.analysis=Analysis();self.tabs.addTab(self.analysis,'焦面 × 剂量')
+        self.analysis=Analysis();result_tab(self.analysis,'焦面 × 剂量',320)
         self.analysis.selected.connect(self.pick)
-        self.comparison=Comparison();self.tabs.addTab(self.comparison,'优化前后对照')
+        self.comparison=Comparison();result_tab(self.comparison,'优化前后对照',390)
         self.tabs.setTabEnabled(2,False)
         self.summary=label('尚未计算','muted');self.summary.setWordWrap(True);panel.addWidget(self.summary)
         self.sliders=[]
@@ -746,7 +788,62 @@ class Window(W.QMainWindow):
         self.scanTabs.currentChanged.connect(self.sync_scan)
         self._scan_timer = C.QTimer(self, singleShot=True)
         self._scan_timer.timeout.connect(self._prepare_scan)
+        self.pre_case=None
+        self.precision_bar=ModelBar()
+        self.precision_bar.requested.connect(self.configure_precision)
+        outer.insertWidget(1,self.precision_bar)
         self.switch(0);self.mark()
+    def configure_precision(self, choice):
+        if self.worker or self.file_task or self.scan_busy() or self.closing:
+            self.precision_bar.sync(self.settings.get(),self.pre_case is not None)
+            return self.log("请等待当前计算或文件操作结束，再切换精度。")
+        original=self.pre_case
+        try:
+            if self.mode==2:self.capture_scan()
+            if choice=='case' and original is None:
+                self.settings.check_slit()
+            c=self.settings.get()
+            if choice=='details':
+                from litho.ui import precision_ui
+                new=precision_ui.edit(self,c)
+                if new is None:return
+            elif choice=='case':
+                new=precision.benchmark(c) if original is None else original
+                if original is None:
+                    # Preserve the original high-resolution profile across resampling.
+                    c['weights']=list(self.settings.slit._reference)
+                    if self.settings.map_active:
+                        c['slit_map']=self.settings.map_original
+                    self.pre_case=c
+                else:
+                    self.pre_case=None
+            elif choice=='backend':
+                new=dict(c,compute_backend=self.precision_bar.backend.currentData())
+            else:
+                new=precision.preset(c,choice)
+            if choice=='case':
+                if original is None:
+                    self.settings.load(new)
+                else:
+                    # This draft may originally have had a different Y sample count.
+                    self.settings.install(new)
+                self.reset_scan()
+            else:
+                # An optical preset must not replace unsaved CAD or slit drafts.
+                keys=precision.OPTIONAL | {'polarization','mask3d_on'}
+                if all(c.get(k)==new.get(k) for k in keys):
+                    return
+                precision.validate(new)
+                self.settings.apply_models(new)
+                if self.mode==2 and self.plan:
+                    self.plan.base=self.settings.get()
+                    self.sync_scan(self.scanTabs.currentIndex())
+            self.log('计算模型 · '+precision.describe(new))
+        except Exception as exc:
+            self.pre_case=original
+            self.precision_bar.sync(self.settings.get(),original is not None)
+            self.error(exc)
+
     def start_tour(self):
         if self.tour is not None or self.closing:return
         if self.worker or self.scan_busy() or self.file_task or self.refreshing:
@@ -877,7 +974,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻工具 V1.96    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻工具 V2.0    ·    '+self.nav.tabText(i))
         if i==2:
             self._open_scan()
             return
@@ -905,19 +1002,27 @@ class Window(W.QMainWindow):
         self._revision+=1
         for k,(rec,_) in self.results.items():self.results[k]=(rec,True)
         c=self.settings.get()
+        self.precision_bar.sync(c,self.pre_case is not None)
+        self.settings.items['mask3d_on'].setEnabled(not c.get('em_on'))
+        self.settings.items['mask3d_on'].setText('阴影由 RCWA 求解' if c.get('em_on') else '掩模阴影')
+        self.settings.items['mask3d_on'].setToolTip('RCWA 已包含吸收层遮挡，不重复使用几何阴影。'
+            if c.get('em_on') else '按吸收层厚度和倾斜入射角估算单侧遮挡。')
         self.unlock.setVisible(bool(c.get('mask_reference')))
         self.gridlabel.setText(f"{c['n']}²   ·   {c['size']/c['n']:.3g} nm/px")
-        if self.plan and self.mode!=2:self.plan.changed()
+        if self.plan and self.mode!=2:self.plan.base=c
         if self.record is not None:
             self.stale=True;self.status.setText('配置已更改，图表仍为上次计算结果。')
     def unfreeze(self):
         c=self.settings.get();c.pop('mask_reference',None)
         self.settings.load(c)
-    def example(self):self.settings.load(config.defaults());self.reset_scan()
+    def example(self):
+        self.pre_case=None
+        self.settings.load(precision.preset(config.defaults(),'engineering'));self.reset_scan()
     def ideal(self):
         c=self.settings.get()
         for key in ['mask3d_on','pupil_on','apo_on','flare_on','oob_on','stochastic_on','scan_on','aberration_on','jitter_on','resist_on']:c[key]=False
-        c.update(focus=0.,polarization='scalar');self.settings.load(c)
+        c.update(focus=0.,polarization='scalar',precision_mode='fast',em_on=False,trace_on=False,
+                 dynamic_jacobian=False,jones_on=False,tmm_on=False,image_etc_on=False);self.settings.load(c)
     def error(self,e):
         msg=W.QMessageBox(self);msg.setWindowTitle('请检查输入或配置');msg.setIcon(W.QMessageBox.Warning)
         text=str(e).strip();msg.setText(text.splitlines()[-1] if text else '任务未完成')
@@ -971,6 +1076,7 @@ class Window(W.QMainWindow):
             elif task.output is None or (task.name=='载入配置' and (self.closing or task.stop.is_set())):
                 msg=task.name+'已取消'
             elif task.name=='载入配置':
+                self.pre_case=None
                 self.settings.install(task.output)
                 self.reset_scan()
                 msg='配置已载入，请按需运行计算。'
@@ -1093,12 +1199,13 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('模型与计量','docs/HANDBOOK.md'),('桌面与网页对照','docs/AUDIT.md'),('参考资料','docs/references.md')]:
+        for name,file in [('使用说明','README.md'),('精度与求解','docs/V2_MODELS.md'),('模型与计量','docs/HANDBOOK.md'),('V2.0 依据','docs/V2_REFERENCES.md'),('桌面与网页对照','docs/AUDIT.md'),('参考资料','docs/references.md')]:
             view=W.QTextBrowser();view.setOpenExternalLinks(True);view.document().setDocumentMargin(22)
             view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
         dlg.exec();dlg.deleteLater()
     def enable(self,on):
         for w in [self.settings,self.opt,self.run,self.once,*self.editables]:w.setEnabled(on)
+        self.precision_bar.setEnabled(on)
         self.nav.setEnabled(on);self.stop.setEnabled(not on)
         self.tour_btn.setEnabled(on)
         self.analysis.setEnabled(on)
@@ -1148,6 +1255,7 @@ class Window(W.QMainWindow):
         self.log('开始 · '+dict(process='焦面与剂量搜索',single='单焦面曝光',opt='光源与掩模优化')[kind])
         source_desc='独立候选池' if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus') else c['source']
         self.log(f"网格 {c['n']}² · 像方 {c['size']} nm · λ {c['wavelength']} nm · NA {c['na']} · 光源 {source_desc}")
+        self.log('计算模型 · '+precision.describe(c))
         self.log('启用模块 · '+' / '.join(w.text() for k,w in self.settings.items.items() if isinstance(w,W.QCheckBox) and w.isChecked() and (kind=='opt' or k not in ('smo_on','smo_expand','opc_on','sraf_on'))))
         self.log(slit_profile.integration_summary(c))
         if kind=='single':self.log(f"固定离焦 {c['focus']:g} nm · 固定剂量 {c['dose']:g} mJ/cm²")
@@ -1439,6 +1547,21 @@ def smoke(q,w):
         importlib.import_module(module)
     for f in ['README.md','docs/references.md','docs/HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()
+    # Exercise the frozen physics modules, not only imports.
+    from litho.ui.precision_ui import Editor as ModelEditor
+    from litho.imaging.mirror_trace import wave_delta, jacobian
+    from litho.scanning import scan
+    for f in ('docs/V2_REFERENCES.md','docs/V2_MODELS.md'):
+        assert (ROOT/f).is_file()
+    sample = precision.benchmark()
+    panel = ModelEditor(None, sample)
+    assert panel.config()['em_on']
+    panel.close()
+    sampled = calculate(sample, 'single', lambda *_: None, lambda: False)
+    assert abs(sampled['result']['cd'][0,0]-31.37634) < .01
+    assert np.isfinite(jacobian(sample)).all()
+    assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
+    assert scan.run(sample)['image_etc']['changed_fields'] == 1
     # A packaged calibration must survive a MAT round trip and reach ETC.
     import litho.scanning.objective_matrix as om
     import litho.scanning.objective_matrix_io as matrix_io

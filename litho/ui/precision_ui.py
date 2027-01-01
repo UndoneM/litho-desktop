@@ -1,0 +1,563 @@
+"""高级模型设置。预设只在显式点击时切换，确认前所有编辑都留在对话框。"""
+import json
+import math
+import os
+from pathlib import Path
+
+from PySide6 import QtWidgets as Q
+from PySide6.QtCore import QSignalBlocker, Qt
+from PySide6.QtGui import QFontDatabase
+
+from litho.core import config, precision
+from litho.imaging import source
+
+
+_STYLE = """
+QDialog#precision { background:#edf2f6; }
+QFrame#panel, QWidget#fields { background:white; border-radius:7px; }
+QLabel#heading { color:#123650; font-size:19px; font-weight:700; }
+QLabel#caption, QCheckBox { color:#153f54; font-weight:600; }
+QLabel#muted { color:#536e82; font-size:13px; }
+QLabel#info { background:#e6f5f2; color:#12645e; border-radius:5px; padding:8px; }
+QLabel#alert { background:#fff3d9; color:#915100; border-radius:5px; padding:8px; }
+QPushButton { background:white; color:#173e56; border:1px solid #c3d2de;
+              border-radius:5px; padding:6px 12px; }
+QPushButton:hover { background:#e3f6f3; border-color:#28a397; }
+QPushButton:checked { background:#e0f4f0; color:#006861; border:1px solid #00887f; font-weight:600; }
+QPushButton#primary { background:#007e77; color:white; font-weight:700; border:0; padding:8px 20px; }
+QPushButton#primary:hover { background:#006863; }
+QTabWidget::pane, QScrollArea { border:0; }
+QTabBar::tab { background:#dae5ed; padding:8px 13px; color:#48647a; margin-right:3px;
+               border-top-left-radius:5px; border-top-right-radius:5px; }
+QTabBar::tab:selected { background:#153f56; color:white; }
+QComboBox, QLineEdit, QSpinBox, QPlainTextEdit { background:white; color:#19334a;
+    border:1px solid #c6d4df; padding:4px; border-radius:4px; }
+QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color:#00887f; }
+QPlainTextEdit { font-family:Consolas,'Microsoft YaHei UI'; font-size:14px; }
+"""
+
+_ARRAYS = {
+    "jones_map": ("实测 Jones 瞳", "行 × 列 × 2 × 2 × [实, 虚]。行沿 +Y、列沿 +X，均从 −1 到 +1。"
+                  "每个瞳点按输出、输入偏振排列复振幅。"),
+    "source_jones": ("逐源偏振", "每个正权源依次填 [[Ex实, Ex虚], [Ey实, Ey虚]]。电场不能全零，"
+                     "按单位功率归一化。启用后优化请锁定源方向或关闭 SMO。"),
+    "ml_layers": ("自定义膜层", "从真空向基底逐层填 [n, k, 厚度 nm]。留空使用周期膜，"
+                  "显式 [] 表示裸基底。自定义层表替代周期对数。"),
+    "ml_substrate": ("半无限基底", "填 [n, k]，复折射率 N = n + ik，n > 0，k ≥ 0。"
+                     "留空使用 Si 基底 [0.999, 0.00182]。"),
+}
+_MODE_HINTS = {
+    "fast": "标量成像，保留已载入的 Jones 和膜层数据。",
+    "engineering": "矢量成像，启用 Jones 偏振与多层膜。",
+    "high": "加入 RCWA、镜组追迹、动态灵敏度与成像 ETC，适合小窗口验证。",
+}
+_BACKENDS = {
+    "auto": "自动优先使用 GPU，失败时回退到 CPU。",
+    "cpu": "固定使用 CPU，不探测 GPU。",
+    "gpu": "强制使用 GPU，不可用时计算报错。",
+}
+
+
+def _label(text, style="muted", wrap=True):
+    label = Q.QLabel(text)
+    label.setTextFormat(Qt.PlainText)
+    label.setObjectName(style)
+    label.setWordWrap(wrap)
+    return label
+
+
+def _button(text, action):
+    btn = Q.QPushButton(text)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setAutoDefault(False)
+    btn.clicked.connect(lambda: action())
+    return btn
+
+
+def _row(layout, *items):
+    row = Q.QHBoxLayout()
+    layout.addLayout(row)
+    for item in items:
+        if item is None:
+            row.addStretch()
+        elif isinstance(item, str):
+            row.addWidget(_label(item, "caption", False))
+        else:
+            row.addWidget(item)
+    return row
+
+
+def _number(edit, title):
+    try:
+        value = float(edit.text())
+        if math.isfinite(value):
+            return value
+    except ValueError:
+        pass
+    edit.setFocus()
+    edit.selectAll()
+    raise ValueError(f"{title} 须为有限实数。")
+
+
+def _json(value):
+    def convert(v):
+        if isinstance(v, complex):
+            return [v.real, v.imag]
+        return v.tolist()
+
+    def encode(row):
+        return json.dumps(row, ensure_ascii=False, allow_nan=False, default=convert)
+
+    # 按行排版，避免把大尺寸实测瞳加载为单个超长文本行。
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if isinstance(value, (tuple, list)) and value and isinstance(value[0], (list, tuple, dict)):
+        return "[\n  " + ",\n  ".join(map(encode, value)) + "\n]"
+    return encode(value)
+
+
+def _parse(text):
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"JSON 第 {exc.lineno} 行、第 {exc.colno} 列格式有误，请检查括号、逗号和双引号。") from exc
+
+
+class Editor(Q.QDialog):
+    def __init__(self, parent, c):
+        super().__init__(parent)
+        if os.name == "nt" and not QFontDatabase.families():
+            fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"
+            for file in ("msyh.ttc", "consola.ttf"):
+                QFontDatabase.addApplicationFont(str(fonts / file))
+        self.base = {"mask3d_on": True, "polarization": "unpolarized",
+                     **precision.defaults(), **config.snapshot(c)}
+        self.result_config = None
+        self.controls = {}
+        self.mode_buttons = {}
+        self.setWindowTitle("计算光刻工具 · 高级模型设置")
+        self.setObjectName("precision")
+        self.setStyleSheet(_STYLE)
+        root = Q.QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(10)
+        self.summary = _label("", "muted")
+        self.summary.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        _row(root, _label("高级模型设置", "heading", False), self.summary).setStretch(1, 1)
+        card = Q.QFrame()
+        card.setObjectName("panel")
+        bar = Q.QVBoxLayout(card)
+        bar.setContentsMargins(14, 10, 14, 10)
+        root.addWidget(card)
+        for mode, tip in _MODE_HINTS.items():
+            btn = _button(precision.LABELS[mode], lambda m=mode: self.apply_preset(m))
+            btn.setToolTip(tip)
+            btn.setCheckable(True)
+            btn.setMinimumWidth(76)
+            self.mode_buttons[mode] = btn
+        backend = self._combo("compute_backend", {"auto": "自动", "cpu": "CPU", "gpu": "GPU"})
+        _row(bar, "精度预设", *self.mode_buttons.values(), None, "计算后端", backend)
+        self.backend_note = _label("", wrap=False)
+        _row(bar, _label("点击预设切换模型，随后可逐项调整。", wrap=False), None, self.backend_note)
+        self.tabs = Q.QTabWidget()
+        root.addWidget(self.tabs, 1)
+        self._polarization()
+        self._arrays()
+        self._rcwa()
+        self._mirrors()
+        self._etc()
+        self.notice = _label("", "alert")
+        self.apply_button = _button("应用设置", self.accept)
+        self.apply_button.setObjectName("primary")
+        footer = _row(root, self.notice, _button("取消", self.reject), self.apply_button)
+        footer.setStretch(0, 1)
+        footer.insertStretch(1, 0)
+        self._load_switches()
+        for widget in self.controls.values():
+            if isinstance(widget, Q.QCheckBox):
+                widget.toggled.connect(self.refresh)
+            elif isinstance(widget, Q.QComboBox):
+                widget.currentIndexChanged.connect(self.refresh)
+        self.controls["rcwa_order"].valueChanged.connect(self.refresh)
+        self.controls["ml_pairs"].valueChanged.connect(self.refresh)
+        self.refresh()
+        screen = self.screen().availableGeometry()
+        self.resize(min(910, screen.width()-40), min(640, screen.height()-80))
+
+    def _page(self, title):
+        scroll = Q.QScrollArea()
+        scroll.setWidgetResizable(True)
+        page = Q.QWidget()
+        page.setObjectName("fields")
+        scroll.setWidget(page)
+        self.tabs.addTab(scroll, title)
+        layout = Q.QVBoxLayout(page)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(11)
+        return layout
+
+    def _control(self, key, widget):
+        self.controls[key] = widget
+        widget.setObjectName(key)
+        return widget
+
+    def _combo(self, key, options):
+        box = self._control(key, Q.QComboBox())
+        for value, title in options.items():
+            box.addItem(title, value)
+        box.setCurrentIndex(box.findData(self.base[key]))
+        return box
+
+    def _check(self, key, title):
+        return self._control(key, Q.QCheckBox(title))
+
+    def _int(self, key, low, high):
+        spin = self._control(key, Q.QSpinBox())
+        spin.setRange(low, high)
+        spin.setValue(self.base[key])
+        spin.setMinimumWidth(90)
+        return spin
+
+    def _real(self, key, title):
+        # 保留科学计数法和用户载入的精度，确认时统一检查有限性和范围。
+        edit = self._control(key, Q.QLineEdit(str(self.base[key])))
+        edit.setAccessibleName(title)
+        edit.setMaximumWidth(110)
+        edit.setAlignment(Qt.AlignRight)
+        return edit
+
+    def _polarization(self):
+        page = self._page("偏振与多层膜")
+        pol = self._combo("polarization", {"unpolarized": "非偏振 · 矢量", "scalar": "标量",
+                                          "x": "线偏振 X", "y": "线偏振 Y"})
+        _row(page, "入射偏振", pol, None, self._check("jones_on", "启用 Jones 瞳与逐源偏振"))
+        page.addWidget(_label("非偏振按两个正交态分别计算强度后平均。开启 Jones 后，逐源电场优先于全局偏振，"
+                             "实测瞳优先于多层膜瞳。关闭 Jones 仍保留两张表。"))
+        self.optical_note = _label("", "info")
+        page.addWidget(self.optical_note)
+        _row(page, self._check("tmm_on", "多层膜传输矩阵（TMM）"), None,
+             "Si / Mo 周期对数", self._int("ml_pairs", 0, 500))
+        page.addWidget(self._check("tuned_coatings", "按各镜的主光线入射角分别调谐参考膜厚"))
+        page.addWidget(_label("使用中心场零位的六镜入射角与 s、p 偏振。调谐只改变物镜的示例膜厚。"
+                             "关闭时六镜与掩模均用 Si 4.17 nm / Mo 2.78 nm。导入自定义层表后以层表为准。"
+                             "光学常数取自 13.5 nm 示例。NA 超过 0.33 时仍使用 0.33 的参考镀膜瞳。"))
+        _row(page, _button("编辑 Jones 数据和膜层…", lambda: self.tabs.setCurrentIndex(1)), None)
+        page.addStretch()
+
+    def _arrays(self):
+        page = self._page("自定义数组")
+        self.kind = Q.QComboBox()
+        self.stack = Q.QStackedWidget()
+        self.texts = {}
+        for key, (title, _) in _ARRAYS.items():
+            self.kind.addItem(f"{title}   ·   {key}", key)
+            edit = self.texts[key] = Q.QPlainTextEdit()
+            edit.setObjectName(key)
+            edit.setLineWrapMode(Q.QPlainTextEdit.NoWrap)
+            edit.setPlaceholderText("粘贴 JSON、导入文件或填入模板。清空文本可移除此项。")
+            edit.setMinimumHeight(110)
+            self.stack.addWidget(edit)
+        _row(page, self.kind, None, _button("导入 JSON…", self.import_file),
+             _button("填入模板", self.fill_template), _button("保存模板…", self.save_template))
+        self.array_help = _label("")
+        page.addWidget(self.array_help)
+        page.addWidget(self.stack, 1)
+        _row(page, _label("UTF-8 · 可导入单项值或含多个字段的对象。导入不会自动切换模型。"),
+             _button("清空本项", lambda: self.stack.currentWidget().clear())).setStretch(0, 1)
+        self.kind.currentIndexChanged.connect(self.select_array)
+        self.loaded = set()
+        self.changed = set()
+        self.tabs.currentChanged.connect(self._show_arrays)
+        for key, edit in self.texts.items():
+            edit.textChanged.connect(lambda k=key: self._array_changed(k))
+
+    def _array_changed(self, key):
+        self.loaded.add(key)
+        self.changed.add(key)
+        self.refresh()
+
+    def _show_arrays(self, tab):
+        if tab == 1:
+            self.select_array(self.kind.currentIndex())
+
+    def _rcwa(self):
+        page = self._page("RCWA 掩模")
+        _row(page, self._check("em_on", "二维电磁衍射（RCWA）"), None,
+             self._check("mask3d_on", "几何阴影（非 RCWA）"))
+        page.addWidget(_label("二值掩模沿 X、Y 各保留 ±h 阶。吸收层复折射率 N = n + ik。"
+                             "厚度、入射角和方向沿用主窗口参数。"))
+        _row(page, "截断阶 h", self._int("rcwa_order", 1, 7), None,
+             "折射率 n", self._real("absorber_n", "吸收层折射率"), None,
+             "消光系数 k", self._real("absorber_k", "吸收层消光系数"))
+        self.budget = _label("", "info")
+        page.addWidget(self.budget)
+        page.addWidget(_label("通光覆盖只是最低要求，建议逐阶检查收敛。每源级次数 N = (2h + 1)²，"
+                             "稠密矩阵存储约随 N²、分解计算量约随 N³ 增长。请优先用小窗口和少量源点验证。"))
+        _row(page, "优化候选复核上限 K", self._int("opt_verify_top_k", 0, 100000), None)
+        page.addWidget(_label("K = 0 时全部候选用 RCWA 复核。K > 0 时 OPC / SRAF 每阶段先关闭 RCWA 预筛，"
+                             "再对前 K 个候选完整复核，可能漏掉更优方案。SMO 仍用完整模型。"))
+        page.addStretch()
+        try:
+            self.nsrc = len(source.samples(self.base))
+            self.required = precision.required_order(self.base)
+        except ValueError as exc:
+            self.required = self.nsrc = None
+            self.order_error = str(exc)
+
+    def _mirrors(self):
+        page = self._page("镜组追迹")
+        _row(page, self._check("trace_on", "六镜光线追迹"), None,
+             self._check("dynamic_jacobian", "动态灵敏度矩阵"))
+        page.addWidget(_label("表中为基准物理位姿，M5 固定。平移用 nm，绕轴转角用 µrad。"
+                             "追迹计算相对零位姿的去活塞波前增量，建议使用标称行程附近的小扰动。"))
+        grid = Q.QGridLayout()
+        grid.setVerticalSpacing(5)
+        page.addLayout(grid)
+        for col, axis in enumerate(("Tx", "Ty", "Tz", "Rx", "Ry", "Rz")):
+            unit = "nm" if col < 3 else "µrad"
+            grid.addWidget(_label(f"{axis} / {unit}", "caption", False), 0, col+1, Qt.AlignCenter)
+        self.pose = []
+        for row, mirror in enumerate(("M1", "M2", "M3", "M4", "M6"), 1):
+            grid.addWidget(_label(mirror, "caption", False), row, 0)
+            for col, axis in enumerate(("Tx", "Ty", "Tz", "Rx", "Ry", "Rz"), 1):
+                i = len(self.pose)
+                cell = Q.QLineEdit(str(self.base["mirror_pose"][i]))
+                cell.setAccessibleName(f"{mirror} {axis}")
+                cell.setObjectName(f"mirror_pose_{i}")
+                cell.setAlignment(Qt.AlignRight)
+                cell.setMinimumWidth(62)
+                grid.addWidget(cell, row, col)
+                self.pose.append(cell)
+        _row(page, _label("动态矩阵在当前位姿附近以中心差分求波前响应。已载入的物镜矩阵优先。"),
+             _button("位姿归零", self.zero_pose)).setStretch(0, 1)
+        page.addWidget(_label("参考处方为 4×、NA 0.33。中心场追迹满瞳，正缝侧最窄取 70% 瞳半径，"
+                             "随后按设定 NA 拟合。超出有效子瞳的高阶系数有不确定性。"))
+        page.addStretch()
+
+    def zero_pose(self):
+        for cell in self.pose:
+            cell.setText("0")
+
+    def _etc(self):
+        page = self._page("成像 ETC")
+        page.addWidget(self._check("image_etc_on", "以成像质量优化曝光轨迹补偿（ETC）"))
+        page.addWidget(_label("在正负半宽内采样离焦，建立焦面与线宽、边缘位置误差的关系，"
+                             "用于选择目标焦面。半宽决定搜索范围，采样越密，规划时成像计算越多。"))
+        _row(page, "离焦半宽 / nm", self._real("image_etc_span", "离焦半宽"), None,
+             "焦面采样数", self._int("image_etc_steps", 3, 41), None)
+        page.addWidget(_label("质量权重", "caption"))
+        _row(page, "线宽 CD", self._real("image_cd_weight", "CD 权重"), None,
+             "边缘 EPE", self._real("image_epe_weight", "EPE 权重"), None,
+             "离焦", self._real("image_focus_weight", "离焦权重"))
+        page.addWidget(_label("提高 CD 权重更重视目标线宽，提高 EPE 权重更重视边缘位置，"
+                             "提高离焦权重可限制焦面偏移。各项非负，启用时至少一项为正。", "info"))
+        page.addWidget(_label("保留原补偿自由度。方案 0 仍不补偿，无有效成像时回退到几何解。"))
+        page.addStretch()
+
+    def _load_switches(self):
+        for mode, btn in self.mode_buttons.items():
+            btn.setChecked(mode == self.base["precision_mode"])
+        for key, widget in self.controls.items():
+            if isinstance(widget, Q.QCheckBox):
+                widget.setChecked(self.base[key])
+            elif isinstance(widget, Q.QComboBox):
+                widget.setCurrentIndex(widget.findData(self.base[key]))
+
+    def _settings(self):
+        out = self.base.copy()
+        for key, widget in self.controls.items():
+            if isinstance(widget, Q.QCheckBox):
+                out[key] = widget.isChecked()
+            elif isinstance(widget, Q.QComboBox):
+                out[key] = widget.currentData()
+            elif isinstance(widget, Q.QSpinBox):
+                out[key] = widget.value()
+        return out
+
+    def apply_preset(self, mode):
+        # 数字、位姿和 JSON 编辑器保留草稿，切换时无需先填完所有输入。
+        self.base = precision.preset(self._settings(), mode)
+        self._load_switches()
+        self.refresh()
+
+    def refresh(self):
+        c = self._settings()
+        self.backend_note.setText(_BACKENDS[c["compute_backend"]])
+        # 摘要只需要知道数组是否存在，不在每次击键时解析整张瞳图。
+        for key in ("jones_map", "source_jones", "ml_layers"):
+            if key in self.changed:
+                doc = self.texts[key].document()
+                raw = "".join(doc.toPlainText().split()) if doc.characterCount() < 64 else "..."
+                if not raw:
+                    c.pop(key, None)
+                else:
+                    c[key] = [] if raw == "[]" else [1]
+            elif key != "ml_layers" and key in c:
+                c[key] = [1] if c[key] is not None and len(c[key]) else []
+        self.summary.setText(precision.describe(c))
+        measured = c["jones_on"] and c.get("jones_map")
+        states = c["jones_on"] and c.get("source_jones")
+        pupil = "实测 Jones 瞳" if measured else "六镜 TMM" if c["tmm_on"] else "单位偏振矩阵"
+        layers = "Si / Mo 周期膜" if c["ml_pairs"] else "裸基底"
+        if "ml_layers" in c:
+            layers = "自定义层表（周期对数不参与）" if len(c["ml_layers"]) else "裸基底"
+        self.optical_note.setText(f"偏振输入   {'逐源电场' if states else '全局选择'}     ·     "
+                                  f"投影瞳   {pupil}     ·     膜系   {layers}")
+        self.controls["ml_pairs"].setEnabled("ml_layers" not in c)
+        self.controls["tuned_coatings"].setEnabled(bool(c["tmm_on"] and not measured
+                and "ml_layers" not in c and c["ml_pairs"]))
+        h = c["rcwa_order"]
+        if self.required is None:
+            message = f"无法评估通光阶数，请检查照明。{self.order_error}"
+            short = "无法评估 RCWA 阶数，请检查照明。"
+        else:
+            count = (2*h + 1)**2
+            message = (f"当前窗口 {c.get('size', 256):g} nm   ·   通光至少需 h = {self.required}   ·   已选 h = {h}\n"
+                       f"{self.nsrc} 个正权源 × 每源 {count} 级 = {self.nsrc*count:,} 个源与级次组合")
+            if self.required > h:
+                remedy = "已超上限 7，请缩小窗口" if self.required > 7 else f"请将 h 提至 {self.required} 或缩小窗口"
+                short = f"RCWA 需 h ≥ {self.required}，当前 h = {h}，禁止计算。{remedy}。"
+                message += "\n" + short
+            else:
+                short = f"RCWA 已覆盖通光级次   ·   h = {h}   ·   每源 {count} 级"
+        self.budget.setText(message)
+        self.notice.setText(short)
+        self.notice.setVisible(c["em_on"])
+        style = "alert" if self.required is None or self.required > h else "info"
+        for label in (self.budget, self.notice):
+            if label.objectName() != style:
+                label.setObjectName(style)
+                label.style().unpolish(label)
+                label.style().polish(label)
+
+    def select_array(self, index):
+        key = self.kind.itemData(index)
+        self.stack.setCurrentIndex(index)
+        hint = _ARRAYS[key][1]
+        if key == "source_jones" and self.nsrc is not None:
+            hint = f"当前共 {self.nsrc} 个正权源。" + hint
+        self.array_help.setText(hint)
+        if key not in self.loaded:
+            self.loaded.add(key)
+            if self.base.get(key) is not None:
+                with QSignalBlocker(self.texts[key]):
+                    self.texts[key].setPlainText(_json(self.base[key]))
+
+    def template(self, key):
+        if key == "source_jones":
+            if self.nsrc is None:
+                raise ValueError(self.order_error)
+            return [[[1, 0], [0, 0]] for _ in range(self.nsrc)]
+        identity = [[[1, 0], [0, 0]], [[0, 0], [1, 0]]]
+        return {"jones_map": [[identity, identity], [identity, identity]],
+                "ml_layers": [[.999, .00182, 4.17], [.923, .00622, 2.78]],
+                "ml_substrate": [.999, .00182]}[key]
+
+    def fill_template(self):
+        key = self.kind.currentData()
+        try:
+            self.texts[key].selectAll()
+            self.texts[key].insertPlainText(_json(self.template(key)))
+        except ValueError as exc:
+            Q.QMessageBox.warning(self, "无法生成模板", str(exc))
+
+    def save_template(self):
+        key = self.kind.currentData()
+        path, _ = Q.QFileDialog.getSaveFileName(self, "保存本项模板", f"{key}.json", "JSON (*.json)")
+        if path:
+            try:
+                Path(path).write_text(_json({key: self.template(key)}) + "\n", encoding="utf-8")
+            except (ValueError, OSError) as exc:
+                Q.QMessageBox.warning(self, "无法保存模板", str(exc))
+
+    def import_file(self):
+        path, _ = Q.QFileDialog.getOpenFileName(self, "导入自定义数组", "", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            data = _parse(Path(path).read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                data = {self.kind.currentData(): data}
+            if not data or data.keys() - _ARRAYS.keys():
+                raise ValueError("请导入单项值，或仅含 jones_map、source_jones、ml_layers、ml_substrate 的对象。")
+            # 先检查整份文件。任一字段有误时，不覆盖此前的草稿。
+            for key, value in data.items():
+                self._validate_array(key, value)
+            encoded = {key: _json(value) for key, value in data.items()}
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+            Q.QMessageBox.warning(self, "无法导入数组", str(exc))
+            return
+        for key, text in encoded.items():
+            self.texts[key].setPlainText(text)
+        self.kind.setCurrentIndex(self.kind.findData(next(iter(data))))
+
+    @staticmethod
+    def _validate_array(key, value):
+        if key != "ml_substrate" and not isinstance(value, list):
+            raise ValueError(f"{key} 应为 JSON 数组。")
+        try:
+            precision.validate({key: value})
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"{_ARRAYS[key][0]} 数据无效。{_ARRAYS[key][1]}\n{exc}") from exc
+
+    def config(self):
+        out = self._settings()
+        for key, widget in self.controls.items():
+            if isinstance(widget, Q.QLineEdit):
+                try:
+                    title = widget.accessibleName()
+                    out[key] = _number(widget, title)
+                    positive = key in ("absorber_n", "image_etc_span")
+                    if out[key] < 0 or (positive and out[key] == 0):
+                        raise ValueError(title + ("须大于零。" if positive else "不能为负。"))
+                except ValueError:
+                    self.tabs.setCurrentIndex(2 if key.startswith("absorber") else 4)
+                    widget.setFocus()
+                    widget.selectAll()
+                    raise
+        if out["image_etc_on"] and not any(out[k] for k in
+                ("image_cd_weight", "image_epe_weight", "image_focus_weight")):
+            self.tabs.setCurrentIndex(4)
+            raise ValueError("启用成像 ETC 时，至少一项质量权重须大于零。")
+        try:
+            out["mirror_pose"] = [_number(cell, cell.accessibleName()) for cell in self.pose]
+        except ValueError:
+            self.tabs.setCurrentIndex(3)
+            raise
+        for key in _ARRAYS:
+            try:
+                if key in self.changed:
+                    raw = self.texts[key].toPlainText().strip()
+                    if raw:
+                        out[key] = _parse(raw)
+                        self._validate_array(key, out[key])
+                    else:
+                        out.pop(key, None)
+                if key == "source_jones" and out["jones_on"] and out.get(key) is not None:
+                    n = len(out[key])
+                    if n and self.nsrc is not None and n != self.nsrc:
+                        raise ValueError(f"逐源偏振有 {n} 项，当前照明有 {self.nsrc} 个正权源。请按正权源顺序逐项填写。")
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                self.tabs.setCurrentIndex(1)
+                self.kind.setCurrentIndex(self.kind.findData(key))
+                self.texts[key].setFocus()
+                raise ValueError(f"{key} · {exc}") from exc
+        precision.validate(out)
+        return out
+
+    def accept(self):
+        try:
+            self.result_config = self.config()
+        except (ValueError, TypeError, OverflowError) as exc:
+            Q.QMessageBox.warning(self, "无法应用高级模型设置", str(exc))
+            return
+        super().accept()
+
+
+def edit(parent, c):
+    """返回通过校验的完整配置副本，取消或关闭返回 None。"""
+    dialog = Editor(parent, c)
+    try:
+        return dialog.result_config if dialog.exec() == Q.QDialog.Accepted else None
+    finally:
+        dialog.deleteLater()

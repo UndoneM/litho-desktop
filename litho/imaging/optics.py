@@ -2,7 +2,7 @@
 
 采用网页的正指数掩模分析、负指数场合成，因而正的线性瞳相位使像向正轴移动。
 计算域周期延拓，孤立图形请预留暗边并检查扩大视野、加密像素和光源后的收敛。
-矢量模型只做横向基的最小旋转，忽略多层膜 Jones 响应及胶内驻波。
+矢量模型可选逐源偏振、Jones 瞳及周期吸收层 RCWA。未模拟胶内驻波。
 散射和带外响应是等效卷积，无法替代光谱、材料和设备标定。
 """
 from math import fsum
@@ -12,12 +12,13 @@ from scipy import fft
 from scipy.ndimage import minimum_filter1d, map_coordinates
 import litho.imaging.source as source
 import litho.imaging.zernike as zernike
+from litho.imaging import compute_backend
 
 _TAU = 2 * np.pi
 
 
 def _accumulate(total, term, correction):
-    """???? Kahan ?????????????term ??????"""
+    """可选 Kahan 补偿求和，term 为本次可复用临时数组。"""
     if correction is None:
         total += term
         return total
@@ -87,6 +88,8 @@ class Optics:
     """
     def __init__(self, c, mask, cancel=None, *, collect_power=False):
         self.cancel = cancel
+        self._backend = {"compute_backend": c.get("compute_backend", "cpu")}
+        self.electromagnetic = None
         self._check()
         n = self.n = int(c.get("n", 256))
         if n < 2 or n != c.get("n", 256):
@@ -107,12 +110,13 @@ class Optics:
         h = int(np.floor(2*self.F + 1e-10))
         self.m = fft.next_fast_len(2*h+1)
         self.freq = np.arange(-h, h+1)
-        if c.get("mask3d_on", True):
+        # RCWA 已解吸收层几何，再做阴影卷积会重复计算。
+        if not c.get("em_on") and c.get("mask3d_on", True):
             self._check()
             a = _shadow(a, c, size/n)
         # 样点振幅的傅里叶级数。输入、输出共用同一个首像素中心，原点相位抵消。
         self._check()
-        spectrum = fft.ifft2(a)
+        spectrum = compute_backend.fft2(a, self._backend, inverse=True)
         self._check()
         self.spec = spectrum[np.ix_(self.freq, self.freq)]
         if collect_power:
@@ -134,7 +138,13 @@ class Optics:
                 self.pupil = p
         self.beams = np.array(source.samples(c), dtype=float, copy=True)
         x, y, w = self.beams.T
-        self.clear = fsum(w * self._amp(x, y)**2)
+        self.clear_by_source = self._amp(x, y)**2
+        if (c.get("em_on") or c.get("jones_on") or c.get("tmm_on") or
+                ("jones_on" not in c and ("jones_map" in c or "source_jones" in c))):
+            from .em_response import Electromagnetic
+            self.electromagnetic = Electromagnetic(c, a, self.beams, cancel)
+            self.clear_by_source *= self.electromagnetic.clear_power()
+        self.clear = fsum(w * self.clear_by_source)
         if not np.isfinite(self.clear) or self.clear <= 0:
             raise ValueError("全亮场无有效透射，无法归一化")
         groups = {}
@@ -142,7 +152,11 @@ class Optics:
                           ("drift_x", "drift_y", "scan_tilt")])
         for pos, weight, coeff in zernike.fields(c):
             if weight:
-                # ?????????????????????????????????
+                if c.get("trace_on") and not c.get("_trace_applied"):
+                    from .mirror_trace import wave_delta
+                    xmm = (c.get("slit_column", 7)-7)*2. if c.get("slit_map_on") else 0.
+                    coeff = np.asarray(coeff) + wave_delta(c, xmm, pos)
+                # 除活塞外其余系数相同且漂移相同的视场可合并。
                 key = ((0., *coeff[1:]), *tuple(pos*drift))
                 groups.setdefault(key, []).append(weight)
         self.fields = {key: fsum(weights) for key, weights in groups.items()}
@@ -191,8 +205,13 @@ class Optics:
         t = (self.na*rho)**2
         z = np.sqrt(1-t)
         slope = -self.k*t/(1+z)
-        vec = _vectors(self.na*x, self.na*y, z, self.pol)
-        amp = self.spec[row, col] * self._amp(x, y) / np.sqrt(self.clear)
+        if self.electromagnetic is None:
+            vec = _vectors(self.na*x, self.na*y, z, self.pol)
+        else:
+            vec = self.electromagnetic.vectors(index, self.na*x, self.na*y, z, i, j)
+        # RCWA 已包含复衍射振幅，不重复乘薄掩模频谱。
+        amplitude = 1. if self.electromagnetic and self.electromagnetic.em else self.spec[row, col]
+        amp = amplitude * self._amp(x, y) / np.sqrt(self.clear)
         path = (j % self.m, i % self.m, i, j, rho, theta, slope, vec, amp)
         cost = sum(a.nbytes for a in path) + 1500
         if cost <= self._remaining:
@@ -237,7 +256,7 @@ class Optics:
                 g[:, row, col] = part*field
                 if poll:
                     self._check()
-                e = fft.fft2(g)
+                e = compute_backend.fft2(g, self._backend)
                 if poll:
                     self._check()
                 term = weight*np.sum(e.real**2 + e.imag**2, axis=0)
@@ -249,14 +268,14 @@ class Optics:
         self._check()
         small = np.ix_(self.freq % self.m, self.freq % self.m)
         full = np.zeros((self.n, self.n), complex)
-        spectrum = fft.ifft2(power)
+        spectrum = compute_backend.fft2(power, self._backend, inverse=True)
         self._check()
         band = spectrum[small]
         del spectrum
         full[np.ix_(self.freq, self.freq)] = band*self.transfer
         del band
         self._check()
-        out = fft.fft2(full, overwrite_x=True).real
+        out = compute_backend.fft2(full, self._backend).real
         self._check()
         if not np.isfinite(out).all():
             raise FloatingPointError("成像结果非有限，请检查参数和全亮场透射率")

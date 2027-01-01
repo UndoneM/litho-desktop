@@ -1,6 +1,7 @@
 """Shared settings schema; descriptions carry engineering units."""
 import litho.imaging.source as source
 from copy import deepcopy
+from litho.core import precision
 
 MAX_SIZE_NM = 32768
 GRID_SIZES = (128, 256, 512, 1024, 2048, 4096)
@@ -46,7 +47,7 @@ groups=[
 ]
 def defaults():
     d={row[0]:row[2] for name,rows in groups for row in rows}
-    return dict(d,smo_expand=True,coeff=[0.]*64,field_coeff=[],weights=[],layout=[],source_points=[])
+    return dict(d,**precision.defaults(),smo_expand=True,coeff=[0.]*64,field_coeff=[],weights=[],layout=[],source_points=[])
 def snapshot(c):
     """Detach editable inputs, copying dense numeric rows in native code."""
     memo = {}
@@ -88,5 +89,6 @@ def validate(c):
     if out.get('slit_map_on') or rows is not None and not (isinstance(rows,list) and not rows):
         from litho.imaging.slit_profile import validate_map
         out['slit_map']=validate_map(rows,out['scan_count']).tolist()
+    precision.validate(out)
     return out
 

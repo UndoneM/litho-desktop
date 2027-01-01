@@ -12,7 +12,7 @@ if ($definition -notmatch '(?m)^#define Version "(\d+\.\d+)"') { throw 'Cannot d
 $version = $Matches[1]
 $product = '计算光刻工具'
 if ($Stage -eq 'App') {
-    $root = Join-Path $repo ("dist-v{0}\{1}" -f $version.Replace('.', ''), $product)
+    $root = Join-Path $repo ("dist-v{0}\{1}" -f $version.Replace('.', '').PadRight(3, '0'), $product)
     $names = @("$product.exe", '_internal\gds_preview.exe')
 } else {
     $root = Join-Path (Split-Path -Parent $repo) "$product-$version"

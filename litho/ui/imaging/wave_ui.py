@@ -3,6 +3,7 @@ from copy import deepcopy
 import numpy as np
 from PySide6 import QtWidgets as Q
 from PySide6.QtCore import Qt, QSignalBlocker
+from PySide6.QtGui import QFont, QFontDatabase
 from PySide6.QtWidgets import QLabel
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
@@ -27,6 +28,11 @@ def put(table,i,j,value):
 class Editor(Q.QDialog):
     def __init__(self,parent,c):
         super().__init__(parent)
+        if Q.QApplication.platformName() == "offscreen":
+            if "Microsoft YaHei UI" not in QFontDatabase.families():
+                QFontDatabase.addApplicationFont("C:/Windows/Fonts/msyh.ttc")
+            if "Microsoft YaHei UI" in QFontDatabase.families():
+                self.setFont(QFont("Microsoft YaHei UI", 9))
         self.base = deepcopy(c)
         self.setWindowTitle("计算光刻工具 · 波像差与视场")
         self.resize(1140,790)
@@ -156,7 +162,11 @@ class Editor(Q.QDialog):
         self.arc_stats.setWordWrap(True)
         arc.addWidget(self.arc_stats)
         self.note(arc,"六镜光束足迹采用简化模型，每面反射镜的调节范围为 ±1 nm，仅影响 Z2 和 Z4。各列等权，列内按各自的光强分布积分。未导入弧场增量时，各列共用同一组视场数据。调节结果仅供预览，点击“写入所选列”后替换对应的逐场增量。")
-        self.note(root,"总系数（nm）= 公共 + 场增量。满圆瞳基函数的 RMS 为 1。关闭扫描取中心插值，更改场数时重新插值。编辑后点刷新。波前与弧场显示设计值，像差开关仅影响曝光与积分预览。")
+        self.trace_on = bool(c.get("trace_on")) and not c.get("_trace_applied")
+        if self.trace_on:
+            self.trace_page()
+        self.note(root,"设计系数（nm）= 公共 + 场增量。满圆瞳基函数的 RMS 为 1。关闭扫描取中心插值，更改场数时重新插值。编辑后点刷新。波前与弧场显示设计值，像差开关影响曝光与积分预览。"
+                  + ("光路追迹增量单列在「参考处方」页，未计入设计 PSF 或 XYZ 反算。" if self.trace_on else ""))
         self.note(root,"点扩散函数（PSF）采用标量均匀瞳模型，忽略光源扩展、偏振和切趾（Apodization）。几何落点为近轴估计。大斜率或大离焦可导致 FFT 混叠，结果不代表设备规格。")
         buttons = Q.QDialogButtonBox()
         buttons.addButton("确定",Q.QDialogButtonBox.AcceptRole)
@@ -170,6 +180,9 @@ class Editor(Q.QDialog):
             self.profile.currentIndexChanged.connect(self.sync_profile)
             self.slit.edited.connect(self.show_weights)
         self.scan.toggled.connect(self.sync_profile)
+        if self.trace_on:
+            self.scan.toggled.connect(self.auto_preview)
+            self.on.toggled.connect(self.auto_preview)
         self.count.valueChanged.connect(self.resize_fields)
         self.pick.currentIndexChanged.connect(self.auto_preview)
         self.tabs.currentChanged.connect(self.auto_preview)
@@ -234,7 +247,7 @@ class Editor(Q.QDialog):
         # 输入过程中由光强编辑区就地提示，切换场或页签时不要弹出模态错误框。
         self.pick.setToolTip(self.pick.currentData(Qt.ToolTipRole))
         tab = self.tabs.currentIndex()
-        if tab!=1 and (tab==2 or self.scan.isChecked()) and self.slit.profile=="custom" and self.slit.error:
+        if tab in (0,2) and (tab==2 or self.scan.isChecked()) and self.slit.profile=="custom" and self.slit.error:
             return
         self.run(self.preview)
 
@@ -354,8 +367,77 @@ class Editor(Q.QDialog):
             self.table.setCurrentCell(i+1,self.pick.currentIndex()+1)
             self.table.setFocus()
 
+    def trace_page(self):
+        page = self.page("参考处方 · 光路增量")
+        self.note(page, "CN114217512B 六镜参考处方 · 固定 4×、NA 0.33。中心场追迹满瞳，受限场点"
+                  "按实际瞳坐标拟合，外环高阶有不确定性。以零位为基准，使用固定参考球，结果仅供模型比较，未经实机标定。")
+        self.trace_pick = Q.QComboBox()
+        self.trace_pick.setModel(self.pick.model())
+        self.trace_pick.setCurrentIndex(self.pick.currentIndex())
+        self.trace_pick.setToolTip("采用所选场的归一化缝内坐标 H，参考处方的 H = ±1 对应中心线两侧 ±1 mm。")
+        page.addWidget(self.trace_pick)
+        self.trace_plot = FigureCanvasQTAgg(Figure(figsize=(4, 3), layout="constrained"))
+        page.addWidget(self.trace_plot, 2)
+        self.trace_stats = QLabel()
+        self.trace_stats.setWordWrap(True)
+        page.addWidget(self.trace_stats)
+        self.trace_table = Q.QTableWidget(0, 3)
+        self.trace_table.setHorizontalHeaderLabels(["输入 / nm", "追迹 Δ / nm", "合计 / nm"])
+        self.trace_table.horizontalHeader().setSectionResizeMode(Q.QHeaderView.Stretch)
+        self.trace_table.setEditTriggers(Q.QAbstractItemView.NoEditTriggers)
+        page.addWidget(self.trace_table, 1)
+        self.note(page, "输入受像差开关控制，追迹增量独立生效。合计仅用于核对该场的曝光波前，"
+                  "不含扫描补偿或预览离焦。此页只读，保存时不会将追迹量写入设计系数。")
+        self.trace_pick.activated.connect(self.pick.setCurrentIndex)
+
+    def draw_trace(self):
+        from litho.imaging.mirror_trace import wave_delta
+
+        self.trace_table.setRowCount(0)
+        self.trace_stats.clear()
+        fig = self.trace_plot.figure
+        fig.clear()
+        self.trace_plot.draw_idle()
+        index = self.pick.currentIndex()
+        self.trace_pick.setEnabled(self.scan.isChecked())
+        x = 2.*(self.map_column-7) if self.map_on else 0.
+        # 逐场波前与积分权重无关，允许在自定义权重尚未填完时检查。
+        n = self.count.value()
+        h = (2*index+1-n)/n if self.scan.isChecked() else 0.
+        self.trace_pick.setPlaceholderText("关闭扫描 · 中心插值")
+        self.trace_pick.setCurrentIndex(index if self.scan.isChecked() else -1)
+        base = np.zeros(64)
+        if self.on.isChecked():
+            rows = self.coefficients()
+            field = rows[index+1] if self.scan.isChecked() else z.resample(rows[1:],1)[0]
+            base = np.add(rows[0],field)
+        try:
+            delta = wave_delta(self.base, x_mm=x, slit=h)
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError) as exc:
+            self.trace_stats.setText(f"追迹失败 · {exc}")
+            return
+        total = base + delta
+        self.trace_stats.setText(f"X = {x:g} mm · H = {h:+.5g} · 去活塞 RMS   "
+                                 f"增量 {np.linalg.norm(delta[1:]):.5g} nm   合计 {np.linalg.norm(total[1:]):.5g} nm")
+        self.trace_table.setRowCount(64)
+        self.trace_table.setVerticalHeaderLabels([f"Z{i+1}" for i in range(64)])
+        for i, values in enumerate(zip(base, delta, total)):
+            for j, value in enumerate(values):
+                self.trace_table.setItem(i,j,Q.QTableWidgetItem(f"{value:.7g}"))
+        v,u = np.mgrid[-1:1:121j,-1:1:121j]
+        r = np.hypot(u,v)
+        opd = np.where(r<=1, z.wave(r,np.arctan2(v,u),delta)-delta[0], np.nan)
+        limit = max(1e-12, np.nanmax(abs(opd)))
+        ax = fig.subplots()
+        image = ax.imshow(opd, origin="lower", extent=(-1,1,-1,1), cmap="RdBu_r",
+                          vmin=-limit, vmax=limit)
+        fig.colorbar(image, ax=ax, label="ΔOPD / nm")
+        self.trace_plot.draw_idle()
+
     def preview(self):
         tab = self.tabs.currentIndex()
+        if tab==3:
+            return self.draw_trace()
         if tab==2:
             return self.draw_arc()
         y,x = np.mgrid[-1:1:121j,-1:1:121j]

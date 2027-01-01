@@ -16,6 +16,7 @@ import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.source as source
 import litho.imaging.zernike as zernike
+from litho.optimization.illumination_solve import has_states
 
 
 def _counts(c):
@@ -51,7 +52,7 @@ def _refinements(c, counts):
     yield "网格加密", {"n": n * 2}, ""
     # 对称求积会取整，尤其少量多极光源翻倍后可能仍是原点集。
     change = {}
-    if c.get("source") not in ("custom", "point"):
+    if not has_states(c) and c.get("source") not in ("custom", "point"):
         count = int(c.get("source_count", 21))
         while count < 65536:
             count = min(65536, count * 2)
@@ -61,7 +62,8 @@ def _refinements(c, counts):
                 break
             if count >= 512:
                 break
-    yield "照明加密", change, "" if change else "离散光源固定，无法增加采样点"
+    reason = "逐源偏振 source_jones 固定，无法增加采样点" if has_states(c) else "离散光源固定，无法增加采样点"
+    yield "照明加密", change, "" if change else reason
     if not c.get("scan_on", True):
         yield "扫描加密", {}, "扫描已关闭"
     else:

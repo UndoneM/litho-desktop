@@ -11,6 +11,48 @@ import litho.imaging.source as source
 import litho.imaging.resist as resist
 
 
+def has_states(c):
+    states = c.get("source_jones")
+    return c.get("jones_on", True) and states is not None and len(states) > 0
+
+
+def has_map(c):
+    table = c.get("jones_map")
+    return c.get("jones_on", True) and table is not None and len(table) > 0
+
+
+def vector_clear(c):
+    return c.get("em_on") or c.get("tmm_on") or c.get("jones_on") or has_states(c) or has_map(c)
+
+
+def relative_clear(c, engine, xy):
+    """各方向的绝对清场功率除以同一个加权清场，不能逐源归一。"""
+    power = getattr(engine, "clear_by_source", None)
+    if not isinstance(power, np.ndarray):
+        # 兼容仅有标量瞳振幅的旧内核。扩展物理模型不允许退回此近似。
+        if vector_clear(c):
+            raise ValueError("当前 Optics 缺少逐源清场 clear_by_source，无法复核 Jones/TMM/RCWA")
+        power = engine._amp(*xy.T)**2
+    if (power.shape != (len(xy),) or not np.isfinite(power).all() or np.any(power < 0)
+            or not np.isfinite(engine.clear) or engine.clear <= 0):
+        raise ValueError("逐源清场功率无效或与光源方向不匹配")
+    return power / engine.clear
+
+
+def covered(c, beams, *, fixed=False):
+    """仅对搜索池筛选方向，固定光源必须整体覆盖。"""
+    from litho.core.precision import required_orders
+    order = c.get("rcwa_order", 3)
+    needed = required_orders(c, beams)
+    keep = needed <= order
+    if (fixed and not keep.all()) or not keep.any():
+        limit = int(needed.max() if fixed else needed.min())
+        what = "固定光源" if fixed else "搜索池所有方向"
+        advice = "请缩小视场或降低 NA" if limit > 7 else "请提高阶数或缩小视场"
+        raise ValueError(f"RCWA ±{order} 未覆盖{what}入瞳级次，至少需要 h={limit}（上限 7），{advice}")
+    return keep
+
+
 def basis(mode):
     if mode == "grid":
         y,x = np.mgrid[-9:10,-9:10]
@@ -87,7 +129,7 @@ def _objective(w,A,transmission,target,penalty,levels):
     # Optics normalizes the intensity by full-clear throughput. Its derivative
     # must also be taken when apodization or a measured pupil map is active.
     denom=float(w@transmission)
-    if denom<=1e-14:return np.inf,None
+    if denom<=0:return np.inf,None
     image=np.einsum("i,ij->j",w,A)/denom
     grad=np.zeros_like(image)
     loss=0.
@@ -107,8 +149,9 @@ def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
     px=c.get("size",256)/len(mask)
     ii,importance=_training_pixels(goal,roi,px)
     check()
+    log(f"计算逐源响应与统一清场 · {len(xy)} 个方向 × {len(focuses)} 个焦面")
     engine=make(mask,rows(xy,np.ones(len(xy))))
-    transmit=engine._amp(*xy.T)**2/engine.clear
+    transmit=relative_clear(c,engine,xy)
     valid=transmit>0
     w=weights_on(xy,points)
     if not np.any(w[valid]):raise ValueError("起始照明方向没有有效透射")
@@ -117,7 +160,7 @@ def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
     A=np.empty((len(xy),len(focuses)*len(ii)))
     threshold=c.get("threshold",12)
     # Each direction includes full-resolution synthesis and development.
-    interval=1 if len(mask)>=2048 else 4 if len(mask)>=1024 else 32
+    interval=1 if c.get("em_on") or len(mask)>=2048 else 4 if len(mask)>=1024 else 32
     for j,z in enumerate(focuses):
         col=slice(j*len(ii),(j+1)*len(ii))
         for k in range(len(xy)):
@@ -145,7 +188,7 @@ def proposals(c,xy,points,mask,goal,roi,make,focuses,doses,check,log):
             slope=float((trial-w)@g)
             if slope>=-1e-15:break
             next_value,ng=_objective(trial,A,transmit,target,importance,levels)
-            if next_value<=value+.1*slope:
+            if ng is not None and next_value<=value+.1*slope:
                 w,g,value=trial,ng,next_value
                 rate*=1.6
                 break

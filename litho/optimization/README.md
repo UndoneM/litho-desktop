@@ -14,6 +14,14 @@
 
 优化器对候选方案重新[成像](../imaging/optics.py)和[显影](../imaging/resist.py)。只有平均损失下降，且目标区和全图的错印面积在标称和最坏工况下都没有增加，才会采纳。默认只评估标称焦面和剂量，设置离焦半幅 `opt_df`（nm）和相对剂量半幅 `opt_de` 后，最多评估九个工况。搜索结果不保证全局最优或可制造。
 
+## V2.0 高精度搜索
+
+优化器沿用顶层物理开关。每个方向按自身入射角、材料与偏振求响应，SMO 用 `Optics.clear_by_source` 和当前权重的加权清场统一定标。启用 `source_jones` 时，按 `source.samples(c)` 的正权点顺序提供偏振，零权点不占行。请显式设置 `jones_on=True`，复算时保留原表。可关闭 SMO 或用 `smo_mode="locked"` 仅调权。OPC、SRAF 不改变方向。关闭 Jones 会保留表数据，重新启用前须核对方向。
+
+`em_on=True` 要求二值掩模，`rcwa_order` 取整数 1 至 7，且必须覆盖每个方向的通光级次。固定光源覆盖不足会报错。自由搜索只在覆盖的方向上起步与调权，`preset` 将能量映射至最近可用方向，旧模式跳过越界扩展组。覆盖不足时请缩小周期单元，单纯加密像素无效。覆盖检查不能替代阶数收敛检查。
+
+小窗口可从 `precision.benchmark()` 起步，少量固定源、单轮、`opt_verify_top_k=3`。默认值 0 表示全量复核。仅当启用 RCWA 且某个 OPC 或 SRAF 阶段的候选多于正整数 K 时预筛。预筛用关闭 RCWA 后候选与当前掩模的标称强度差，叠加到当前完整 RCWA 图像上，负值截为零。按该估计像的显影损失排序，再对前 K 个按原配置复核所有指定工况。SMO 全程使用原配置。`history` 中 `screened` 是预筛数，`tested` 是完整模型复核数。预筛可能漏选更好的方案，重要结果建议用 0 对照。见[物理复算测试](../../tests/optimization/test_precision_opt.py)。
+
 ## 优化后怎样复核
 
 - `history` 记录每一步是否采纳及误差。返回的 `mask` 已合并主图和辅助层，`sraf` 单独标出辅助区。主程序把 `source` 设为 `custom`，配上返回的 `source_points`，再调用 [process.run()](../imaging/process.py#L428)，传入 `target_mask=goal` 和 `assist_mask=sraf`。

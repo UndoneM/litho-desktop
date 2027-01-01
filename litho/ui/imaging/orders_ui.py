@@ -1,4 +1,6 @@
-"""衍射级次与实际曝光掩模的二维频谱。"""
+"""理想光栅、版图标量频谱与逐源电磁衍射。"""
+from copy import deepcopy
+
 import numpy as np
 from PySide6 import QtWidgets as Q
 from PySide6.QtCore import Qt, QRectF, QPointF, QSignalBlocker, Signal
@@ -6,16 +8,24 @@ from PySide6.QtGui import QFontDatabase, QColor, QImage, QPainter, QPen
 
 import litho.imaging.optics as optics
 import litho.imaging.order_axes as order_axes
-from litho.ui.imaging.order_modes_ui import GridPanel, StrictPanel
+from litho.ui.imaging.order_modes_ui import GridPanel, RcwaPanel, StrictPanel
 import litho.imaging.source as source
 from litho.ui.imaging.all_orders_ui import AllOrders, ORDER_COLORS, ORDER_NAMES, band_fields, field
 
 
 class Spectrum:
-    """数组 [fy, fx]，正指数分析。出瞳功率与 Optics 的平均像强同标度。"""
+    """标量 FFT 诊断，数组 [fy, fx]，正指数分析。保留未施加阴影的 RCWA 输入。"""
 
     def __init__(self, c, mask, progress=None, cancel=None):
-        op = self.op = optics.Optics(c, mask, cancel=cancel, collect_power=True)
+        # 频带统计要求所有源共用一个掩模谱。独立求解时才能引入逐源 Jones 矩阵。
+        diagnostic = dict(c, polarization="scalar", em_on=False, jones_on=False,
+                          tmm_on=False, trace_on=False, source_jones=[], jones_map=[])
+        self.shadow_note = "已启用几何阴影" if diagnostic.get("mask3d_on", True) else "未启用几何阴影"
+        op = self.op = optics.Optics(diagnostic, mask, cancel=cancel, collect_power=True)
+        self.rcwa_input = None
+        if c.get("em_on", False):
+            self.rcwa_input = deepcopy(c), np.array(mask, copy=True)
+            op._check()
         self.power = op.full_power
         del op.full_power
         self.total = self.power.sum()
@@ -357,8 +367,10 @@ class OrdersDialog(Q.QDialog):
         root.addLayout(modes)
         self.reader_buttons = []
         self.reader_group = Q.QButtonGroup(self)
-        for idx, text in enumerate(("严格衍射级次   ·   一维理想线栅", "频带积分   ·   实际版图",
-                                    "二维衍射级次   ·   实际版图")):
+        labels = ["一维理想线栅 · 解析", "频带积分 · 标量 FFT", "二维分格 · 标量 FFT"]
+        if d.rcwa_input is not None:
+            labels.append("RCWA · 逐源偏振")
+        for idx, text in enumerate(labels):
             btn = Q.QPushButton(text)
             btn.setCheckable(True)
             btn.setMinimumHeight(35)
@@ -373,6 +385,10 @@ class OrdersDialog(Q.QDialog):
         self.grid = GridPanel(d, c, self)
         for page in (self.strict,self.tabs,self.grid):
             self.reader.addWidget(page)
+        self.rcwa = None
+        if d.rcwa_input is not None:
+            self.rcwa = RcwaPanel(d, self)
+            self.reader.addWidget(self.rcwa)
         self.reader.setCurrentWidget(self.strict)
         self.reader_buttons[0].setChecked(True)
         self.reader_group.idClicked.connect(self.set_reader)
@@ -411,7 +427,7 @@ class OrdersDialog(Q.QDialog):
         self.pupil, self.map = Plot(d, True), Plot(d, False)
         pupil_row = Q.QHBoxLayout()
         left.addLayout(pupil_row)
-        pupil_row.addWidget(_label("归一化物镜瞳（Pupil）", "heading"))
+        pupil_row.addWidget(_label("物镜瞳 · 几何中心", "heading"))
         pupil_row.addStretch()
         self.show_outside = Q.QCheckBox("显示瞳外级次")
         self.show_outside.setChecked(self.pupil.show_outside)
@@ -423,10 +439,10 @@ class OrdersDialog(Q.QDialog):
         self.order_info.setWordWrap(True)
         self.order_info.setToolTip("级间距（Order Spacing）为 λ / (NA × 参考节距)，源点半径为照明点到光轴的距离。")
         left.addWidget(self.order_info)
-        left.addWidget(_label("拖动零级调整入射方向。实心为瞳内，空心为截止。"))
+        left.addWidget(_label("拖动零级调整方向。实心在瞳内，振幅可能为零。空心为截止。"))
         row = Q.QHBoxLayout()
         right.addLayout(row)
-        row.addWidget(_label("二维功率谱   (1/nm)", "heading"))
+        row.addWidget(_label("标量 FFT   (1/nm)", "heading"))
         row.addStretch()
         self.mode = Q.QComboBox()
         self.mode.addItems(["入瞳前 · 2 倍截止范围", "入瞳前 · 完整 FFT", "出瞳后 · 当前点", "出瞳后 · 全源加权"])
@@ -440,7 +456,7 @@ class OrdersDialog(Q.QDialog):
         bottom = _card(root)
         self.summary = _label("", "metric")
         self.summary.setWordWrap(True)
-        self.summary.setToolTip("清场透射（Clear-field Transmission）是全源照明下空白透光掩模的透射功率。")
+        self.summary.setToolTip("标量清场透射为全源加权的空白透光掩模出瞳功率，只计切趾与瞳振幅。")
         bottom.addWidget(self.summary)
         self.table = t = Q.QTableWidget(4, 7)
         t.setHorizontalHeaderLabels(["参考级次 m", *NAMES])
@@ -452,7 +468,7 @@ class OrdersDialog(Q.QDialog):
         t.setEditTriggers(Q.QAbstractItemView.NoEditTriggers)
         t.setSelectionMode(Q.QAbstractItemView.NoSelection)
         t.setAlternatingRowColors(True)
-        for r, name in enumerate(["中心 ρ / 通光", "入瞳前", "当前点出瞳", "全源加权出瞳"]):
+        for r, name in enumerate(["几何中心 ρ", "入瞳前", "当前点出瞳", "全源加权出瞳"]):
             for k in range(7):
                 item = Q.QTableWidgetItem(name if not k else "")
                 item.setTextAlignment(Qt.AlignCenter)
@@ -461,9 +477,9 @@ class OrdersDialog(Q.QDialog):
         self.detail = _label()
         self.detail.setWordWrap(True)
         bottom.addWidget(self.detail)
-        note = _label("直流（DC）只取 (0,0)，零级带还包含邻频。出瞳功率按全源清场归一。")
+        note = _label(f"版图标量 FFT · {d.shadow_note}，不含 RCWA 或投影 Jones/TMM。零级带含直流与邻频，出瞳按标量全源清场归一。")
         note.setToolTip("零级带取 |p f·n| < ½，p 为参考节距，n 为线条法向。第 m 级的中心频率为 m / p。\n"
-                        "入瞳前为有效掩模 |FFT|²，出瞳功率计入切趾（Apodization）和瞳振幅。")
+                        "入瞳前为版图 |FFT|²（按设置应用几何阴影），出瞳计入切趾和瞳振幅。")
         note.setWordWrap(True)
         bottom.addWidget(note)
         self.beam.currentIndexChanged.connect(self.choose)
@@ -484,7 +500,7 @@ class OrdersDialog(Q.QDialog):
     def set_reader(self, index):
         if index == self.reader.currentIndex():
             return
-        if index not in (0,1,2):
+        if not 0 <= index < self.reader.count():
             raise ValueError("未知衍射分析模式")
         current = self.all_orders if self.tabs.currentIndex() == 1 else self
         if not self._grid_init and index == 2:
@@ -495,6 +511,8 @@ class OrdersDialog(Q.QDialog):
         self.reader.setCurrentIndex(index)
         self.strict.activate(index == 0)
         self.grid.activate(index == 2)
+        if self.rcwa is not None:
+            self.rcwa.activate(index == 3)
         if index == 1 and self.tabs.currentWidget() is self.all_orders:
             self.all_orders.activate()
 
@@ -513,6 +531,8 @@ class OrdersDialog(Q.QDialog):
             self.refresh()
 
     def done(self,code):
+        if self.rcwa is not None:
+            self.rcwa.shutdown()
         self.grid.shutdown()
         self.strict.shutdown()
         self.all_orders.shutdown()

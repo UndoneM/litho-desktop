@@ -1,9 +1,9 @@
-﻿# 在 Windows PowerShell 中运行 .\build.ps1。重复构建会替换 dist-v196 下的同名应用目录。
+﻿# 在 Windows PowerShell 中运行 .\build.ps1。重复构建会替换 dist-v200 下的同名应用目录。
 [CmdletBinding()]
 param([string]$Python = 'python')
 
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $PSScriptRoot 'tmp\build-v196'
+$work = Join-Path $PSScriptRoot 'tmp\v200\build'
 $tools = Join-Path $PSScriptRoot '.builddeps'
 $deps = Join-Path $PSScriptRoot '.deps'
 $settings = @{
@@ -46,7 +46,7 @@ try {
 
     & $Python -B .\package_release.py --check
     if ($LASTEXITCODE -ne 0) { throw '发布输入检查失败。' }
-    & "$PSScriptRoot\scripts\build-preview.ps1"
+    & "$PSScriptRoot\scripts\build-preview.ps1" -ReleaseBuild
     # 仅在收集动态库时隔离 PATH，避免其他应用的同名 DLL 混入安装包。
     $pythonExe = (Get-Command -Name $Python -CommandType Application | Select-Object -First 1).Source
     $pythonDir = Split-Path -Parent $pythonExe
@@ -55,10 +55,10 @@ try {
     try {
         $env:Path = "$pythonDir;$baseDir;$baseDir\Library\bin;$deps\PySide6;$deps\shiboken6;$env:SystemRoot\System32;$env:SystemRoot;$PSHOME"
         & $pythonExe -m PyInstaller --clean --noconfirm --workpath "$work\work" `
-            --distpath "$PSScriptRoot\dist-v196" LithoDesktop.spec
+            --distpath "$PSScriptRoot\dist-v200" LithoDesktop.spec
     }
     finally { $env:Path = $originalPath }
-    $exe = Join-Path $PSScriptRoot 'dist-v196\计算光刻工具\计算光刻工具.exe'
+    $exe = Join-Path $PSScriptRoot 'dist-v200\计算光刻工具\计算光刻工具.exe'
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
         throw '构建失败，请查看上方 PyInstaller 日志。'
     }

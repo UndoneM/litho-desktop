@@ -13,12 +13,30 @@ from PySide6.QtGui import QColor, QPainter, QPen, QLinearGradient, QImage
 import litho.scanning.scan as scan
 
 from litho.core.config import snapshot
+from litho.ui.scanning.scan_ui import (
+    _backend_text, _etc_summary, _matrix_origin, _matches_plan, _precision_report, _precision_text,
+)
 
 
 def _exposure_inputs(c, p, step):
     """比较地图用到的输入。p 由 scan.options 补齐，步长以当前控件为准。"""
+    # 顶层 slit_column 和 slit_map 只选局部成像的光强。全片按物理 X 取 scan12c 的各列。
     keys = set("pattern size n mask_reference dose focus target wavelength na mag polarization "
-               "source scan_tilt drift_x drift_y threshold".split())
+               "source scan_tilt drift_x drift_y threshold "
+               "precision_mode compute_backend em_on trace_on dynamic_jacobian "
+               "jones_on tmm_on image_etc_on".split())
+    if c.get("trace_on") or c.get("dynamic_jacobian"):
+        keys.add("mirror_pose")
+    if c.get("em_on"):
+        keys.update("rcwa_order absorber_n absorber_k mask_height angle mask_axis".split())
+    if c.get("jones_on", True):
+        keys.update(("jones_map", "source_jones"))
+    if c.get("tmm_on") or c.get("em_on"):
+        keys.update(("ml_layers", "ml_substrate"))
+        if c.get("ml_layers") is None:
+            keys.update(("ml_pairs", "tuned_coatings"))
+    if c.get("image_etc_on"):
+        keys.update("cd image_etc_span image_etc_steps image_cd_weight image_epe_weight image_focus_weight".split())
     if c.get("pattern") == "custom":
         keys.add("layout")
     if c.get("pattern") != "custom" or c.get("mask_reference"):
@@ -182,13 +200,16 @@ def calculate(config, progress, cancel, planned=None):
     if cancel():
         raise InterruptedError
     result = wafer_imaging.run(config, plan, lambda v, m: progress(.12+.88*v, m), cancel)
-    return Results(plan, result)
+    data = Results(plan, result)
+    data.backend = _backend_text(config)
+    return data
 
 
 class Results:
     def __init__(self, plan, result):
         self.scheme_code = plan.get("settings", {}).get("scheme", "")
         self.scheme = scan.SCHEMES.get(self.scheme_code, "")
+        self.backend = ""
         self.plan = plan
         self.fields = plan["fields"]
         self.inside = np.asarray(plan["valid"], bool)
@@ -450,6 +471,8 @@ class Editor(Q.QDialog):
         header.addWidget(title)
         self.summary = Q.QLabel()
         header.addWidget(self.summary, 1)
+        self.precision = Q.QLabel()
+        header.addWidget(self.precision)
         self.run_btn = Q.QPushButton("运行曝光")
         self.run_btn.setObjectName("run")
         self.cancel_btn = Q.QPushButton("停止计算")
@@ -644,18 +667,25 @@ class Editor(Q.QDialog):
                             _exposure_inputs(self.base, params, step))
 
     def update_scheme(self):
+        history = False
         if self.job:
             action = "正在导出" if self.job.export_path else "正在精算" if self.job.point else "正在运行"
             code = self.job.scheme_code
-            params = self.job.config.get("scan12c", {})
+            c = self.job.config
+            params = c.get("scan12c", {})
             self.scheme.setText(f"{action}方案 · {scan.SCHEMES[code]}")
         else:
+            c = self.base
             try:
                 params = scan.options(self.base)
                 code = params["scheme"]
+                if self.planned is not None and not _matches_plan(c, params, self.planned):
+                    self.planned = None
                 self.scheme.setText("当前方案 · " + scan.SCHEMES[code])
             except ValueError as exc:
                 code = None
+                self.planned = None
+                params = {}
                 self.scheme.setText(f"请检查规划设置 · {exc}")
             self.stale = self.data is not None and (
                 code is None or self.map_inputs is None or
@@ -665,31 +695,35 @@ class Editor(Q.QDialog):
             self.history_actions = history and ((code in ("2", "3", "4")) !=
                                                 (self.data.scheme_code in ("2", "3", "4")))
             if self.stale:
+                self._clear_local()
                 self.stale_hint.setText("配置已变更，历史地图仅供查看。请重新运行曝光后再精算或导出。")
             elif history:
                 origin = "未启用物镜补偿"
                 if self.data.scheme_code in ("2", "3", "4"):
-                    from litho.scanning.objective_matrix import describe
-                    origin = describe(self.map_config["scan12c"].get("objective_matrix"))
+                    origin = _matrix_origin(self.map_config, self.map_config["scan12c"].get("objective_matrix"))
                 self.stale_hint.setText(f"历史地图 · {self.data.scheme} · {origin}　精算和导出使用历史配置。")
             self.stale_hint.setVisible(self.stale or history)
+        self.precision.setText(_precision_text(c, code))
+        if not self.job and self.data is not None and not self.stale and not history:
+            self.precision.setToolTip(self.info.toolTip())
+        else:
+            self.precision.setToolTip(_precision_report(c, code, params.get("objective_matrix")))
         if code in ("2", "3", "4"):
-            from litho.scanning.objective_matrix import describe
-            source = describe(params.get("objective_matrix"))
+            source = _matrix_origin(c, params.get("objective_matrix"))
             self.matrix_info.setText(f"物镜矩阵 · {source}　到规划页「狭缝与 ETC」编辑")
         else:
             self.matrix_info.clear()
         self.matrix_info.setVisible(code in ("2", "3", "4"))
         self.step_hint.setVisible(code in ("3", "4"))
 
-    def settings_changed(self):
-        self.update_scheme()
-        params = self.base.get("scan12c", {})
         extent = params.get("extent", "96")
         layout = {"96": "96 场 A", "shift": "96 场 B", "single": "单场",
                   "87": "87 场", "custom": "导入布局"}.get(extent, extent)
-        self.summary.setText(f"  {layout}    ·    {self.base.get('dose', 40):g} mJ/cm²"
-                             f"    ·    焦面 {self.base.get('focus', 0):g} nm")
+        self.summary.setText(f"  {layout}    ·    {c.get('dose', 40):g} mJ/cm²"
+                             f"    ·    焦面 {c.get('focus', 0):g} nm")
+
+    def settings_changed(self):
+        self.update_scheme()
         self.controls()
 
     def _with_step(self):
@@ -759,14 +793,18 @@ class Editor(Q.QDialog):
             self.job.point = (self.data.plan, idx)
         else:
             self.job.inputs = _exposure_inputs(config, params, self.step.value())
+            if self.planned is not None and not _matches_plan(config, params, self.planned):
+                self.planned = None
             self.job.planned = self.planned
-            self.status.setText("正在规划扫描…")
+            self.status.setText("复用规划，按当前光学配置曝光…" if self.planned is not None else "正在规划扫描…")
         self.update_scheme()
         self.job.progress.connect(self.report)
         self.job.finished.connect(self.finish)
         self.controls()
         if self.log:
             self.log("晶圆曝光 · "+self.status.text())
+            if not export_path:
+                self.log(f"晶圆曝光 · {scan.SCHEMES[code]} · {self.precision.text()}")
         self.job.start()
 
     def report(self, v, msg):
@@ -797,15 +835,19 @@ class Editor(Q.QDialog):
         elif job.export_path:
             self.status.setText(f"已导出全片逐点结果 · {job.export_path}")
             self.progress.setValue(1000)
-        elif job.point:
-            self.show_local(job.data)
-            self.progress.setValue(1000)
-        else:
+        elif not job.point:
             self.map_config = job.config
             self.map_inputs = job.inputs
             self.show_result(job.data)
             self.progress.setValue(1000)
         self.update_scheme()
+        if job.point and not job.stop.is_set() and not job.error:
+            if self.stale or job.point[1] != np.ravel_multi_index(self.detail.index, self.data.inside.shape):
+                self.status.setText("配置或选点已变更，原精算结果已作废。")
+                self.progress.setValue(0)
+            else:
+                self.show_local(job.data)
+                self.progress.setValue(1000)
         self.controls()
         if self.log:
             self.log("晶圆曝光 · "+self.status.text())
@@ -853,7 +895,14 @@ class Editor(Q.QDialog):
                           f"测量有效 {np.count_nonzero(data.grid['valid'] & data.inside)} 点   ·   "
                           f"独立显影 {stats['unique']} 次   ·   光学计算 {stats['images']} 次   ·   "
                           f"步长 {stats['step']:g} nm   ·   最大离焦偏差 {number(stats['max_error'])} nm\n{data.note}")
-        self.status.setText("曝光完成，点击晶圆地图查看场内分布。")
+        report = _precision_report(self.map_config or self.base, data.scheme_code, p.get("objective_matrix"),
+                                   data.plan, data.backend)
+        self.info.setToolTip(report)
+        if self.log:
+            self.log("晶圆曝光 · 地图方案 · " + data.scheme + " · " + report)
+        etc = data.plan.get("image_etc")
+        outcome = f" · 成像质量 ETC · {_etc_summary(etc)}" if etc else ""
+        self.status.setText(f"曝光完成{outcome}，点击晶圆地图查看场内分布。")
 
     def refresh_wafer(self):
         if self.data is None:
@@ -886,10 +935,14 @@ class Editor(Q.QDialog):
                               f"X {plan['x'][idx]:.3f}    Y {plan['y'][idx]:.3f} mm")
         for k in METRICS:
             self.labels[k, 1].setText(number(self.data.grid[k][idx]))
-            self.labels[k, 2].setText("—")
+        self._clear_local()
         self.status.setText("点击场内位置可切换采样点，精算结果仅用于对比。")
         self.reason.setText(str(self.data.grid["reason"][idx]) or
                             ("测量有效" if self.data.grid["valid"][idx] else "测量无效"))
+
+    def _clear_local(self):
+        for k in METRICS:
+            self.labels[k, 2].setText("—")
         for label in self.previews:
             label.setText("—")
 

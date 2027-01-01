@@ -9,6 +9,7 @@ import numpy as np
 from scipy.optimize import lsq_linear
 
 from litho.imaging.zernike import MODES
+from litho.scanning import objective_matrix
 
 
 _X = np.arange(-12., 13., 2.)
@@ -54,8 +55,58 @@ def _interpolate(rows, indices):
     return rows[i]*(1-f)+rows[np.minimum(i+1, len(rows)-1)]*f
 
 
-def _wave(c, x, pos):
+def _trace_grid(c, x, pos, q, cancel, *, jacobian=False):
+    """追迹模块按总位姿和场点缓存。这里的 q 始终是相对基准的物理增量。"""
+    from litho.imaging import mirror_trace
+
+    sample = mirror_trace.jacobian if jacobian else mirror_trace.wave_delta
+    shape = (64, 30) if jacobian else (64,)
+    grid = np.empty((len(x), len(pos)) + shape)
+    for i, mm in enumerate(x):
+        for j, slit in enumerate(pos):
+            if cancel and cancel():
+                raise InterruptedError("六镜追迹已取消")
+            value = np.asarray(sample(c, float(mm), float(slit), q=q), float)
+            if value.shape != shape or not np.isfinite(value).all():
+                raise ValueError(f"六镜追迹 {shape} 输出维度或数值无效")
+            grid[i, j] = value
+    return grid
+
+
+def _traced_rigid(c, x, pos, q, cancel):
+    """仅对耗时的中心差分做场插值，波前本身逐点计算。"""
+    mode = c.get("precision_mode", "engineering")
+    limits = {"fast": 3, "engineering": 5, "high": None}
+    if mode not in limits:
+        raise ValueError("精度模式须为 fast、engineering 或 high")
+    limit = limits[mode]
+
+    def nodes(axis):
+        if limit is None or len(axis) <= limit:
+            return axis
+        return np.linspace(axis.min(), axis.max(), limit) if np.ptp(axis) else axis[:1]
+
+    xs, ys = nodes(x), nodes(pos)
+    grid = _trace_grid(c, xs, ys, q, cancel, jacobian=True)
+    # 从 nm/nm、nm/μrad 转换成每标称行程的 nm，活塞不参与求解。
+    grid = grid[..., 1:, :]
+    grid *= objective_matrix.SCALES[:30]
+    if xs is not x:
+        grid = _interpolate(grid, np.interp(x, xs, np.arange(len(xs))))
+    if ys is not pos:
+        grid = _interpolate(grid.swapaxes(0, 1),
+                            np.interp(pos, ys, np.arange(len(ys)))).swapaxes(0, 1)
+    return grid
+
+
+def _wave(c, x, pos, *, q=None, cancel=None):
+    """场内输入波前加一次当前位姿追迹，q 以 nm 和 μrad 表示。"""
+    x, pos = np.asarray(x, float), np.asarray(pos, float)
     wave = np.zeros((len(x), len(pos), 64))
+    if c.get("trace_on") or q is not None:
+        wave += _trace_grid(c, x, pos, q, cancel)
+        if not c.get("trace_on"):
+            wave -= _trace_grid(c, x, pos, None, cancel)
     if not c.get('aberration_on', True):
         return wave
     base = np.asarray(c.get('coeff', np.zeros(64)), float)
@@ -81,8 +132,6 @@ def _wave(c, x, pos):
 
 def _static(wave, rigid, weights, gain):
     """lens91 的有界加权岭回归，Cholesky 将问题压缩到 30 维。"""
-    if not gain or not wave[..., 1:].any():
-        return np.zeros(30)
     # 每条扫描线等剂量。共享分布沿 X 广播，二维分布先在各列内归一化。
     w = (weights/weights.sum(axis=-1, keepdims=True)/len(wave))[..., None]
     design = rigid.reshape(-1, 30)
@@ -188,8 +237,11 @@ class _Optics:
             gram += 8*(a.T @ (w[:, None]*a))
         gram += np.diag(2*self.reg)
         # 对角预调节，缩放后 Frobenius 范数为最大特征值上界。
-        scale = 1/np.sqrt(gram.diagonal())
-        step = scale**2/np.linalg.norm(gram*scale[:, None]*scale)
+        # 零正则下，当前照明无响应的通道不更新，仍由 solve 投影到可行行程。
+        scale = np.sqrt(gram.diagonal())
+        np.divide(1., scale, out=scale, where=scale > 0)
+        norm = np.linalg.norm(gram*scale[:, None]*scale)
+        step = scale**2/norm if norm else np.zeros_like(scale)
         return gram, step, w @ self.xy_rhs, w @ self.z
 
 
@@ -199,7 +251,7 @@ def _dm(x, pos, gain):
     return gain*np.exp(-r2/.36)
 
 
-def prepare(c, p, x_mm, pos, weights):
+def prepare(c, p, x_mm, pos, weights, *, cancel=None):
     """固定 13 列拟合静态指令，再在 x_mm 求值。pos 为缝内归一化 Y。
 
     weights 为共享的 (S,) 或静态拟合网格 X = −12:2:+12 mm 的 (13, S)。
@@ -212,24 +264,35 @@ def prepare(c, p, x_mm, pos, weights):
         raise ValueError('ETC 采样位置或权重无效')
     gain = p.get('mirror_gain', 10.)
     spec = p.get("objective_matrix")
+    traced = spec is None and c.get("dynamic_jacobian", False)
     if spec is not None:
-        import litho.scanning.objective_matrix as objective_matrix
         calibration = objective_matrix.normalized(spec)
 
-    def response(x_axis):
+    def response(x_axis, q=None):
+        if traced:
+            return _traced_rigid(c, x_axis, pos, q, cancel), None
         if spec is None:
             return _rigid(x_axis, pos), None
         grid = objective_matrix.evaluate(calibration, x_axis, pos)
         return grid[..., 1:, :30], grid[..., 30:] if grid.shape[-1] == 46 else None
 
-    rigid, dm = response(_X)
-    wave = _wave(c, _X, pos)
-    static = _static(wave, rigid, weights, gain)
-    if not np.array_equal(x, _X):
-        del rigid, dm
-        rigid, dm = response(x)
-        wave = _wave(c, x, pos)
-    wave[..., 1:] += rigid @ static
+    wave = _wave(c, _X, pos, cancel=cancel)
+    # 无需静态拟合时直接在目标网格求灵敏度，跳过 13 列中心差分。
+    rigid = dm = None
+    if gain and wave[..., 1:].any():
+        rigid, dm = response(_X)
+        static = _static(wave, rigid, weights, gain)
+    else:
+        static = np.zeros(30)
+    # 以静态修正后的真实位姿重新线性化。追迹波前已包含静态响应。
+    q = static*objective_matrix.SCALES[:30] if traced and static.any() else None
+    if q is not None or not np.array_equal(x, _X):
+        rigid = dm = None
+        wave = _wave(c, x, pos, q=q, cancel=cancel)
+    if rigid is None:
+        rigid, dm = response(x, q)
+    if not traced:
+        wave[..., 1:] += rigid @ static
     sensitivity = np.zeros(wave.shape+(46,))
     sensitivity[..., 1:, :30] = rigid
     if dm is None:

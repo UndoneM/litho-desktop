@@ -1,4 +1,4 @@
-"""Two additional readers of the immutable diffraction snapshot."""
+"""理想光栅、二维 FFT 分格及逐源 RCWA 快照查看器。"""
 import csv
 import math
 from threading import Event
@@ -75,11 +75,16 @@ def item(text, tip=None):
 
 class _Task(C.QThread):
     """The caller cancels the previous generation before consuming a new snapshot."""
-    def __init__(self, parent, work):
-        super().__init__(parent)
+    def __init__(self, parent, work, *, background=False):
+        super().__init__(Q.QApplication.instance() if background else parent)
         self.work, self.result, self.error = work, None, None
         self.cancelled = Event()
-        parent.destroyed.connect(self.stop)
+        if background:
+            # LAPACK 只能在两次调用之间取消。关闭窗口时不在 GUI 线程等它返回。
+            parent.destroyed.connect(self.cancel)
+            self.parent().aboutToQuit.connect(self.stop)
+        else:
+            parent.destroyed.connect(self.stop)
 
     def run(self):
         try:
@@ -92,12 +97,18 @@ class _Task(C.QThread):
         finally:
             self.work = None
 
-    def stop(self):
+    @C.Slot()
+    def cancel(self):
         self.cancelled.set()
+
+    def stop(self):
+        self.cancel()
         self.wait()
 
 
 class _Panel(Q.QWidget):
+    background = False
+
     def __init__(self, data, parent):
         super().__init__(parent)
         self.data = data
@@ -154,10 +165,10 @@ class _Panel(Q.QWidget):
     def shutdown(self):
         self.closed = True
         self.activate(False)
-        if self.job:
+        if self.job and not self.background:
             self.job.stop()
             self.job.deleteLater()
-            self.job = None
+        self.job = None
 
     def schedule(self, work, receive):
         self.pending = work, receive
@@ -170,8 +181,10 @@ class _Panel(Q.QWidget):
             return
         work, self.receive = self.pending
         self.pending = None
-        self.job = _Task(self, work)
+        self.job = _Task(self, work, background=self.background)
         self.job.finished.connect(self._finish)
+        if self.background:
+            self.job.finished.connect(self.job.deleteLater)
         self.job.start()
 
     def _finish(self):
@@ -179,7 +192,8 @@ class _Panel(Q.QWidget):
         if self.closed or self.job is not task:
             return
         self.job = None
-        task.deleteLater()
+        if not self.background:
+            task.deleteLater()
         if self.active and not task.cancelled.is_set():
             if task.error:
                 self.status.setText("请检查输入  ·  " + task.error)
@@ -198,6 +212,124 @@ class _Panel(Q.QWidget):
                 csv.writer(stream).writerows(self.rows())
         except OSError as exc:
             Q.QMessageBox.warning(self, "保存失败", str(exc))
+
+
+def _rcwa_orders(data, index, cancel):
+    """功率以该源入射为 1，在物镜前后分别计量，不做清场归一。"""
+    from litho.core import precision
+    from litho.imaging import jones, rcwa
+
+    c, mask = data.rcwa_input
+    op = data.op
+    h = c.get("rcwa_order", 3)
+    if isinstance(h, bool) or not isinstance(h, (int, np.integer)) or not 1 <= h <= 7:
+        raise ValueError("RCWA 阶数须为 1 至 7 的整数。")
+    precision.check_coverage(c, op.beams)
+    states = c.get("source_jones") if c.get("jones_on", True) else None
+    if states is not None and len(states) not in (0, len(op.beams)):
+        raise ValueError(f"逐源偏振须与 {len(op.beams)} 个正权光源一一对应。")
+    sx, sy, _ = op.beams[index]
+    matrix = rcwa.solve(c, mask, sx, sy, cancel=cancel)
+    if cancel():
+        raise InterruptedError
+    my, mx = np.indices(matrix.shape[:2]).reshape(2, -1) - h
+    u, v = sx + mx/op.F, sy + my/op.F
+    inside = u*u + v*v <= 1 + 3e-12
+    # 掩模侧的传播条件含主光线倾角和倍率，区别于像方圆瞳裁剪。
+    x0, y0, step, _ = rcwa._geometry(c, sx, sy)
+    propagating = np.hypot(x0 + step*mx, y0 + step*my) < 1
+    matrix = matrix.reshape(-1, 2, 2)
+    # 复振幅先相干叠加，每个独立入射态再分别计强度。
+    reflected = np.zeros((mx.size, 2))
+    field = matrix[propagating] @ jones._incident(c, index)
+    reflected[propagating] = (abs(field)**2).sum(axis=-1)
+    px, py = reflected.T
+    accepted = inside & propagating
+    x, y = u[accepted], v[accepted]
+    z = np.sqrt(np.maximum(0., 1 - op.na**2*(x*x+y*y)))
+    field = jones.vectors(c, op.na*x, op.na*y, z, index, matrix[accepted])
+    out = np.zeros(mx.size)
+    out[accepted] = (abs(field)**2).sum(axis=0) * op._amp(x, y)**2
+    if not np.isfinite(out).all() or not np.isfinite(reflected).all():
+        raise ValueError("偏振功率非有限，请检查掩模、光源与瞳参数")
+    return list(zip(mx, my, u, v, propagating, inside, px, py, px+py, out))
+
+
+class RcwaPanel(_Panel):
+    background = True
+    filename = "RCWA逐源偏振功率.csv"
+
+    def __init__(self, data, parent=None):
+        super().__init__(data, parent)
+        self.beam.removeItem(0)
+        field(self.row, "照明点", self.beam, "按正权光源顺序选择，百分比为原始权重。", inline=True)
+        self.row.addStretch()
+        self.row.addWidget(self.export)
+        c, _ = data.rcwa_input
+
+        def enabled(key):
+            values = c.get(key)
+            if not c.get("jones_on", True):
+                return False
+            return values.size > 0 if isinstance(values, np.ndarray) else bool(values)
+
+        pol = "逐源 Jones" if enabled("source_jones") else {
+            "x": "X 线偏振", "y": "Y 线偏振"}.get(c.get("polarization"), "非偏振")
+        pupil = "六镜 TMM" if c.get("tmm_on") else "单位 Jones"
+        if enabled("jones_map"):
+            pupil = "实测 Jones"
+        self.root.addWidget(note(
+            f"RCWA 实际求解 · X、Y 各 ±{c.get('rcwa_order', 3)} 级 · 晶圆侧周期 {data.op.size:g} nm"
+            f" · 入射 {pol} · 投影瞳 {pupil}", True))
+        self.root.addWidget(self.status)
+        self.table = table()
+        self.table.verticalHeader().hide()
+        self.table.setColumnCount(9)
+        self.table.setHorizontalHeaderLabels(
+            ["mx", "my", "瞳 u", "瞳 v", "判读", "反射 X", "反射 Y", "反射合计", "出瞳"])
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(Q.QHeaderView.ResizeToContents)
+        header.setStretchLastSection(True)
+        self.root.addWidget(self.table, 1)
+        self.root.addWidget(note(
+            "原始二值版图按吸收层与膜系求解，覆盖入瞳后仍需检查增阶收敛。单源入射功率为 1，未乘源权重或做清场归一。"
+            "反射 X/Y 为掩模侧正交偏振功率。倏逝和掠射级不计功率。出瞳另计圆瞳、切趾、瞳振幅与投影偏振响应。"))
+
+    def change(self, *_):
+        index = self.beam.currentIndex()
+        if not self.active or index < 0 or (self.key == index and self.result is not None):
+            return
+        self.key = index
+        self.result = None
+        self.table.setRowCount(0)
+        self.export.setEnabled(False)
+        self.status.setText(f"正在计算光源 #{index+1} 的 RCWA 偏振功率，切换光源或页面可取消…")
+        data = self.data
+        self.schedule(lambda stop: _rcwa_orders(data, index, stop), self.display)
+
+    def display(self, result):
+        self.result = result
+        self.table.setRowCount(len(result))
+        for row, (mx, my, u, v, propagating, inside, *powers) in enumerate(result):
+            state = ("瞳内" if inside else "瞳外") if propagating else "非传播"
+            values = (signed(mx), signed(my), f"{u:+.5g}", f"{v:+.5g}", state,
+                      *(percent(p) for p in powers))
+            for col, value in enumerate(values):
+                self.table.setItem(row, col, item(value, value))
+        self.table.doItemsLayout()
+        self.table.selectRow(len(result)//2)
+        self.table.scrollToItem(self.table.item(len(result)//2, 0), Q.QAbstractItemView.PositionAtCenter)
+        sx, sy, w = self.data.op.beams[self.key]
+        self.status.setText(f"光源 #{self.key+1} ({sx:+.5g}, {sy:+.5g}) · 权重 {w:.4%} · "
+                            f"截断范围内反射 {percent(sum(r[-2] for r in result))} · "
+                            f"出瞳 {percent(sum(r[-1] for r in result))}")
+        self.export.setEnabled(True)
+
+    def rows(self):
+        yield ("source", "sx", "sy", "weight", "mx", "my", "u", "v", "propagating",
+               "in_disk", "reflected_x", "reflected_y", "reflected_total", "exit")
+        for row in self.result:
+            yield (self.key+1, *self.data.op.beams[self.key], *row)
 
 
 class StrictPanel(_Panel):
@@ -219,7 +351,7 @@ class StrictPanel(_Panel):
         field(self.row, "亮线宽（CD）/ nm", self.cd,
               "关键尺寸（CD，Critical Dimension）在这里指每个周期的透光宽度，范围为 0 到节距。")
         self.controls(self.axis, self.cd, self.pitch)
-        self.root.addWidget(note("理想无限周期线栅沿用本次照明和物镜振幅，忽略有限线长、端部、掩模阴影和其他版图细节。", True))
+        self.root.addWidget(note("无限周期矩形线栅的标量解析解。只沿用照明和物镜振幅，不读取版图，不含几何阴影、RCWA 或投影 Jones/TMM。", True))
         row = Q.QHBoxLayout()
         self.root.addLayout(row)
         self.outside = Q.QCheckBox("显示瞳外级次")
@@ -455,7 +587,7 @@ class GridPanel(_Panel):
                   f"{axis} 节距（{axis} Pitch）是晶圆侧沿 {axis} 轴的参考周期。相邻级次的中心频率相差 1/{symbol}，调整它不会改变版图。")
             box.valueChanged.connect(lambda value, b=box: setattr(b,"_period",None))
         self.controls(self.px,self.py,self.exact)
-        self.root.addWidget(note("按参考节距对实际版图的二维频谱分区。列为 mx，行向上为 +my。级次编号取决于所选周期。",True))
+        self.root.addWidget(note(f"版图标量 FFT · {data.shadow_note}。按参考节距分格（列 mx，向上 +my），未做清场归一，不含 RCWA 或投影 Jones/TMM。",True))
         controls = Q.QHBoxLayout()
         self.root.addLayout(controls)
         self.plane = Q.QComboBox()

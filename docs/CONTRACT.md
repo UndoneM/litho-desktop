@@ -1,4 +1,6 @@
-# 计算光刻工具 V1.96 · 接口约定
+# 计算光刻工具 · 接口约定
+
+本文保留 V1.96 的基线条件与接口说明。V2.0 新增的精度开关、成像 ETC 和参数示例见[精度与求解](V2_MODELS.md)，物理依据和交叉验证见[算法依据](V2_REFERENCES.md)。
 
 本文用模块短名表示函数。按[源码运行说明](../README.md#源码运行)配置环境后，从仓库根目录导入相应的包。例如，`config.defaults()` 使用 `from litho.core import config`，`scan.run(c)` 使用 `from litho.scanning import scan`。
 

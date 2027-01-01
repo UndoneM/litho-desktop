@@ -8,12 +8,16 @@ OPC 试移边、锤头和角点补偿，SRAF 试加独立平行条和轮廓段�
 到九点。sraf_peak 为辅助区及一像素邻域有效剂量与阈值之比的峰值，上限 0.9。
 辅助区安全性仅针对这些离散工况的确定性显影。
 """
+import heapq
 import inspect
 import math
+import time
+import warnings
 
 import numpy as np
 from scipy import ndimage as ndi
 
+from litho.core import precision
 import litho.imaging.optics as optics
 import litho.imaging.resist as resist
 import litho.imaging.source as source
@@ -204,7 +208,7 @@ def _expand_trials(points, dark):
                 yield trial
 
 
-def _source_trial(points, main, residual, make, focus, check):
+def _source_trial(points, main, residual, make, focus, check, cfg):
     """按单源强度与显影残差的相关性提出权重，再由完整曝光验证。"""
     if len(points) < 2 or not residual.any() or main.min() == main.max():
         return
@@ -222,9 +226,13 @@ def _source_trial(points, main, residual, make, focus, check):
                 trial[:, 2] /= trial[:, 2].sum()
                 yield trial
         return
-    stack = make(main, points).components(focus)
+    engine = make(main, points)
+    stack = engine.components(focus)
     scores = np.einsum("ijk,jk->i", stack, residual)
     del stack
+    if illum.vector_clear(cfg):
+        # 求导包含随权重变化的统一清场分母。保留老模型的历史提议顺序。
+        scores -= illum.relative_clear(cfg, engine, points[:, :2]) * (points[:, 2] @ scores)
     spread = np.ptp(scores)
     if spread <= 1e-12 * max(1., abs(scores).max()):
         return
@@ -238,18 +246,30 @@ def _source_trial(points, main, residual, make, focus, check):
 
 
 def run(c, mask, progress, cancel):
-    """返回独立副本。复算时使用 source='custom' 和返回的 source_points。"""
+    """复算使用原配置（含逐源偏振）与 source='custom'、返回的 source_points。"""
     def check():
         if cancel and cancel():
             raise InterruptedError("优化已取消")
 
     def report(f, msg):
+        nonlocal last_report
+        last_report = (f, msg, time.monotonic())
         check()
         if progress:
             progress(f, msg)
         check()
 
+    last_report = None
     report(0., "检查版图和曝光参数")
+    precision.validate(c)
+    # 手动传表时遵循 Jones 模块的缺省开关，显式关闭始终优先。
+    if "jones_on" not in c and (illum.has_states(c) or illum.has_map(c)):
+        c = dict(c, jones_on=True)
+    if isinstance(c.get("source_jones"), np.ndarray):
+        c = dict(c, source_jones=c["source_jones"].tolist())
+    em = c.get("em_on", False)
+    order = c.get("rcwa_order", 3)
+    top_k = c.get("opt_verify_top_k", 0) if em else 0
     grid = _number(c, "n", 256)
     if grid < 2 or not grid.is_integer():
         raise ValueError("n 须为不小于 2 的整数")
@@ -280,6 +300,8 @@ def run(c, mask, progress, cancel):
     scale = min(wavelength/na, n*px)
     roi = _region(c, n)
     goal = main >= .5
+    if em and not np.array_equal(main, goal):
+        raise ValueError("RCWA 优化只支持 0/1 二值掩模，请检查输入振幅")
     bars = np.zeros_like(goal)
     rule=c.get("mask_rule","regular")
     if rule not in ("regular","strict","free"):
@@ -293,31 +315,74 @@ def run(c, mask, progress, cancel):
         report(0.,f"掩模侧采样 {pitch:g} nm/px · 主图宽度 ≥ {width} px · 间距 ≥ {gap} px · 辅助宽度 ≥ {bar} px")
         if not np.array_equal(main,goal) or not mask_rules.valid(main,bars,width,gap,bar):
             raise ValueError("输入版图不满足所选的二值掩模宽度或间距要求，请检查版图、缩小倍率及网格采样。")
-    expand = bool(rounds and c.get("smo_on") and c.get("smo_expand", True))
+    solving = bool(rounds and c.get("smo_on"))
     # API callers without a search mode retain V1.4 semantics.
     mode=c.get("smo_mode","legacy")
     if mode not in ("grid","annulus","legacy","locked"):raise ValueError("未知 SMO 模式")
+    expand = solving and mode == "legacy" and c.get("smo_expand", True)
+    states = illum.has_states(c)
+    if states and solving and (expand or mode in ("grid", "annulus")):
+        raise ValueError("逐源偏振 source_jones 无法映射到新方向，请改用 smo_mode='locked' 仅调权或关闭 SMO")
     pool=None
-    if rounds and c.get("smo_on") and mode in ("grid","annulus"):
+    excluded = 0
+    if solving and mode in ("grid","annulus"):
         pool=illum.basis(mode)
+        if em:
+            keep = illum.covered(c, pool)
+            excluded = int((~keep).sum())
+            pool = pool[keep]
         points=illum.start(c,pool)
-        report(0.,f"自由照明 · {len(pool)} 个可用方向 · 起始正权 {len(points)} 个")
+        note = f" · RCWA ±{order} 排除 {excluded} 个未覆盖方向" if em else ""
+        report(0.,f"自由照明 · {len(pool)} 个可用方向 · 起始正权 {len(points)} 个"+note)
     else:
-        expand=expand and mode=="legacy"
         points,dark=_initial_source(c,expand)
+        if states and len(c["source_jones"]) != len(points):
+            raise ValueError(f"source_jones 必须按正权光源顺序提供 {len(points)} 项")
+        if em:
+            illum.covered(c, points, fixed=True)
     initial=points.tolist()
-    kwargs = {"cancel": cancel} if "cancel" in inspect.signature(optics.Optics).parameters else {}
+    fixed_xy = points[:, :2].copy() if states else None
+    if em:
+        count = len(pool) if pool is not None else len(points)
+        cost = (f"RCWA ±{order} · 每方向 {(2*order+1)**2} 个二维级次 · {count} 个方向"
+                f" × {len(focuses)} 个焦面 · {rounds} 轮 · 逐掩模逐源求解可能耗时较长，可取消")
+        if top_k and (c.get("opc_on") or c.get("sraf_on")):
+            cost += f" · OPC/SRAF 先关闭 RCWA 预筛，每阶段最多全精度复核 {top_k} 个"
+        elif count > 16 or order >= 4:
+            cost += " · 建议少量固定源 locked、单轮、opt_verify_top_k=3"
+        report(0., cost)
+        if not progress and (count > 16 or order >= 4 or excluded or top_k):
+            warnings.warn(cost + f" · 已排除 {excluded} 个未覆盖方向", stacklevel=2)
+
+    # 密集求解期间即使尚未返回第一幅图，也通过已有取消轮询报告进度。
+    def poll():
+        nonlocal last_report
+        fraction, message, since = last_report
+        now = time.monotonic()
+        if now - since >= 2:
+            last_report = (fraction, message, now)
+            progress(fraction, message + " · 计算中，可取消")
+        return cancel is not None and cancel()
+
+    stop = poll if progress and (illum.vector_clear(c) or c.get("trace_on")) else cancel
+    kwargs = {"cancel": stop} if "cancel" in inspect.signature(optics.Optics).parameters else {}
     cfg = dict(c, stochastic_on=False)
 
-    def make(a, p):
+    def make(a, p, settings=cfg):
         check()
-        return optics.Optics(dict(cfg, source="custom", source_points=p.tolist()), a, **kwargs)
+        if states and (not np.array_equal(p[:, :2], fixed_xy) or np.any(p[:, 2] <= 0)):
+            raise ValueError("光源方向或正权顺序发生变化，无法沿用 source_jones")
+        engine = optics.Optics(dict(settings, source="custom", source_points=p.tolist()), a, **kwargs)
+        if illum.vector_clear(settings) and not hasattr(engine, "clear_by_source"):
+            raise ValueError("当前 Optics 缺少逐源清场 clear_by_source，无法复核 Jones/TMM/RCWA")
+        return engine
 
     def evaluate(a, p, b):
         engine = make(np.maximum(a, b), p)
         guard = ndi.maximum_filter(b, 3, mode="wrap") if b.any() else None
         worst = full = loss = peak = 0.
         conditions = []
+        nominal = None
         # 与平均损失使用相同工况，标称无误差时仍可发现窗口边缘的漏印。
         residual = np.zeros_like(a)
         for z in focuses:
@@ -325,6 +390,8 @@ def run(c, mask, progress, cancel):
             image = engine.image(z)
             if not np.isfinite(image).all():
                 raise ValueError("曝光强度出现非有限值")
+            if top_k and z == focus:
+                nominal = image
             for d in doses:
                 check()
                 result = resist.develop(cfg, image, d, stochastic=False)
@@ -346,7 +413,7 @@ def run(c, mask, progress, cancel):
         metrics = dict(**conditions[0], loss=loss/len(conditions), worst_nm2=worst,
                        full_worst_nm2=full, sraf_peak=peak, conditions=conditions)
         residual[roi] /= len(conditions)
-        return metrics, residual
+        return metrics, residual, nominal
 
     stages = [name for key, name in (("smo_on", "光源"), ("opc_on", "边缘"), ("sraf_on", "辅助图形"))
               if c.get(key, False)]
@@ -355,8 +422,8 @@ def run(c, mask, progress, cancel):
                 f"损失 {metrics['loss']:.6g}")
 
     report(.01, f"计算原始曝光误差 · {len(focuses)*len(doses)} 个工况")
-    current, residual = evaluate(main, points, bars)
-    history = [dict(round=0, stage="原始", **current)]
+    current, residual, nominal = evaluate(main, points, bars)
+    history = [dict(round=0, stage="原始", excluded_directions=excluded, **current)]
     report(.04, "原始 · " + summary(current))
     total = rounds*len(stages)
     early=None
@@ -376,7 +443,7 @@ def run(c, mask, progress, cancel):
                     def info(t):report(.05+.94*step/total,label+" · "+t)
                     yield from illum.proposals(cfg,pool,points,combined,goal,roi,make,focuses,doses,check,info)
                     return
-                for p in _source_trial(points, combined, residual, make, focus, check):
+                for p in _source_trial(points, combined, residual, make, focus, check, cfg):
                     yield "调权", p
                 if expand and residual.any() and np.ptp(combined):
                     for p in _expand_trials(points, dark):
@@ -398,60 +465,120 @@ def run(c, mask, progress, cancel):
                     yield "辅助条", b
 
         best = None
-        tested = rejected = unsafe = dominated = 0
-        seen=set()
-        for kind, trial in proposals():
-            check()
-            a, p, b = main, points, bars
-            if name == "光源":
-                p = trial
-            elif name == "边缘":
-                a = trial
-                if roi[1] != slice(None):
-                    a = main.copy()
-                    a[roi] = trial[roi]
-                if np.array_equal(a, main):
+        tested = rejected = unsafe = dominated = screened = uncovered = 0
+
+        screening = top_k > 0 and name != "光源"
+
+        def candidates():
+            nonlocal rejected, uncovered
+            seen = set()
+            for kind, trial in proposals():
+                check()
+                a, p, b = main, points, bars
+                if name == "光源":
+                    if em and len(trial) > len(points):
+                        extra = trial[len(points):]
+                        if np.any(precision.required_orders(c, extra) > order):
+                            uncovered += 1
+                            continue
+                    yield kind, a, trial, b
                     continue
-                if bars.any() and ndi.maximum_filter(bars, 5, mode="wrap")[a > 0].any():
-                    continue
-            else:
-                b = bars.copy()
-                b[roi] = trial[roi]
-                if np.array_equal(b, bars):
-                    continue
-            if constrained and name!="光源":
-                signature=np.packbits(trial>0).tobytes()
-                if signature in seen:continue
-                seen.add(signature)
-                if not mask_rules.valid(a,b,width,gap,bar):
-                    rejected+=1
-                    continue
+                if name == "边缘":
+                    a = trial
+                    if roi[1] != slice(None):
+                        a = main.copy()
+                        a[roi] = trial[roi]
+                    if np.array_equal(a, main):
+                        continue
+                    if bars.any() and ndi.maximum_filter(bars, 5, mode="wrap")[a > 0].any():
+                        continue
+                else:
+                    b = bars.copy()
+                    b[roi] = trial[roi]
+                    if np.array_equal(b, bars):
+                        continue
+                if constrained or em:
+                    signature = np.packbits(a > 0 if name == "边缘" else b).tobytes()
+                    if signature in seen:
+                        continue
+                    seen.add(signature)
+                    if constrained and not mask_rules.valid(a,b,width,gap,bar):
+                        rejected += 1
+                        continue
+                    if screening:
+                        # 直接复用去重用的二值层，避免同时保留多张全分辨率浮点图。
+                        yield kind, signature
+                        continue
+                yield kind, a, p, b
+
+        def unpack(kind, bits):
+            layer = np.unpackbits(np.frombuffer(bits, np.uint8), count=n*n).reshape(n, n)
+            if name == "边缘":
+                return kind, layer.astype(float), points, bars
+            return kind, main, points, layer.astype(bool)
+
+        def ranked(layers):
+            # 用薄掩模估计改动引起的强度差，叠加到已复核的当前标称像上。
+            # 保留原方向、偏振与瞳。预筛结果绝不用于验收。
+            nonlocal screened
+            cheap = dict(cfg, em_on=False)
+            offset = nominal - make(np.maximum(main, bars), points, cheap).image(focus)
+            for kind, bits in layers:
+                _, a, p, b = unpack(kind, bits)
+                screened += 1
+                fraction = (step + .45*screened/(screened+5))/total
+                report(.05+.94*fraction, f"{label} · 非 RCWA 预筛 {screened}（{kind}）")
+                image = make(np.maximum(a, b), p, cheap).image(focus)
+                image += offset
+                np.maximum(image, 0., out=image)
+                check()
+                dev = resist.develop(cheap, image, dose, stochastic=False)
+                loss = float(np.mean((goal[roi] - dev["resist"][roi])**2))
+                if not np.isfinite(loss):
+                    raise ValueError("预筛损失出现非有限值")
+                yield loss, screened, kind, bits
+
+        def shortlist():
+            layers = list(candidates())
+            if len(layers) > top_k:
+                layers = [(kind, bits) for _, _, kind, bits in heapq.nsmallest(top_k, ranked(layers))]
+            for kind, bits in layers:
+                yield unpack(kind, bits)
+
+        for kind, a, p, b in (shortlist() if screening else candidates()):
             tested += 1
             # 候选总数未知，进度渐近阶段终点，无需提前生成所有掩模。
-            fraction = (step + .95*tested/(tested+5))/total
-            report(.05+.94*fraction, f"{label} · 候选 {tested}（{kind}）")
+            substep = .45+.5*tested/top_k if screened else .95*tested/(tested+5)
+            fraction = (step + substep)/total
+            detail = f" · RCWA 全精度复核 {len(p)} 个方向" if em else ""
+            report(.05+.94*fraction, f"{label} · 候选 {tested}（{kind}）"+detail)
             candidate = evaluate(a, p, b)
             if candidate is None:
                 unsafe+=1
                 continue
-            score, err = candidate
+            score, err, preview_base = candidate
             keys = ("error_nm2", "worst_nm2", "full_error_nm2", "full_worst_nm2")
             if score["loss"] < current["loss"]-1e-12 and all(score[k] <= current[k] for k in keys):
                 if best is None or score["loss"] < best[0]["loss"]:
-                    best = score, err, a, p, b, kind
+                    best = score, err, preview_base, a, p, b, kind
             else:
                 dominated+=1
         method = ""
         if best is not None:
-            current, residual, main, points, bars, method = best
+            current, residual, nominal, main, points, bars, method = best
             changed = True
         added=int(np.count_nonzero((main>=.5)&~goal))
         removed=int(np.count_nonzero((main<.5)&goal))
         history.append(dict(round=i+1, stage=name, accepted=bool(best), method=method,
-                            tested=tested, rejected_geometry=rejected, rejected_print=unsafe,
+                            tested=tested, screened=screened, rejected_coverage=uncovered,
+                            rejected_geometry=rejected, rejected_print=unsafe,
                             no_gain=dominated, active_directions=len(points), added_nm2=added*area,
                             removed_nm2=removed*area, sraf_nm2=int(bars.sum())*area, **current))
         decision = f"采纳{method}" if best else "保留原方案"
+        if uncovered:
+            decision += f" · RCWA ±{order} 排除 {uncovered} 个未覆盖的扩展方案"
+        if screened:
+            decision += f" · 预筛 {screened} 个，全精度复核 {tested} 个"
         report(.05+.94*(step+.98)/total,
                f"{label} · 测试 {tested} 个，规则复核排除 {rejected} 个，辅助区超限 {unsafe} 个，无净改善 {dominated} 个，{decision} · {summary(current)}")
         if j == len(stages)-1:

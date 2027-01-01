@@ -1,12 +1,25 @@
-# 计算光刻工具 V1.96 · Windows
+# 计算光刻工具 V2.0 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V1.96 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.0 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
+
+## V2.0 新增三档计算精度
+
+用顶部「快速、工程、高精度」切换曝光、优化和扫描的物理模型。点击「模型设置…」可单独调整各项，选择 CPU 或本机 CUDA 的 GPU FFT 后端。载入旧工程会保留原有参数。只想试算时，点「小窗口算例」，运行后点「恢复原配置」即可返回之前的输入。
+
+- **快速**使用标量衍射和几何阴影，可先检查版图、照明和焦面范围。
+- **工程**加入矢量偏振与六镜参考多层膜。支持逐源偏振和复 Jones 瞳。实测瞳优先。
+- **高精度**加入周期二值掩模 RCWA、六镜光程追迹、动态灵敏度及成像质量 ETC。先检查通光所需的最低阶数，再逐步增加阶数复算。当前每轴支持 ±1 至 ±7，适合局部周期小窗口。大版图请提取有代表性的局部单元，或使用工程模式。
+- **扫描曝光**可以只按几何误差规划，也能用 CD、EPE 和离焦权重选择目标焦面。启用成像 ETC 后，几何残差可能变大。请同时比较两种目标，并用晶圆曝光复核。
+
+[三档设置和复算步骤](docs/V2_MODELS.md) · [算法依据和验证边界](docs/V2_REFERENCES.md) · [交叉验证程序](tools/verify_v2.py)
+
+公开六镜处方、参考膜系和简化的胶模型用于对照计算。结果未经真实机台标定。RCWA 只处理单高度、垂直侧壁的周期二值吸收层。GPU 加速 FFT，电磁模态求解和轨迹规划仍使用 CPU。
 
 ## 按任务找文件
 
