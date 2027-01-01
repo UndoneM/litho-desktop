@@ -8,13 +8,13 @@ import shutil
 import sys
 from zipfile import ZIP_DEFLATED, ZipFile
 
-import collect_licenses as licenses
+from tools import collect_licenses as licenses
 
 OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])V1\.95(?![A-Za-z0-9]|\.\d)")
 ROOT = licenses.ROOT
 APP = licenses.APP
 OUTPUT = ROOT.parent / "计算光刻工具-1.96"
-HELP = ("README.md", "HANDBOOK.md", "references.md", "AUDIT.md")
+HELP = ("README.md", "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md")
 ARCHIVE = OUTPUT / "LithoDesktop-Windows-x64.zip"
 
 
@@ -24,7 +24,7 @@ def require(path):
 
 
 def examples():
-    import config
+    from litho.core import config
     from main import dump
     from math import exp
 
@@ -65,7 +65,7 @@ def examples():
         "10 物镜标定示例 M1 轴向与 Z4": {"coeff": demo_wave,
             "scan12c": {**single, "scheme": "2", "objective_matrix": sample}},
     }
-    from diagonal_examples import examples as diagonal_presets
+    from litho.imaging.diagonal_examples import examples as diagonal_presets
     presets.update(diagonal_presets())
     # Six cells on each side. Example 17 keeps the same window but stops
     # the array early, making the physical difference between cell and DC visible.
@@ -83,20 +83,23 @@ def examples():
         yield APP / "示例配置" / f"{name}.json", content
 
 
+def document_copies(docs):
+    for src in docs:
+        relative = src.relative_to(ROOT)
+        yield src, APP / relative
+        if src.suffix.lower() == ".md":
+            yield src, APP / "_internal" / relative
+
+
 def verify(docs, samples):
     for path in (APP / (APP.name + ".exe"), APP / "_internal/base_library.zip",
-                 APP / "_internal/gds_preview.exe", APP / "licenses/INDEX.txt"):
+                 APP / "_internal/gds_preview.exe", APP / "_internal/app.ico",
+                 APP / "licenses/INDEX.txt"):
         require(path)
-    for src in docs:
-        dest = APP / src.name
+    for src, dest in document_copies(docs):
         require(dest)
         if dest.read_bytes() != src.read_bytes():
             raise SystemExit(f"文档与源码不一致：{dest}")
-    for name in HELP:
-        internal = APP / "_internal" / name
-        require(internal)
-        if internal.read_bytes() != (ROOT / name).read_bytes():
-            raise SystemExit(f"内置帮助文档与源码不一致：{name}")
     for path, content in samples.items():
         require(path)
         if path.read_text("utf-8") != content:
@@ -143,9 +146,10 @@ def main():
     for key in ("TEMP", "TMP", "TMPDIR"):
         os.environ[key] = str(ROOT / "tmp")
     os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "tmp/matplotlib-v196"))
-    docs = [*sorted(ROOT.glob("*.md")), ROOT / "LICENSE"]
-    for name in ("README.md", "HANDBOOK.md", "references.md", "THIRD_PARTY.md",
-                 "requirements.txt", "app.ico", "LithoDesktop.spec", "main.py"):
+    docs = [*sorted(ROOT.glob("*.md")), *sorted((ROOT / "docs").glob("*.md")), ROOT / "LICENSE"]
+    for name in (*HELP, "CODE_SIGNING.md", "THIRD_PARTY.md", "requirements.txt", "app.ico",
+                 "LithoDesktop.spec", "main.py", "installer.iss", "scripts/build-preview.ps1",
+                 "native/gds_preview.cpp", "tools/bench_reticle.py", "tools/collect_licenses.py"):
         require(ROOT / name)
     for path in docs:
         require(path)
@@ -153,30 +157,37 @@ def main():
     for path in [ROOT / "main.py", *docs]:
         content = path.read_text("utf-8-sig")
         if OLD_VERSION.search(content if path.name == "main.py" else content.partition("\n")[0]):
-            old.append(path.name)
+            old.append(path.relative_to(ROOT).as_posix())
     if old:
         print("请核对旧版标识 V1.95：" + "、".join(old))
     samples = dict(examples())
     if not (args.prepare or args.verify or args.zip):
         print(f"已检查 {len(docs)} 份文档及许可、{len(samples)} 份示例配置。")
         return
+    # 先识别重组前的发布目录，避免 --prepare 在旧程序旁写入新文档。
+    for src in docs:
+        if src.parent == ROOT or (ROOT / src.name).is_file():
+            continue
+        for base in (APP, APP / "_internal"):
+            stale = base / src.name
+            if stale.is_file():
+                raise SystemExit(f"发现旧目录结构的文档，请重新构建：{stale}")
     if args.prepare:
         require(licenses.WORK / "PYZ-00.toc")
         licenses.main()
-        for name in HELP:
-            shutil.copyfile(ROOT / name, APP / "_internal" / name)
-        for src in docs:
-            if src.name not in ("THIRD_PARTY.md", "LICENSE"):
-                shutil.copyfile(src, APP / src.name)
+        for src, dest in document_copies(docs):
+            if dest not in (APP / "THIRD_PARTY.md", APP / "LICENSE"):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dest)
         for path, content in samples.items():
             path.parent.mkdir(exist_ok=True)
             path.write_text(content, encoding="utf-8")
-    import bench_reticle
+    from tools import bench_reticle
     mask_sample = APP / "示例配置" / "09 整版掩模 104x132mm.gds"
     if args.prepare:
         bench_reticle.generate(mask_sample)
     bench_reticle.verify(mask_sample)
-    import objective_matrix_io
+    from litho.scanning import objective_matrix_io
     sample_file = APP / "示例配置" / "10 物镜标定示例 M1 轴向与 Z4.csv"
     spec = json.loads(samples[sample_file.with_suffix(".json")])["scan12c"]["objective_matrix"]
     if args.prepare:

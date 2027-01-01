@@ -14,17 +14,36 @@ if '--smoke-test' in sys.argv: os.environ.setdefault('QT_QPA_PLATFORM','offscree
 from PySide6 import QtWidgets as W, QtGui as G, QtCore as C
 from PySide6.QtCore import Qt
 import numpy as np
-import sampling
-import result_browser
-import layout,source,zernike,config,process,resist,optimize,optics
-from viewer import Viewer
-from analysis_ui import Analysis
-from optimization_ui import Comparison, prepare_result
-import replay_resist, desktop_io
-import ui_terms
-import slit_profile
-from slit_profile_ui import SlitEditor
-from slit_map_ui import SlitMapPanel
+import litho.imaging.sampling as sampling
+import litho.ui.result_browser as result_browser
+import litho.imaging.layout as layout
+import litho.imaging.source as source
+import litho.imaging.zernike as zernike
+import litho.core.config as config
+import litho.imaging.process as process
+import litho.imaging.resist as resist
+import litho.optimization.optimize as optimize
+import litho.imaging.optics as optics
+from litho.ui.viewer import Viewer
+from litho.ui.analysis_ui import Analysis
+from litho.ui.optimization.optimization_ui import Comparison, prepare_result
+import litho.optimization.replay_resist as replay_resist
+import litho.core.desktop_io as desktop_io
+import litho.ui.ui_terms as ui_terms
+import litho.imaging.slit_profile as slit_profile
+from litho.ui.imaging.slit_profile_ui import SlitEditor
+from litho.ui.imaging.slit_map_ui import SlitMapPanel
+
+_EDITOR_MODULES = {
+    'cad_ui': 'litho.cad.cad_ui',
+    'source_ui': 'litho.ui.imaging.source_ui',
+    'wave_ui': 'litho.ui.imaging.wave_ui',
+    'machine_ui': 'litho.ui.machine_ui',
+    'diagonal_ui': 'litho.ui.imaging.diagonal_ui',
+    'reticle_cad': 'litho.cad.reticle_cad',
+    'reticle': 'litho.cad.reticle',
+    'fidelity': 'litho.optimization.fidelity',
+}
 
 STYLE="""
 QWidget {font-size:13px;color:#19334a}
@@ -173,7 +192,7 @@ class Worker(C.QThread):
         try:
             if self.stop.is_set():return
             if self.kind=='orders':
-                from orders_ui import Spectrum
+                from litho.ui.imaging.orders_ui import Spectrum
                 cfg,mask=self.c
                 self.tick.emit(0.,'准备掩模频谱…')
                 self.output=Spectrum(cfg,layout.raster(cfg) if mask is None else mask,
@@ -380,7 +399,7 @@ class Settings(W.QScrollArea):
                  mask_rule='free' if legacy else 'regular',smo_seed='preset' if legacy else 'uniform')
         self.load(c)
     def choose_reference(self):
-        from nxe_gallery import Gallery
+        from litho.ui.imaging.nxe_gallery import Gallery
         combo=self.items['source']
         dialog=Gallery(self,combo.currentData())
         if dialog.exec():
@@ -388,12 +407,12 @@ class Settings(W.QScrollArea):
         dialog.deleteLater()
 
     def preview_reference(self,current):
-        import source
+        import litho.imaging.source as source
         mode=current['source']
         self.nxe_preview.setVisible(mode in source.NXE_MODES)
         key=mode,current['source_count']
         if mode not in source.NXE_MODES or key==self.nxe_key:return
-        import pupil_view
+        import litho.ui.imaging.pupil_view as pupil_view
         pts=source.samples(current)
         image=pupil_view.pupil(pts,pts[:,2].max())
         self.nxe_icon.setPixmap(G.QPixmap.fromImage(image).scaled(86,86,Qt.KeepAspectRatio,Qt.SmoothTransformation))
@@ -741,7 +760,7 @@ class Window(W.QMainWindow):
                 W.QToolTip.showText(focus.mapToGlobal(focus.rect().bottomLeft()),
                                     '此处还有未确认的输入。请先按回车确认，或改回原值后再打开示教。',focus)
                 return
-        from guided_tour import Guide
+        from litho.ui.guided_tour import Guide
         self.settings.scroll_timer.stop()
         self.tour=Guide(self)
         self.tour.begin()
@@ -794,9 +813,9 @@ class Window(W.QMainWindow):
     def _append_scan_page(self, c):
         planning = self.scanTabs.count() == 0
         if planning:
-            from scan_ui import Editor
+            from litho.ui.scanning.scan_ui import Editor
         else:
-            from wafer_ui import Editor
+            from litho.ui.scanning.wafer_ui import Editor
         # Attach before adding controls so Qt styles the widget tree only once.
         scroll = W.QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1008,7 +1027,7 @@ class Window(W.QMainWindow):
     def editor(self,module,config_in=None):
         if self.worker:return
         try:
-            obj=importlib.import_module(module)
+            obj=importlib.import_module(_EDITOR_MODULES[module])
             out=obj.edit(self,config.snapshot(config_in or self.settings.get()))
             if isinstance(out,dict):
                 # Scan panels own a snapshot. Discard it when the shared
@@ -1044,7 +1063,7 @@ class Window(W.QMainWindow):
     def stats(self):
         if self.refreshing or self.refresh_failed:return
         if not self.record:return self.error('请先运行一次曝光。')
-        import metrology_ui
+        import litho.ui.imaging.metrology_ui as metrology_ui
         r=self.record
         metrology_ui.show_stats(self,r['c'],r['goal'],self.current_img,self.current_dose)
     def orders(self):
@@ -1074,7 +1093,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('模型与计量','HANDBOOK.md'),('桌面与网页对照','AUDIT.md'),('参考资料','references.md')]:
+        for name,file in [('使用说明','README.md'),('模型与计量','docs/HANDBOOK.md'),('桌面与网页对照','docs/AUDIT.md'),('参考资料','docs/references.md')]:
             view=W.QTextBrowser();view.setOpenExternalLinks(True);view.document().setDocumentMargin(22)
             view.setMarkdown((ROOT/file).read_text('utf-8-sig'));t.addTab(view,name)
         dlg.exec();dlg.deleteLater()
@@ -1134,7 +1153,7 @@ class Window(W.QMainWindow):
         if kind=='single':self.log(f"固定离焦 {c['focus']:g} nm · 固定剂量 {c['dose']:g} mJ/cm²")
         diag=dict(c,focus_span=0.,focus_steps=1,dose_mode='fixed') if kind=='single' else c
         if kind=='opt' and c['smo_on'] and c['smo_mode'] in ('grid','annulus'):
-            import illumination_solve as illum
+            import litho.optimization.illumination_solve as illum
             self.log(self.settings.smo_hint.text())
             try:
                 pool=illum.basis(c['smo_mode'])
@@ -1168,7 +1187,7 @@ class Window(W.QMainWindow):
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
             elif w.kind=='orders':
-                import orders_ui
+                import litho.ui.imaging.orders_ui as orders_ui
                 orders_ui.show_orders(self,*w.c,data=w.output,combined=True)
                 self.status.setText(f"已打开一维理想线栅 · {len(w.output.op.beams)} 个照明方向")
             elif w.kind=='section':
@@ -1388,16 +1407,43 @@ def app():
     q=W.QApplication.instance() or W.QApplication(sys.argv)
     q.styleHints().setColorScheme(Qt.ColorScheme.Light)
     q.setFont(G.QFont('Microsoft YaHei UI',10));q.setApplicationName('计算光刻工具');q.setStyle('Fusion');q.setStyleSheet(STYLE)
-    import window_chrome
+    import litho.ui.window_chrome as window_chrome
     window_chrome.install(q)
     return q
 def smoke(q,w):
-    for module in ('diagonal_ui','objective_matrix_ui','objective_matrix_io','machine_ui','cad_ui','wave_ui','source_ui','scan_ui','wafer_ui','wafer_imaging','wafer_inputs','gds_ui','reticle_cad','scan_track3d','scan_nce3d','mirror_series','mirror_scene','mirror_curves','mirror_playback','drc_ui','metrology_ui','fidelity','orders_ui'):
+    for module in (
+        'litho.ui.imaging.diagonal_ui',
+        'litho.ui.scanning.objective_matrix_ui',
+        'litho.scanning.objective_matrix_io',
+        'litho.ui.machine_ui',
+        'litho.cad.cad_ui',
+        'litho.ui.imaging.wave_ui',
+        'litho.ui.imaging.source_ui',
+        'litho.ui.scanning.scan_ui',
+        'litho.ui.scanning.wafer_ui',
+        'litho.scanning.wafer_imaging',
+        'litho.scanning.wafer_inputs',
+        'litho.cad.gds_ui',
+        'litho.cad.reticle_cad',
+        'litho.ui.scanning.scan_track3d',
+        'litho.ui.scanning.scan_nce3d',
+        'litho.scanning.mirror_series',
+        'litho.ui.scanning.mirror_scene',
+        'litho.ui.scanning.mirror_curves',
+        'litho.ui.scanning.mirror_playback',
+        'litho.cad.drc_ui',
+        'litho.ui.imaging.metrology_ui',
+        'litho.optimization.fidelity',
+        'litho.ui.imaging.orders_ui',
+    ):
         importlib.import_module(module)
-    for f in ['README.md','references.md','HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
+    for f in ['README.md','docs/references.md','docs/HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
     c=config.defaults()
     # A packaged calibration must survive a MAT round trip and reach ETC.
-    import objective_matrix as om, objective_matrix_io as matrix_io, etc_optics, tempfile
+    import litho.scanning.objective_matrix as om
+    import litho.scanning.objective_matrix_io as matrix_io
+    import litho.scanning.etc_optics as etc_optics
+    import tempfile
     with tempfile.TemporaryDirectory() as folder:
         a=np.zeros((64, 30))
         a[3, 2]=.02
@@ -1407,7 +1453,7 @@ def smoke(q,w):
         result=etc_optics.prepare({},dict(scheme="3",objective_matrix=spec),[0.],[0.],[1.])
         assert result.sensitivity[0,0,3,2]==1.
     # 验证打包后的 GDS 读取进程能启动、应答并退出。
-    import gds_ui
+    import litho.cad.gds_ui as gds_ui
     with tempfile.TemporaryDirectory() as folder:
         path=Path(folder)/"测试.gds"
         gds_ui.write_gds(path,c)
@@ -1450,7 +1496,7 @@ def smoke(q,w):
     assert w.settings.get()['slit_map']==matrix and not w.settings.slit.isVisible()
     w.settings.load(config.defaults());w.settings.sections[3][0].setChecked(False)
     assert 'Edge Placement Error' in w.view.metrics.horizontalHeaderItem(2).toolTip()
-    import reticle_cad
+    import litho.cad.reticle_cad as reticle_cad
     with tempfile.TemporaryDirectory() as folder:
         path=Path(folder)/"整版.gds"
         gds_ui.write_gds(path,c,mag=4.)
@@ -1473,7 +1519,7 @@ def smoke(q,w):
     a=calculate(c,'single',lambda *_:None,lambda:False)
     w.present(a)
     # Exercise the frozen diffraction worker and verify the weighted pupil power.
-    import orders_ui
+    import litho.ui.imaging.orders_ui as orders_ui
     w.orders()
     deadline=time.monotonic()+35
     while time.monotonic()<deadline:
@@ -1561,7 +1607,8 @@ def smoke(q,w):
     player.choose(6)
     assert player.scene.selected == 6 and player.play.isEnabled()
     assert not player.grab().isNull() and player.scene._targets
-    import reticle,scan
+    import litho.cad.reticle as reticle
+    import litho.scanning.scan as scan
     assert reticle.tile(c)['mag']==c['mag']
     assert scan.run(dict(c,scan12c={'extent':'single'})) is not None
     w.close()

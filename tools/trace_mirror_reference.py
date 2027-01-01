@@ -1,8 +1,8 @@
 """Reproduce the CN114217512B six-mirror reference for a 3D viewer (mm, NumPy only).
 
-    python -B tools/trace_mirror_reference.py --check
-    python -B tools/trace_mirror_reference.py --json
-    python -B tools/trace_mirror_reference.py --literal
+    python -B -m tools.trace_mirror_reference --check
+    python -B -m tools.trace_mirror_reference --json
+    python -B -m tools.trace_mirror_reference --literal
 
 No project imports, network or file output. Camera-independent right-handed XYZ:
 mask z=0, +Z toward wafer, +Y up in Fig. 3, X across the slit. All six parent

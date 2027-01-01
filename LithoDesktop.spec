@@ -31,21 +31,49 @@ version_info = VSVersionInfo(
     ],
 )
 
-resources = ("HANDBOOK.md", "references.md", "README.md", "AUDIT.md", "app.ico")
+resources = [root / "app.ico", *sorted(root.glob("*.md")), *sorted((root / "docs").glob("*.md"))]
 
 # 也收集按需打开的编辑器和计算模块，避免缺失模块时仍生成看似成功的包。
 modules = (
-    "window_chrome", "layout", "source", "nxe3400", "nxe_gallery", "zernike", "optics", "resist", "optimize", "process",
-    "guided_tour", "tour_imaging", "tour_optimization", "tour_scan",
-    "ui_terms", "slit_profile", "slit_profile_ui", "slit_map_ui", "cad_ui", "source_ui", "wave_ui", "machine_ui", "analysis_ui", "scan", "scan_ui", "scan_track3d", "scan_nce3d",
-    "mirror_series", "mirror_curves", "mirror_scene", "mirror_playback",
-    "objective_matrix", "objective_matrix_io", "objective_matrix_ui", "etc_optics",
-    "exact_orders", "grid_orders", "order_modes_ui", "strict_plot", "order_axes", "diagonal_examples", "diagonal_ui", "pupil_orders", "all_orders_ui", "desktop_io", "replay_resist", "result_browser", "wafer_ui", "wafer_imaging", "wafer_inputs", "fidelity", "metrology_ui",
-    "orders_ui", "optimization_ui", "gds_ui", "gds_window", "gds_worker", "gds_preview_ui",
-    "gds_compat", "gds_navigation", "gds_lod", "gds_patch", "gds_save", "reticle_cad", "reticle_fullscreen", "reticle_worker", "drc_ui",
+    "litho.core.config", "litho.core.desktop_io", "litho.core.machine", "litho.core.project_io",
+    "litho.imaging.diagonal_examples", "litho.imaging.exact_orders", "litho.imaging.grid_orders",
+    "litho.imaging.layout", "litho.imaging.nxe3400", "litho.imaging.optics",
+    "litho.imaging.order_axes", "litho.imaging.process", "litho.imaging.pupil_orders",
+    "litho.imaging.resist", "litho.imaging.sampling", "litho.imaging.slit_profile",
+    "litho.imaging.source", "litho.imaging.zernike",
+    "litho.optimization.assist_rules", "litho.optimization.fidelity",
+    "litho.optimization.illumination_solve", "litho.optimization.mask_rules",
+    "litho.optimization.optimize", "litho.optimization.replay_resist",
+    "litho.optimization.segment_opc", "litho.optimization.sraf_check",
+    "litho.scanning.etc_optics", "litho.scanning.mirror_series", "litho.scanning.objective_matrix",
+    "litho.scanning.objective_matrix_io", "litho.scanning.scan", "litho.scanning.scatter_surface",
+    "litho.scanning.wafer_imaging", "litho.scanning.wafer_inputs",
+    "litho.cad.cad_ui", "litho.cad.drc_ui", "litho.cad.gds_compat", "litho.cad.gds_lod",
+    "litho.cad.gds_navigation", "litho.cad.gds_patch", "litho.cad.gds_preview_ui",
+    "litho.cad.gds_save", "litho.cad.gds_ui", "litho.cad.gds_window", "litho.cad.gds_worker",
+    "litho.cad.reticle", "litho.cad.reticle_cad", "litho.cad.reticle_fullscreen",
+    "litho.cad.reticle_worker",
+    "litho.ui.analysis_ui", "litho.ui.guided_tour", "litho.ui.machine_ui",
+    "litho.ui.result_browser", "litho.ui.strict_plot", "litho.ui.tour_imaging",
+    "litho.ui.tour_optimization", "litho.ui.tour_scan", "litho.ui.ui_terms", "litho.ui.viewer",
+    "litho.ui.window_chrome",
+    "litho.ui.imaging.all_orders_ui", "litho.ui.imaging.diagonal_ui",
+    "litho.ui.imaging.metrology_ui", "litho.ui.imaging.nxe_gallery",
+    "litho.ui.imaging.order_modes_ui", "litho.ui.imaging.orders_ui", "litho.ui.imaging.pupil_view",
+    "litho.ui.imaging.slit_map_ui", "litho.ui.imaging.slit_profile_ui",
+    "litho.ui.imaging.source_ui", "litho.ui.imaging.wave_ui",
+    "litho.ui.scanning.mirror_curves", "litho.ui.scanning.mirror_playback",
+    "litho.ui.scanning.mirror_scene", "litho.ui.scanning.objective_matrix_ui",
+    "litho.ui.scanning.scan_nce3d", "litho.ui.scanning.scan_track3d", "litho.ui.scanning.scan_ui",
+    "litho.ui.scanning.wafer_ui",
+    "litho.ui.optimization.optimization_ui",
 )
 preview = "tmp/native/gds_preview.exe"
-required = [preview, *resources, *(f"{module}.py" for module in modules)]
+required = [
+    "main.py", preview, "app.ico", "README.md", "CODE_SIGNING.md", "THIRD_PARTY.md",
+    "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
+    *(module.replace(".", "/") + ".py" for module in modules),
+]
 missing = [file for file in required if not (root / file).is_file()]
 if missing:
     raise SystemExit("缺少发布文件 " + ", ".join(missing))
@@ -55,7 +83,7 @@ a = Analysis(
     pathex=[str(root), str(root / ".deps")],
     # onedir 模式下 "." 对应运行时的 sys._MEIPASS。
     binaries=[(str(root / preview), ".")],
-    datas=[(str(root / file), ".") for file in resources],
+    datas=[(str(file), str(file.parent.relative_to(root))) for file in resources],
     hiddenimports=[*modules, "gdstk", "pyqtgraph", "scipy.fft", "scipy.ndimage",
                    "scipy.special", "scipy.optimize"],
     hooksconfig={"matplotlib": {"backends": ["QtAgg"]}},

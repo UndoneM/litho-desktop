@@ -44,7 +44,9 @@ try {
     & $Python -c "import PyInstaller, PySide6.QtWidgets, pyqtgraph, numpy, scipy, h5py, gdstk, matplotlib.backends.backend_qtagg"
     if ($LASTEXITCODE -ne 0) { throw '打包依赖或应用依赖无法导入。' }
 
-    & "$PSScriptRoot\build-preview.ps1"
+    & $Python -B .\package_release.py --check
+    if ($LASTEXITCODE -ne 0) { throw '发布输入检查失败。' }
+    & "$PSScriptRoot\scripts\build-preview.ps1"
     # 仅在收集动态库时隔离 PATH，避免其他应用的同名 DLL 混入安装包。
     $pythonExe = (Get-Command -Name $Python -CommandType Application | Select-Object -First 1).Source
     $pythonDir = Split-Path -Parent $pythonExe
