@@ -685,7 +685,7 @@ class Window(W.QMainWindow):
         for t,f in [('整版 GDS',lambda:self.editor('reticle_cad')),('整版导航',lambda:self.editor('reticle')),('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
             btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
         self.pupil_preview=button('瞳面预览',self.preview_pupil)
-        self.pupil_preview.setToolTip('预览当前设置的照明分布，可用当前掩模进一步计算入瞳和出瞳功率。')
+        self.pupil_preview.setToolTip('查看照明热图、原始光点和切趾分布。精算可对照当前掩模的入瞳和出瞳功率。')
         quick.addWidget(self.pupil_preview);self.editables.append(self.pupil_preview)
         self.unlock=button('改用当前图为目标',self.unfreeze)
         self.unlock.setToolTip('解除原目标锁定，把当前辅助图形也作为需要印出的设计。')
@@ -720,7 +720,7 @@ class Window(W.QMainWindow):
         self.budget_btn.setStyleSheet('QPushButton{background:#e0f1ef;color:#006762;border:1px solid #83bdb5;font-weight:600} QPushButton:hover{background:#c5e9e3} QPushButton:disabled{color:#718d8c}')
         self.budget_btn.hide()
         self.pupil_btn=button('瞳面能量',self.inspect_pupil)
-        self.pupil_btn.setToolTip('查看本次曝光实际使用的照明、掩模衍射和投影瞳功率。')
+        self.pupil_btn.setToolTip('按曝光时的设置对照照明、入瞳和出瞳热图，单独查看切趾分布。')
         self.pupil_btn.hide()
         self.rcwa_btn=button('RCWA 判定',self.inspect_rcwa)
         self.rcwa_btn.setAccessibleName('RCWA 判定')
@@ -1242,7 +1242,7 @@ class Window(W.QMainWindow):
         from litho.ui.imaging import pupil_energy_ui
         report=self.record['result'].get('pupil_energy')
         if report is not None:
-            pupil_energy_ui.show(self,self.record['c'],report)
+            pupil_energy_ui.show(self,self.record['c'],report,stale=self.stale)
     def orders(self):
         if self.worker or self.closing:return
         if self.record and not self.stale:

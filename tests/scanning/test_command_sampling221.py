@@ -22,7 +22,7 @@ _HEADER = ("sample_id time_ms field_id phase segment_id tau "
 
 class CommandSampling221(unittest.TestCase):
     def setUp(self):
-        root = TMP / "v227"
+        root = TMP / "v228"
         root.mkdir(parents=True, exist_ok=True)
         temp = TemporaryDirectory(dir=root)
         self.addCleanup(temp.cleanup)

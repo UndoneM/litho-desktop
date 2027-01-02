@@ -1,12 +1,16 @@
-# 计算光刻研究工具 V2.27 · Windows
+# 计算光刻研究工具 V2.28 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.27 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.28 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
+
+## 瞳面上哪里光多，哪里透光好
+
+点「瞳面预览」或在曝光后点「瞳面能量」。**能量热图**显示光集中在哪些方向，**原始光点**可核对真实采样位置。切到**切趾分布**，左图看强度，右图看振幅。默认边缘振幅为中心的 95%，对应强度为 90.25%。读数时注意各图色标下限，也可以勾选「从零着色」。[读图及导出说明](docs/RESEARCH_22.md#瞳面能量从哪里来)
 
 ## RCWA 结果可信到什么程度
 

@@ -54,6 +54,28 @@ def _number(value, name, lo=-np.inf, hi=np.inf):
     return v
 
 
+def _pupil_parameters(c):
+    edge = _number(c.get("apo_edge", .95), "apo_edge", 0, 1) if c.get("apo_on", True) else 1
+    if c.get("pupil_map") is not None and c.get("pupil_on", True):
+        p = np.array(c["pupil_map"], dtype=float)
+        if p.size:
+            if p.ndim != 2 or not np.isfinite(p).all() or p.min() < 0:
+                raise ValueError("瞳振幅须为非负有限二维表")
+            return edge, p
+    return edge, None
+
+
+def _pupil_factors(edge, pupil, x, y):
+    """成像和瞳图共用的解析与实测振幅。通光范围由调用方裁剪。"""
+    analytic = 1 - (1-edge)*np.minimum(1, x*x+y*y)
+    if pupil is None:
+        return analytic, None
+    rows, cols = pupil.shape
+    measured = map_coordinates(pupil, [(y+1)*(rows-1)/2, (x+1)*(cols-1)/2],
+                               order=1, mode="nearest")
+    return analytic, measured
+
+
 def _shadow(mask, c, pitch):
     """单侧几何遮挡，沿入射方向取振幅模的滑动最小值，保留当地相位。
     高度按掩模侧输入，经倍率折算为晶圆侧阴影。忽略出射角、边壁和衍射耦合。
@@ -138,14 +160,7 @@ class Optics:
             self._check()
         del spectrum
         self.pol = c.get("polarization", "scalar")
-        self.edge = _number(c.get("apo_edge", .95), "apo_edge", 0, 1) if c.get("apo_on", True) else 1
-        self.pupil = None
-        if c.get("pupil_map") is not None and c.get("pupil_on", True):
-            p = np.array(c["pupil_map"], dtype=float)
-            if p.size:
-                if p.ndim != 2 or not np.isfinite(p).all() or p.min() < 0:
-                    raise ValueError("瞳振幅须为非负有限二维表")
-                self.pupil = p
+        self.edge, self.pupil = _pupil_parameters(c)
         self.beams = np.array(source.samples(c), dtype=float, copy=True)
         # 显式传入场点的扫描引擎只算该点。普通曝光按正权狭缝位置分别追迹。
         self._field_resolved = slit_fields.field_resolved(c)
@@ -216,11 +231,9 @@ class Optics:
             raise InterruptedError("成像已取消")
 
     def _amp(self, x, y):
-        a = 1 - (1-self.edge)*np.minimum(1, x*x+y*y)
-        if self.pupil is not None:
-            rows, cols = self.pupil.shape
-            a *= map_coordinates(self.pupil, [(y+1)*(rows-1)/2, (x+1)*(cols-1)/2],
-                                 order=1, mode="nearest")
+        a, measured = _pupil_factors(self.edge, self.pupil, x, y)
+        if measured is not None:
+            a *= measured
         return a
 
     def _prefetch(self, indices):

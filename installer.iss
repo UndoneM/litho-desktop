@@ -1,5 +1,5 @@
 ﻿#define Product "计算光刻研究工具"
-#define Version "2.27"
+#define Version "2.28"
 #define ExeName Product + ".exe"
 
 [Setup]
@@ -10,7 +10,7 @@ AppVerName={#Product} V{#Version}
 VersionInfoVersion={#Version}.0.0
 VersionInfoProductName={#Product}
 PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\LithoDesktop-v227
+DefaultDirName={localappdata}\Programs\LithoDesktop-v228
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
 AlwaysShowDirOnReadyPage=yes
@@ -34,7 +34,7 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "dist-v227\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist-v228\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\{#Product}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"

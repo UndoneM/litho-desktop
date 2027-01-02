@@ -82,6 +82,7 @@ class DriftWindow(unittest.TestCase):
                              ["preview","calculate","exposure"])
             self.assertIs(saved,w.record)
             self.assertIs(result.args[2],report)
+            self.assertTrue(result.kwargs["stale"])
             self.assertTrue(w.stale)
         with patch.object(main.update_ui,"show") as check:
             w.update_btn.click()

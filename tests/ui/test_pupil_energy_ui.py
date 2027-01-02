@@ -43,9 +43,12 @@ class PupilEnergyUI(unittest.TestCase):
     def setUpClass(cls):
         cls.app = W.QApplication.instance() or W.QApplication([])
 
-    def dialog(self, report, preview=False):
+    def dialog(self, report, preview=False, *, tab=1, **params):
         c = dict(na=.33, wavelength=13.5, source="ring")
+        c.update(params)
         d = ui.PupilEnergyDialog(None, c, report, preview=preview)
+        self.assertEqual(d.tabs.currentIndex(), 0)
+        d.tabs.setCurrentIndex(tab)
         self.addCleanup(d.deleteLater)
         self.addCleanup(d.close)
         d.setAttribute(C.Qt.WA_DontShowOnScreen)
@@ -56,7 +59,7 @@ class PupilEnergyUI(unittest.TestCase):
 
     def test_preview_draft_and_exposure_are_distinct(self):
         fast = self.dialog(_report(True), preview=True)
-        self.assertIn("仅照明", fast.mode)
+        self.assertIn("快速预览", fast.mode)
         self.assertTrue(fast.view.isHidden())
         self.assertTrue(fast.common.isHidden())
         self.assertTrue(fast.run.isVisible())
@@ -216,6 +219,81 @@ class PupilEnergyUI(unittest.TestCase):
                 fast.csv.click()
             header = path.with_suffix(".csv").read_text(encoding="utf-8-sig").splitlines()[0]
             self.assertEqual(header, "x,y,source")
+
+    def test_density_shows_same_integral_with_different_widths(self):
+        from litho.imaging.pupil_energy import source_preview
+        r = source_preview(dict(source="custom", source_points=[[-.5, .25, 2], [0, -1., 1]]))
+        d = self.dialog(r, preview=True, tab=0)
+        card, = d.cards
+        peak = card.peak
+        base = card.stats
+        self.assertEqual(card.sigma, .035)
+        self.assertAlmostEqual(card.values.sum()/256**2, 1.)
+        d.blur.setCurrentIndex(2)
+        self.assertLess(card.peak, peak)
+        self.assertAlmostEqual(card.values.sum()/256**2, 1.)
+        self.assertEqual(base, card.stats)
+        card.grab()
+        _hover(card, card.box.center())
+        self.assertIn("密度", d.readout.text())
+        d.tabs.setCurrentIndex(1)
+        self.assertIs(card.values, r["source"])
+        self.assertIsNone(card.sigma)
+        self.assertEqual(card.stats, base)
+        self.assertEqual(card.limit, float(r["source"].max()))
+        d.tabs.setCurrentIndex(0)
+        self.assertEqual(card.sigma, .065)
+        self.assertIsNot(card.values, r["source"])
+
+    def test_apodization_is_accessible_before_exposure_and_does_not_need_light(self):
+        d = self.dialog(_report(True), preview=True, tab=2)
+        self.assertTrue(d.run.isVisible())
+        self.assertTrue(d.scale.isHidden())
+        self.assertTrue(d.blur.isHidden())
+        self.assertTrue(d.part.isHidden())
+        self.assertEqual(d.visible_cards, d.apo_cards)
+        intensity, amplitude = d.apo_cards
+        self.assertAlmostEqual(amplitude.minimum, .95)
+        self.assertAlmostEqual(intensity.floor, .9025)
+        self.assertEqual(intensity.values[2, 2], 1.)
+        intensity.grab()
+        _hover(intensity, intensity.box.center())
+        self.assertIn("强度 100.0000%", d.readout.text())
+        _hover(intensity, intensity.box.topLeft())
+        self.assertEqual(d.readout.text(), ui._APO_HINT)
+        d.absolute.click()
+        self.assertEqual(intensity.floor, 0.)
+        self.assertEqual(intensity.limit, 1.)
+        self.assertFalse(d._png().isNull())
+        d.tabs.setCurrentIndex(0)
+        self.assertEqual(d.visible_cards, d.cards)
+
+    def test_measured_analytic_product_does_not_change_raw_exports(self):
+        r = _report()
+        d = self.dialog(r, tab=2, apo_edge=.8, pupil_map=[[.3,.3],[.7,.7]])
+        self.assertTrue(d.part.isVisible())
+        intensity, amplitude = d.apo_cards
+        self.assertAlmostEqual(intensity.values[-1, 2], (.8*.7)**2)
+        self.assertAlmostEqual(amplitude.values[0, 2], .8*.3)
+        for part, edge in (("analytic", .8), ("pupil", .7), ("intensity", .8*.7)):
+            d.part.setCurrentIndex(d.part.findData(part))
+            self.assertAlmostEqual(intensity.values[-1,2], edge**2)
+            self.assertAlmostEqual(amplitude.values[-1,2], edge)
+        output = C.QBuffer()
+        output.open(C.QIODevice.WriteOnly)
+        d._csv(output)
+        rows = list(csv.DictReader(bytes(output.data()).decode("utf-8-sig").splitlines()))
+        self.assertAlmostEqual(float(rows[22]["amplitude"]), .56)
+        self.assertAlmostEqual(float(rows[22]["intensity"]), .56**2)
+        d.tabs.setCurrentIndex(0)
+        self.assertIs(d.cards[0].data, r["source"])
+        self.assertTrue(d.common.isVisible())
+        self.assertEqual(d.visible_cards, d.cards)
+        d.resize(560, 390)
+        for tab in (0, 1, 2):
+            d.tabs.setCurrentIndex(tab)
+            self.app.processEvents()
+            self.assertEqual(d.area.horizontalScrollBar().maximum(), 0)
 
     def test_export_cancel_and_failure_keep_window_open(self):
         d = self.dialog(_report(), preview=True)

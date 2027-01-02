@@ -13,7 +13,7 @@ $app = Join-Path $repo ("dist-v{0}\{1}" -f $version.Replace('.', '').PadRight(3,
 $output = Join-Path (Split-Path -Parent $repo) "$product-$version"
 $setup = 'LithoDesktop-Setup-x64.exe'
 $portable = 'LithoDesktop-Windows-x64.zip'
-$target = Join-Path $repo "tmp\v227\signing-input\$Stage"
+$target = Join-Path $repo "tmp\v228\signing-input\$Stage"
 if (Test-Path -LiteralPath $target) { throw "Use a clean signing workspace: $target" }
 $files = [ordered]@{}
 if ($Stage -in 'App', 'CheckZip', 'Final') {
