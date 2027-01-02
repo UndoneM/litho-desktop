@@ -13,7 +13,7 @@ from scipy import fft
 from scipy.ndimage import minimum_filter1d, map_coordinates
 import litho.imaging.source as source
 import litho.imaging.zernike as zernike
-from litho.imaging import compute_backend
+from litho.imaging import compute_backend, slit_fields
 
 _TAU = 2 * np.pi
 
@@ -148,14 +148,10 @@ class Optics:
                 self.pupil = p
         self.beams = np.array(source.samples(c), dtype=float, copy=True)
         # 显式传入场点的扫描引擎只算该点。普通曝光按正权狭缝位置分别追迹。
-        self._field_resolved = bool(c.get("dynamic_coating") and c.get("tmm_on")
-                and c.get("scan_on", True) and "_slit_pos" not in c
-                and not (c.get("jones_on", True) and c.get("jones_map") is not None
-                         and len(c["jones_map"])))
+        self._field_resolved = slit_fields.field_resolved(c)
         self._field_vectors = {}
         if self._field_resolved:
-            c = dict(c, _field_x_mm=c.get("_field_x_mm", (c.get("slit_column",7)-7)*2.
-                     if c.get("slit_map_on") else 0.))
+            c = dict(c, _field_x_mm=c.get("_field_x_mm", slit_fields.column_x_mm(c)))
         x, y, w = self.beams.T
         self.clear_by_source = self._amp(x, y)**2
         if (c.get("em_on") or c.get("jones_on") or c.get("tmm_on") or
@@ -173,10 +169,10 @@ class Optics:
                           ("drift_x", "drift_y", "scan_tilt")])
         for pos, weight, coeff in zernike.fields(c):
             if weight:
-                if c.get("trace_on") and not c.get("_trace_applied"):
-                    from .mirror_trace import wave_delta
-                    xmm = (c.get("slit_column", 7)-7)*2. if c.get("slit_map_on") else 0.
-                    coeff = np.asarray(coeff) + wave_delta(c, xmm, pos)
+                # 单场曝光关闭扫描后仍用原位置追迹并计算三轴漂移。
+                pos = c.get("_slit_field_pos", pos)
+                if slit_fields.trace_enabled(c):
+                    coeff = np.asarray(coeff) + slit_fields.trace_coeff(c, pos)
                 # 除活塞外其余系数相同且漂移相同的视场可合并。
                 key = ((0., *coeff[1:]), *tuple(pos*drift))
                 if self._field_resolved:

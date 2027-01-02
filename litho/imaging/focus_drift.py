@@ -81,6 +81,9 @@ def compare(c, mask, focus, *, progress, cancel):
     if not c.get("tmm_on") or measured_pupil(c):
         raise ValueError("仅在六镜投影镀膜实际参与成像时可以关闭它做对照。")
     cfg = dict(c, tmm_on=False)
+    # 启用 TMM 时 scalar 也按非偏振矢量传播。关闭镀膜不能同时改变传播模型。
+    if c.get("polarization", "scalar") == "scalar":
+        cfg["polarization"] = "unpolarized"
     op = Optics(cfg, mask, cancel=cancel)
     centers = []
     probe = h_probe(cfg)

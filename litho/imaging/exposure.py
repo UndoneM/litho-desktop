@@ -4,7 +4,7 @@ import time
 import numpy as np
 
 from litho.core import config, precision
-from litho.imaging import compute_backend, focus_drift, layout, optics, process
+from litho.imaging import compute_backend, focus_drift, layout, optics, process, slit_budget
 from litho.optimization import optimize
 
 
@@ -52,6 +52,8 @@ def calculate(c,kind,notify,stop):
     offset=.68 if opt is not None else 0
     result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal,assist_mask=bars)
     if stop():raise InterruptedError()
+    budget=result['slit_budget']=slit_budget.geometry(cfg,stop)
+    notify(1.,f"光学虚化 · 近轴解析 · 配置焦面 {cfg['focus']:+g} nm · "+slit_budget.brief(budget))
     if len(result['focus']) > 1:
         centers=focus_drift.measure(result['images'],cfg['size'],stop)
         result['centroid_nm']=centers

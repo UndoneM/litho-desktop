@@ -23,7 +23,7 @@ import litho.core.config as config
 from litho.core import precision, simulation_host
 from litho.core.compute_priority import compute_priority
 from litho.imaging.exposure import calculate, axial_stack, execute
-from litho.imaging import focus_drift
+from litho.imaging import focus_drift, slit_budget
 from litho.imaging import compute_backend
 from litho.ui.model_bar import ModelBar
 import litho.imaging.process as process
@@ -160,7 +160,9 @@ class Worker(C.QThread):
     def _compute(self):
         try:
             if self.stop.is_set():return
-            if self.kind=='drift':
+            if self.kind=='budget':
+                self.output=simulation_host.run(slit_budget.analyze,self.c,self.tick.emit,self.stop.is_set)
+            elif self.kind=='drift':
                 args=(self.c['c'],self.c['mask'],self.c['result']['focus'])
                 self.output=simulation_host.run(focus_drift.compare,args,self.tick.emit,self.stop.is_set)
             elif self.kind=='orders':
@@ -594,7 +596,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.24');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.25');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -698,8 +700,12 @@ class Window(W.QMainWindow):
         self.drift_btn=button('穿焦漂移',self.inspect_drift)
         self.drift_btn.setToolTip('查看空中像重心随离焦的变化，可与关闭六镜投影镀膜的结果对照。')
         self.drift_btn.hide()
+        self.budget_btn=button('光学虚化',self.inspect_budget)
+        self.budget_btn.setAccessibleName('光学虚化')
+        self.budget_btn.setStyleSheet('QPushButton{background:#e0f1ef;color:#006762;border:1px solid #83bdb5;font-weight:600} QPushButton:hover{background:#c5e9e3} QPushButton:disabled{color:#718d8c}')
+        self.budget_btn.hide()
         strip=W.QHBoxLayout()
-        strip.addWidget(self.integration,1);strip.addWidget(self.drift_btn)
+        strip.addWidget(self.integration,1);strip.addWidget(self.drift_btn);strip.addWidget(self.budget_btn)
         panel.addLayout(strip)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
         # Reserve room for the panel headers, coordinate readouts and axes.
@@ -982,7 +988,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻研究工具 V2.24    ·    '+self.nav.tabText(i))
+        self.setWindowTitle('计算光刻研究工具 V2.25    ·    '+self.nav.tabText(i))
         self.chip_btn.setVisible(i==0)
         if i==2:
             self._open_scan()
@@ -1006,7 +1012,8 @@ class Window(W.QMainWindow):
             self.empty.setText('选择版图和照明后，点击右下角的「单焦面曝光」或「运行扫焦」。' if i==0 else '选择 SMO、OPC 或 SRAF，可独立或组合运行。\n\n运行后可对比版图、光源和显影结果。')
     def display(self,ready):
         self.empty.setVisible(not ready)
-        if not ready:self.drift_btn.hide()
+        if not ready:
+            self.drift_btn.hide();self.budget_btn.hide()
         for w in (self.tabs,self.stats_box,self.integration,self.summary,self.browse):w.setVisible(ready)
     def mark(self):
         self._revision+=1
@@ -1209,7 +1216,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('V2.24 研究功能','docs/RESEARCH_22.md'),
+        for name,file in [('使用说明','README.md'),('V2.25 研究功能','docs/RESEARCH_22.md'),
                           ('掩模缺陷','docs/MASK_PHYSICS.md'),('制造规则','docs/MRC.md'),
                           ('逆向光刻','docs/ILT.md'),('全芯片分块','docs/CHIP_BATCH.md'),
                           ('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),
@@ -1240,11 +1247,42 @@ class Window(W.QMainWindow):
         self.file_actions[1].setEnabled(self.file_task is None)
         self.stats_btn.setEnabled(ready and self.record is not None)
         self.drift_btn.setEnabled(ready and self.record is not None)
+        self.budget_btn.setEnabled(ready and self.record is not None)
         self.view.compute.setEnabled(ready)
         self.view.setEnabled(not (self.refreshing or self.refresh_failed))
     def _browse_previous(self):
         return bool(self.worker and self.worker.kind in ('single','process','opt')
                     and self.waiting_worker is None and self.record and not self.closing)
+    def _budget_caption(self):
+        r=self.record['result']
+        if 'slit_budget' not in r:return
+        f=self.current_focus
+        optical=r.get('slit_optical')
+        if optical and optical['focus_nm']==f:
+            report=optical
+            name='图案衍射'
+        else:
+            report=slit_budget.at_focus(r['slit_budget'],f)
+            name='满瞳近轴'
+        self.budget_btn.setText('光学虚化 · '+name)
+        self.budget_btn.setToolTip(name+f' · 读出焦面 {f:+g} nm\n'+slit_budget.brief(report)
+            +'\n查看各点光强、XYZ、各项贡献和综合虚化。可按实际掩模逐点复算衍射。')
+    def inspect_budget(self):
+        if (not self.record or self.mode==2 or self.worker or self.closing or self.refreshing
+                or self.refresh_failed or 'slit_budget' not in self.record['result']):return
+        from litho.ui.imaging import slit_budget_ui
+        rec=self.record
+        focus=self.current_focus
+        opts=slit_budget_ui.show(self,rec,focus)
+        if not opts or self.closing or rec is not self.record:return
+        span,steps=opts
+        self.log(f'光学虚化 · 逐点衍射 · 读出焦面 {focus:+g} nm · 扫焦 ±{span:g} nm × {steps} 点')
+        self.enable(False);self.progress.setValue(0)
+        self.status.setText('准备逐点衍射复算…')
+        args=(rec['c'],rec['mask'],focus,span,steps,self.current_img)
+        w=self.worker=Worker(args,'budget',self)
+        w.tick.connect(self.progress_update);w.finished.connect(self.complete)
+        w.start()
     def inspect_drift(self):
         if (not self.record or self.worker or self.closing or self.mode==2
                 or 'centroid_nm' not in self.record['result']):return
@@ -1330,6 +1368,14 @@ class Window(W.QMainWindow):
             if w.error:
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
+            elif w.kind=='budget':
+                self.record['result']['slit_optical']=w.output
+                msg=f"逐点衍射 · 焦面 {w.output['focus_nm']:+g} nm · "+slit_budget.brief(w.output)
+                if self.stale:msg+=' · 当前设置已改动，使用上次曝光参数。'
+                self.record['log']=self.record.get('log','')+'\n'+msg
+                self._budget_caption()
+                self.status.setText(msg);self.progress.setValue(1000)
+                if not self.closing:C.QTimer.singleShot(0,self.inspect_budget)
             elif w.kind=='drift':
                 result=self.record['result']
                 result.update(w.output)
@@ -1369,6 +1415,7 @@ class Window(W.QMainWindow):
         self.display(True);self.record=record;self.stale=False
         c=record['c'];r=record['result'];opt=record['opt']
         self.drift_btn.setVisible('centroid_nm' in r)
+        self.budget_btn.setVisible('slit_budget' in r)
         self.integration.setText('本次结果  ·  '+slit_profile.integration_summary(c))
         self.integration.setToolTip('按生成这组结果时的配置显示。修改左侧设置后需要重新计算。\n'+
                                     (slit_profile.sampling_text(c.get('scan_count',5),c.get('slit_width',2.5))
@@ -1494,6 +1541,7 @@ class Window(W.QMainWindow):
         self.preview_timer.stop()
         rec=self.record;c=rec['c'];r=rec['result'];i,j=key
         self.current_img=im=r['images'][i];self.current_dose=d=float(r['dose'][j]);self.current_focus=f=float(r['focus'][i])
+        self._budget_caption()
         if 'centroid_nm' in r:
             ref=focus_drift.reference(r['focus'],c['focus'])
             dy=r['centroid_nm'][i,1]-r['centroid_nm'][ref,1]
@@ -1676,6 +1724,15 @@ def smoke(q,w):
         assert abs(np.diff(result['centroid_nm'][[0,-1],1])[0]+5.24953)<.01
         assert np.max(abs(ref['centroid_no_tmm_nm'][:,1]))<1e-6
         assert abs(np.diff(result['h_center_nm'][[0,-1]])[0]+7.82356)<.01
+        budget=simulation_host.run(slit_budget.analyze,(trial,args['mask'],0.,150.,13,result['images'][1]),
+                                   lambda *_:None,lambda:False)
+        assert budget['reconstruction_error']<1e-9 and abs(budget['mean_nm'][1])>1
+        assert max(budget['sigma_nm'])<1e-9
+        from litho.ui.imaging.slit_budget_ui import SlitBudgetDialog
+        result['slit_optical']=budget
+        panel=SlitBudgetDialog(w,args,0.)
+        assert panel.method.currentIndex()==1
+        panel.close();panel.deleteLater()
         simulation_host.shutdown()
     assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
     assert scan.run(sample)['image_etc']['changed_fields'] == 1

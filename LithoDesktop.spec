@@ -82,7 +82,7 @@ v2_modules = (
     "litho.imaging.mirror_trace", "tools.trace_mirror_reference", "litho.scanning.image_etc",
 )
 modules += v2_modules
-preview = "tmp/v224/native/gds_preview.exe"
+preview = "tmp/v225/native/gds_preview.exe"
 required = [
     "main.py", "tools/__init__.py", preview, "app.ico", "README.md", "CODE_SIGNING.md", "THIRD_PARTY.md",
     "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",

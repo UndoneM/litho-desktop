@@ -1,14 +1,18 @@
-# 计算光刻研究工具 V2.24 · Windows
+# 计算光刻研究工具 V2.25 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.24 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.25 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
 
-## V2.24 后台求解与穿焦漂移
+## V2.25 光学虚化与套刻
+
+载入「32 光学虚化 五点波像差与扫描」，点「单焦面曝光 → 光学虚化」。先看各狭缝点的光强、XYZ 偏移、平均离焦与点间虚化，再选「逐点衍射复算」比较实际版图、波像差、镀膜等项的贡献。两种方法均可导出。[五点算例和测量定义](docs/RESEARCH_22.md#从五个缝内点看懂光学虚化)
+
+## 后台求解与穿焦漂移
 
 并行 RCWA、联合优化、大网格曝光和整片晶圆曝光使用独立计算进程。计算期间可以展开配置、查看日志、浏览上一次扫焦结果或取消。修改模型、采用工况和切换主界面需等任务完成或取消。
 

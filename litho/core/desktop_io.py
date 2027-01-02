@@ -1,4 +1,4 @@
-"""V2.24 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
+"""V2.25 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
 
 函数在调用线程同步执行。progress(fraction, message) 和 stop() 也在该线程调用。
 保存成功时原子替换所选配置，导出始终新建目录。提交之后不再响应取消。
@@ -16,6 +16,7 @@ import zipfile
 import numpy as np
 
 import litho.imaging.layout as layout
+import litho.core.budget_export as budget_export
 import litho.core.project_io as project_io
 
 
@@ -187,7 +188,7 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         r, opt = record["result"], record["opt"]
         (stage / "run.log").write_text(record.get("log", ""), encoding="utf8")
         digest = _write_json(stage / "settings.json", record["original"], stop, fingerprint=True)
-        summary = dict(version="2.24", mode=record["kind"], settings_sha256=digest,
+        summary = dict(version="2.25", mode=record["kind"], settings_sha256=digest,
                        seconds=record["seconds"], selected_focus_nm=focus, selected_dose=dose,
                        best_indices=[int(x) for x in r["best"]] if r["found"] else None,
                        limits_nm=r["limits"], interpolated_nm=r.get("limits_interp"),
@@ -195,6 +196,12 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         if r.get("rcwa_reports"):
             summary["rcwa"] = "rcwa.json"
             _write_json(stage / "rcwa.json", r["rcwa_reports"], stop)
+        reports, metrics = budget_export.prepare(r, focus)
+        if reports:
+            _report(progress, stop, .08, "正在导出狭缝积分预算")
+            summary["slit_budget"] = metrics
+            _write_json(stage / "slit_budget.json", dict(selected_focus_nm=focus, **reports), stop)
+            budget_export.write_tables(stage, reports, focus, lambda: _check(stop))
         _write_json(stage / "summary.json", summary, stop)
         _report(progress, stop, .13, "正在保存复算配置")
         exposure = layout.replay(record) if opt else dict(record["c"])
