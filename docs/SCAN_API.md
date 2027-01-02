@@ -1,6 +1,6 @@
 # 扫描曝光 · 轨迹规划接口
 
-V2.25 按每场实际匀速行程等分，提供[双台六轴轨迹与系数 CSV](#双台六轴轨迹与系数-csv)。精度开关和成像 ETC 见[精度与求解](V2_MODELS.md)，物理依据见[算法依据](V2_REFERENCES.md)。
+V2.26 按每场实际匀速行程等分，提供[双台六轴轨迹与系数 CSV](#双台六轴轨迹与系数-csv)。精度开关和成像 ETC 见[精度与求解](V2_MODELS.md)，物理依据见[算法依据](V2_REFERENCES.md)。
 
 只改 `rcwa_workers` 不会改变规划或曝光的物理输入。新工程默认 20，手动可用 1～64，0 表示自动。原规划和晶圆图可以复用，改变物理模型、截断阶数或容差时仍须重算受影响的结果。
 
@@ -71,6 +71,12 @@ assert exposure["valid"].shape == (1, 19, 13)
 只有 `grid="exposure"` 会检查 `planned`。省略、传入非规划结果或签名不匹配时，函数自动重新规划。签名涵盖生效的扫描设置（含 `segment_mm`）、面形、物镜矩阵、倍率、波前、焦移、漂移及追迹等输入。`scan12c.focus_step` 控制地图的离焦量化与缓存复用，不参与规划签名。关闭成像 ETC 时，仅改剂量或图形可复用规划。开启 `image_etc_on` 后，固定剂量、版图、源、计量目标和成像模型也参与签名。修改这些输入后请重新调用曝光网格接口。
 
 **几何复核**　以 `scan.run({})` 的默认 96 场 A 为例，规划有 90,744 个片内点，曝光网格有 20,272 个片内点，总时长约 14,541.13 ms。片内点数与[显影后可测点数](IMAGE_API.md#分方向计量与失效摘要)分开统计。
+
+## 成像 ETC 权重与返回值
+
+在配置顶层开启 `image_etc_on` 后，`image_cd_weight`、`image_epe_weight`、`image_focus_weight`、`image_msd_weight` 分别调节线宽偏差、边缘偏差、等效离焦 MA 和垂向虚化 MSD。新建工程的默认值为 1、1、0.05、0.05。载入已保存 MA 权重且尚无 MSD 字段的旧工程，补入 MSD 权重 0。四项均须非负，启用时至少一项大于零。权重参与规划签名。
+
+规划结果的 `image_etc.quality_weights` 按 `cd/epe/ma/msd` 记录。比较 `baseline` 和 `optimized` 下的 `ma_rms_nm`、`msd_rms_nm` 及三类损失 `image_cost`、`ma_cost`、`msd_cost`。`unresolved_points` 统计只有一次有效受光的点，计算 MSD 的 RMS 时排除这些点。全部不可估时该 RMS 为 NaN。`moment_fields` 统计采用新加权拟合或动态调镜候选的场数，`protected_fields` 记录因新增不可测点而拒绝过候选的场数。曝光复用同一份规划报告。另取 `focus_ma` 和 `focus_msd` 可看当前网格逐点结果。
 
 ## 四种 ETC 与无补偿对照
 

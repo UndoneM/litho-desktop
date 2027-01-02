@@ -523,7 +523,7 @@ class PrecisionUiTests(unittest.TestCase):
             self.assertIsNone(dialog.result_config)
             self.assertEqual(dialog.tabs.currentIndex(), tab)
             cell.setText(prev)
-        for key in ("image_cd_weight", "image_epe_weight", "image_focus_weight"):
+        for key in ("image_cd_weight", "image_epe_weight", "image_focus_weight", "image_msd_weight"):
             dialog.controls[key].setText("0")
         with self.assertRaisesRegex(ValueError, "权重"):
             dialog.config()

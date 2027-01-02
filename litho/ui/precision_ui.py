@@ -448,17 +448,21 @@ class Editor(Q.QDialog):
     def _etc(self):
         page = self._page("成像 ETC")
         page.addWidget(self._check("image_etc_on", "以成像质量优化曝光轨迹补偿（ETC）"))
-        page.addWidget(_label("在正负半宽内采样离焦，建立焦面与线宽、边缘位置误差的关系，"
-                             "用于选择目标焦面。半宽决定搜索范围，采样越密，规划时成像计算越多。"))
+        page.addWidget(_label("先在狭缝中心列按光强积分成像，再显影，得到不同焦面下的线宽和边缘误差。"
+                             "规划时每个晶圆点按自己所在列的光强，计算过缝期间的平均离焦与波动。"))
         _row(page, "离焦半宽 / nm", self._real("image_etc_span", "离焦半宽"), None,
              "焦面采样数", self._int("image_etc_steps", 3, 41), None)
-        page.addWidget(_label("质量权重", "caption"))
+        page.addWidget(_label("质量权重 · 同一晶圆点经过整条狭缝", "caption"))
         _row(page, "线宽 CD", self._real("image_cd_weight", "CD 权重"), None,
-             "边缘 EPE", self._real("image_epe_weight", "EPE 权重"), None,
-             "离焦", self._real("image_focus_weight", "离焦权重"))
-        page.addWidget(_label("提高 CD 权重更重视目标线宽，提高 EPE 权重更重视边缘位置，"
-                             "提高离焦权重可限制焦面偏移。各项非负，启用时至少一项为正。", "info"))
-        page.addWidget(_label("保留原补偿自由度。方案 0 仍不补偿，无有效成像时回退到几何解。"))
+             "边缘 EPE", self._real("image_epe_weight", "EPE 权重"))
+        _row(page, "平均离焦 MA", self._real("image_focus_weight", "平均离焦 MA 权重"), None,
+             "垂向虚化 MSD", self._real("image_msd_weight", "垂向虚化 MSD 权重"))
+        page.addWidget(_label("例如同一点等时受光两次，离焦分别为 −10 和 +10 nm，MA 为 0，MSD 仍有 10 nm。"
+                             "增大 MA 权重让平均焦面更接近零，增大 MSD 权重优先减小过缝波动。", "info"))
+        page.addWidget(_label("CD 偏差与 EPE 按 1 nm 归一，MA 和 MSD 都除以离焦半宽。各项平方加权，"
+                             "片内点等权比较。权重为 0 表示不计该项，至少一项须为正。只有一个亮点时无法估计 MSD。"))
+        page.addWidget(_label("CD 和 EPE 使用中心列查表估计，离轴高阶像差需在晶圆曝光复核。"
+                             "保留原执行器约束，无补偿方案只统计。没有可用焦面时保留几何解。"))
         page.addStretch()
 
     def _coating_and_mask(self):
@@ -754,7 +758,7 @@ class Editor(Q.QDialog):
                     widget.selectAll()
                     raise
         if out["image_etc_on"] and not any(out[k] for k in
-                ("image_cd_weight", "image_epe_weight", "image_focus_weight")):
+                ("image_cd_weight", "image_epe_weight", "image_focus_weight", "image_msd_weight")):
             self.tabs.setCurrentIndex(4)
             raise ValueError("启用成像 ETC 时，至少一项质量权重须大于零。")
         try:

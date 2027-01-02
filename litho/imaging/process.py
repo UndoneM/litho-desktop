@@ -15,6 +15,7 @@ import math
 import numpy as np
 from scipy.optimize import brentq
 
+from litho.imaging import pupil_energy
 from litho.imaging.optics import Optics
 import litho.imaging.resist as resist
 
@@ -425,10 +426,13 @@ def _auto(c, target, field, check, image=None):
     return None if best is None else best[1:]
 
 
-def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=None, assist_mask=None):
+def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=None, assist_mask=None,
+        *, collect_pupil=False):
     """扫描时关闭随机性。传入 target_mask 可相对 OPC 前的原始设计计量。
 
     省略 dose_mode 时，已指定 dose 则固定曝光，两者均省略则自动搜索。
+    collect_pupil=True 时复用首焦面光路生成 pupil_energy，closure_error 为
+    瞳面预测均值与首张空中像均值的绝对差。内部批量计算默认跳过采集。
     """
     def check():
         if cancel is not None and cancel():
@@ -491,6 +495,8 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
                        f"掩模电磁响应   照明点 {index+1}/{count}   h = {info['order']}   {info['backend']}")
         engine.electromagnetic.on_source = on_source
     del mask
+    collector = pupil_energy.collect(engine) if collect_pupil else None
+    pupil = None
     images = np.empty((nf, n, n))
     # 仅在小网格缓存第二遍计量要用的单位剂量潜像，避免大矩阵内存翻倍。
     fields = {}
@@ -506,6 +512,11 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
         check()
         if not np.isfinite(images[i]).all():
             raise ValueError("光强有非有限值，请检查导入数据")
+        if collector is not None:
+            pupil = collector.finish()
+            image_mean = float(images[0].mean(dtype=np.float64))
+            pupil["closure_error"] = abs(pupil["mean_image"] - image_mean)
+            collector = None
         if auto:
             report(.55*(i+.5)/nf, f"自动搜索剂量   焦面 {i+1}/{nf}   离焦 {f:+.10g} nm")
             field = resist.develop(cfg, images[i], 1.)["latent"]
@@ -603,6 +614,8 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     if guard is not None:result['sraf_peak']=ratios
     if rcwa_reports:
         result["rcwa_reports"] = rcwa_reports
+    if pupil is not None:
+        result["pupil_energy"] = pupil
     i, j = best[1]
     w = window(focus, passed[:, j], i)
     limits = None if w is None else tuple(float(focus[k]) for k in w)

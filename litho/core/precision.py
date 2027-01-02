@@ -28,7 +28,7 @@ def defaults():
                 trace_on=False, dynamic_jacobian=False, mirror_pose=[0.] * 30,
                 jones_on=False, tmm_on=False, tuned_coatings=True, ml_pairs=40, image_etc_on=False,
                 image_etc_span=60., image_etc_steps=9, image_cd_weight=1.,
-                image_epe_weight=1., image_focus_weight=.05, opt_verify_top_k=0)
+                image_epe_weight=1., image_focus_weight=.05, image_msd_weight=.05, opt_verify_top_k=0)
 
 
 OPTIONAL = set(defaults()) | {"ml_layers", "ml_substrate", "jones_map", "source_jones"}
@@ -176,11 +176,11 @@ def validate(c):
         if key in c and (type(c[key]) is not int or not lo <= c[key] <= hi):
             raise ValueError(f"{key} 须为 {lo} 至 {hi} 的整数。")
     for k in ("absorber_n", "absorber_k", "image_etc_span", "image_cd_weight",
-              "image_epe_weight", "image_focus_weight"):
+              "image_epe_weight", "image_focus_weight", "image_msd_weight"):
         if k in c and (type(c[k]) not in (float, int) or not isfinite(c[k]) or c[k] < 0
                        or (k in ("absorber_n", "image_etc_span") and c[k] == 0)):
             raise ValueError(f"请检查 {k} 的数值和单位。")
-    if c.get("image_etc_on") and not any(c.get(k, 1.) for k in
+    if c.get("image_etc_on") and not c.get("image_msd_weight",0.) and not any(c.get(k, 1.) for k in
             ("image_cd_weight", "image_epe_weight", "image_focus_weight")):
         raise ValueError("成像质量 ETC 的权重不能全部为零。")
     if "mirror_pose" in c:

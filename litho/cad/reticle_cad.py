@@ -14,8 +14,9 @@ from PySide6 import QtCore as C, QtGui as G, QtWidgets as W
 from PySide6.QtCore import Qt
 
 from litho.cad.reticle_worker import serve, BACKGROUND, COLORS, square, grid_window
+from litho.core.version import VERSION
 
-TITLE = "计算光刻研究工具 V2.25  ·  GDS 整版 CAD"
+TITLE = f"计算光刻研究工具 V{VERSION}  ·  GDS 整版 CAD"
 EMPTY = "打开 GDSII 文件，查看整版图形和单元层级"
 
 

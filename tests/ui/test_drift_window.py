@@ -63,6 +63,30 @@ class DriftWindow(unittest.TestCase):
         self.assertTrue(w.settings.items["cd"].isEnabled())
         self.assertFalse(w.settings.items["mask3d_on"].isEnabled())
 
+    def test_pupil_preview_preserves_result_and_manual_update(self):
+        from litho.ui.imaging import pupil_energy_ui
+        w=self.w
+        saved=w.record
+        report=saved["result"]["pupil_energy"]
+        self.assertLess(report["closure_error"],1e-9)
+        self.assertTrue(w.pupil_btn.isVisible())
+        self.assertEqual(report["source_count"],1)
+        w.settings.load(dict(self.cfg,source="custom",source_points=[[-.3,0.,1.],[.3,0.,1.]]))
+        with patch.object(pupil_energy_ui,"show",side_effect=[True,False,False]) as show:
+            w.pupil_preview.click()
+            self.finish()
+            w.pupil_btn.click()
+            fast,calculated,result=show.call_args_list
+            self.assertEqual([x.args[2]["source_count"] for x in (fast,calculated,result)],[2,2,1])
+            self.assertEqual([x.args[2]["origin"] for x in (fast,calculated,result)],
+                             ["preview","calculate","exposure"])
+            self.assertIs(saved,w.record)
+            self.assertIs(result.args[2],report)
+            self.assertTrue(w.stale)
+        with patch.object(main.update_ui,"show") as check:
+            w.update_btn.click()
+            check.assert_called_once_with(w)
+
     def test_control_fixed_exposure_and_nominal_line_section(self):
         w=self.w
         record=w.record

@@ -50,8 +50,13 @@ def calculate(c,kind,notify,stop):
     if kind=='single':
         cfg.update(focus_span=0.,focus_steps=1,dose_mode='fixed')
     offset=.68 if opt is not None else 0
-    result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,target_mask=goal,assist_mask=bars)
+    result=process.run(cfg,actual,lambda f,t:notify(offset+(1-offset)*f,t),stop,
+                       target_mask=goal,assist_mask=bars,collect_pupil=True)
     if stop():raise InterruptedError()
+    power=result.get('pupil_energy')
+    if power is not None:
+        notify(1.,f"瞳面功率 · 照明 {power['source_power']:.6g} · 入瞳 {power['entrance_power']:.6g} · "
+               f"出瞳 {power['exit_power']:.6g} · 空中像均值闭合差 {power['closure_error']:.3g}")
     budget=result['slit_budget']=slit_budget.geometry(cfg,stop)
     notify(1.,f"光学虚化 · 近轴解析 · 配置焦面 {cfg['focus']:+g} nm · "+slit_budget.brief(budget))
     if len(result['focus']) > 1:

@@ -150,6 +150,7 @@ class Optics:
         # 显式传入场点的扫描引擎只算该点。普通曝光按正权狭缝位置分别追迹。
         self._field_resolved = slit_fields.field_resolved(c)
         self._field_vectors = {}
+        self._pupil_collector = None
         if self._field_resolved:
             c = dict(c, _field_x_mm=c.get("_field_x_mm", slit_fields.column_x_mm(c)))
         x, y, w = self.beams.T
@@ -234,7 +235,8 @@ class Optics:
         if index in self._cache:
             return self._cache[index]
         em = self.electromagnetic
-        if take is None and em is not None and em.workers > 1 and index >= 0:
+        if (take is None and em is not None and em.workers > 1 and index >= 0
+                and self._pupil_collector is None):
             # 晶圆扫描和自由照明 SMO 直接逐个调用 _path / _power。
             # 一批仅准备能放进原光路缓存的项，不持有跨调用的线程池或额外谱表。
             cost = 1500 + 168*(int(2*self.F)+2)**2
@@ -264,6 +266,10 @@ class Optics:
         # 晶圆向物镜移动 f 时 ΔZ=-f。去掉轴上公共相位后为 k f (1-z)，
         # 用 t/(1+z) 避免近轴相减损失精度。波前 OPD 仍以 +kW 叠加。
         slope = self.k*t/(1+z)
+        collector = self._pupil_collector
+        if collector is not None and self.electromagnetic is not None and self.electromagnetic.em:
+            # 预取队列只取一次，同一份掩模谱用于入瞳、中心场和各狭缝场。
+            take = collector.response(index, take)
         if self.electromagnetic is None:
             vec = _vectors(self.na*x, self.na*y, z, self.pol)
         else:
@@ -277,16 +283,43 @@ class Optics:
             amplitude = compute_backend.fft2(modified, self._backend, inverse=True)[j, i]
         amp = amplitude * self._amp(x, y) / np.sqrt(self.clear)
         path = (j % self.m, i % self.m, i, j, rho, theta, slope, vec, amp)
+        if collector is not None:
+            collector.entrance(index, x, y, i, j, amplitude)
         cost = sum(a.nbytes for a in path) + 1500
         if cost <= self._remaining:
             self._cache[index] = path
             self._remaining -= cost
         return path
 
+    def _field_paths(self, index, path):
+        """按成像顺序给出每个场的矢量和清场定标权重，瞳面补算无需合成像面。"""
+        _, _, i, j, rho, _, _, reference_vec, amp = path
+        collector = self._pupil_collector
+        for field_id, (params, weight) in enumerate(self.fields.items()):
+            self._check()
+            key = index, field_id
+            if self._field_resolved and len(params) == 5 and params[4] != 0.:
+                weight *= self._field_scale[params[4]]
+                if key not in self._field_vectors:
+                    sx, sy = self.beams[index, :2]
+                    vec = self.electromagnetic.vectors(index, self.na*(sx+i/self.F),
+                            self.na*(sy+j/self.F), np.sqrt(1-(self.na*rho)**2), i, j,
+                            slit_pos=params[4], take=collector.take if collector else None)
+                    if vec.nbytes+160 <= self._remaining:
+                        self._field_vectors[key] = vec
+                        self._remaining -= vec.nbytes+160
+                else:
+                    vec = self._field_vectors[key]
+            else:
+                vec = reference_vec
+            if collector is not None:
+                collector.exit(index, field_id, vec, amp, weight)
+            yield key, params, weight, vec
+
     def _power(self, index, focus, *, take=None):
         self._check()
-        row, col, i, j, rho, theta, slope, vec, amp = self._path(index, take=take)
-        reference_vec = vec
+        path = self._path(index, take=take)
+        row, col, i, j, rho, theta, slope, vec, amp = path
         self._check()
         power = np.zeros((self.m, self.m))
         # 限制大网格下同时分配的偏振通道数
@@ -296,24 +329,8 @@ class Optics:
         grid = np.zeros((min(block, len(vec)), self.m, self.m), complex)
         correction = np.zeros_like(power) if len(self.fields) > 16 else None
         defocus = np.exp(1j*slope*focus)
-        for field_id, (params, weight) in enumerate(self.fields.items()):
+        for key, params, weight, vec in self._field_paths(index, path):
             coeff, dx, dy, dz = params[:4]
-            self._check()
-            key = index, field_id
-            if self._field_resolved and len(params) == 5 and params[4] != 0.:
-                weight *= self._field_scale[params[4]]
-                if key not in self._field_vectors:
-                    sx, sy = self.beams[index, :2]
-                    vec = self.electromagnetic.vectors(index, self.na*(sx+i/self.F),
-                            self.na*(sy+j/self.F), np.sqrt(1-(self.na*rho)**2), i, j,
-                            slit_pos=params[4])
-                    if vec.nbytes+160 <= self._remaining:
-                        self._field_vectors[key] = vec
-                        self._remaining -= vec.nbytes+160
-                else:
-                    vec = self._field_vectors[key]
-            else:
-                vec = reference_vec
             base = self._phases.get(key)
             if base is None:
                 base = amp

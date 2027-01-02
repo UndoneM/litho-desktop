@@ -22,8 +22,10 @@ import litho.imaging.zernike as zernike
 import litho.core.config as config
 from litho.core import precision, simulation_host
 from litho.core.compute_priority import compute_priority
+from litho.core.version import VERSION
 from litho.imaging.exposure import calculate, axial_stack, execute
-from litho.imaging import focus_drift, slit_budget
+from litho.imaging import focus_drift, slit_budget, pupil_energy
+from litho.ui import update_ui
 from litho.imaging import compute_backend
 from litho.ui.model_bar import ModelBar
 import litho.imaging.process as process
@@ -39,6 +41,8 @@ import litho.ui.ui_terms as ui_terms
 import litho.imaging.slit_profile as slit_profile
 from litho.ui.imaging.slit_profile_ui import SlitEditor
 from litho.ui.imaging.slit_map_ui import SlitMapPanel
+
+APP_TITLE = f'计算光刻研究工具 V{VERSION}'
 
 _EDITOR_MODULES = {
     'cad_ui': 'litho.cad.cad_ui',
@@ -160,7 +164,9 @@ class Worker(C.QThread):
     def _compute(self):
         try:
             if self.stop.is_set():return
-            if self.kind=='budget':
+            if self.kind=='pupil':
+                self.output=simulation_host.run(pupil_energy.calculate,(self.c,),self.tick.emit,self.stop.is_set)
+            elif self.kind=='budget':
                 self.output=simulation_host.run(slit_budget.analyze,self.c,self.tick.emit,self.stop.is_set)
             elif self.kind=='drift':
                 args=(self.c['c'],self.c['mask'],self.c['result']['focus'])
@@ -596,7 +602,7 @@ class Settings(W.QScrollArea):
 
 class Window(W.QMainWindow):
     def __init__(self):
-        super().__init__();self.setWindowTitle('计算光刻研究工具 V2.25');self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
+        super().__init__();self.setWindowTitle(APP_TITLE);self.setWindowIcon(G.QIcon(str(ROOT/'app.ico')))
         self.setMinimumSize(1030,660);self.resize(1460,925);self.worker=None;self.record=None;self.last='';self.stale=False
         base=W.QWidget();base.setObjectName('base');self.setCentralWidget(base);outer=line(base,0,True)
         outer.setSpacing(0)
@@ -664,6 +670,9 @@ class Window(W.QMainWindow):
         # A mouse press must not commit an unfinished scan edit and drop its result.
         self.tour_btn.setFocusPolicy(Qt.TabFocus)
         bar.addWidget(self.tour_btn)
+        self.update_btn=button('检查更新',lambda:update_ui.show(self))
+        self.update_btn.setToolTip('手动查询 GitHub 正式版。下载及启动安装向导需分别确认。')
+        bar.addWidget(self.update_btn)
         self.export_btn=next(x for x in top.findChildren(W.QPushButton) if x.text()=='导出结果')
         splitter=W.QSplitter();row.addWidget(splitter)
         self.settings=Settings(self)
@@ -675,11 +684,17 @@ class Window(W.QMainWindow):
         self.editables=[]
         for t,f in [('整版 GDS',lambda:self.editor('reticle_cad')),('整版导航',lambda:self.editor('reticle')),('示例配置',self.example),('理想光路',self.ideal),('采样诊断',self.diagnose)]:
             btn=button(t,f);self.editables.append(btn);quick.addWidget(btn)
+        self.pupil_preview=button('瞳面预览',self.preview_pupil)
+        self.pupil_preview.setToolTip('预览当前设置的照明分布，可用当前掩模进一步计算入瞳和出瞳功率。')
+        quick.addWidget(self.pupil_preview);self.editables.append(self.pupil_preview)
         self.unlock=button('改用当前图为目标',self.unfreeze)
         self.unlock.setToolTip('解除原目标锁定，把当前辅助图形也作为需要印出的设计。')
         quick.addWidget(self.unlock);self.editables.append(self.unlock)
         quick.addStretch()
         self.gridlabel=label('','muted');quick.addWidget(self.gridlabel)
+        self.gridlabel.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+        quick.setStretch(quick.count()-2,0);quick.setStretch(quick.count()-1,1)
+        self.gridlabel.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
         panel.addLayout(quick)
         stats=W.QFrame();stats.setObjectName('panel');h=line(stats,10)
         self.values=[]
@@ -704,8 +719,12 @@ class Window(W.QMainWindow):
         self.budget_btn.setAccessibleName('光学虚化')
         self.budget_btn.setStyleSheet('QPushButton{background:#e0f1ef;color:#006762;border:1px solid #83bdb5;font-weight:600} QPushButton:hover{background:#c5e9e3} QPushButton:disabled{color:#718d8c}')
         self.budget_btn.hide()
+        self.pupil_btn=button('瞳面能量',self.inspect_pupil)
+        self.pupil_btn.setToolTip('查看本次曝光实际使用的照明、掩模衍射和投影瞳功率。')
+        self.pupil_btn.hide()
         strip=W.QHBoxLayout()
-        strip.addWidget(self.integration,1);strip.addWidget(self.drift_btn);strip.addWidget(self.budget_btn)
+        strip.addWidget(self.integration,1);strip.addWidget(self.pupil_btn)
+        strip.addWidget(self.drift_btn);strip.addWidget(self.budget_btn)
         panel.addLayout(strip)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
         # Reserve room for the panel headers, coordinate readouts and axes.
@@ -988,7 +1007,7 @@ class Window(W.QMainWindow):
         self.retry.hide()
         self.mode=i;self.export_btn.setVisible(i!=2)
         self.tour_btn.setToolTip(f'逐步了解「{self.nav.tabText(i)}」的操作流程，按 Esc 随时退出。')
-        self.setWindowTitle('计算光刻研究工具 V2.25    ·    '+self.nav.tabText(i))
+        self.setWindowTitle(APP_TITLE+'    ·    '+self.nav.tabText(i))
         self.chip_btn.setVisible(i==0)
         if i==2:
             self._open_scan()
@@ -1013,7 +1032,7 @@ class Window(W.QMainWindow):
     def display(self,ready):
         self.empty.setVisible(not ready)
         if not ready:
-            self.drift_btn.hide();self.budget_btn.hide()
+            self.drift_btn.hide();self.budget_btn.hide();self.pupil_btn.hide()
         for w in (self.tabs,self.stats_box,self.integration,self.summary,self.browse):w.setVisible(ready)
     def mark(self):
         self._revision+=1
@@ -1189,6 +1208,32 @@ class Window(W.QMainWindow):
         import litho.ui.imaging.metrology_ui as metrology_ui
         r=self.record
         metrology_ui.show_stats(self,r['c'],r['goal'],self.current_img,self.current_dose)
+    def preview_pupil(self):
+        if self.worker or self.closing or self.mode==2:return
+        from litho.ui.imaging import pupil_energy_ui
+        try:
+            self.settings.check_slit()
+            c=config.validate(self.settings.get())
+            if not pupil_energy_ui.show(self,c,pupil_energy.source_preview(c),preview=True):return
+            if c['size']>4096 or c['n']>2048:
+                need=sampling.required_grid(c)
+                if need is None or need>c['n']:return self.error(sampling.grid_hint(c))
+        except Exception as e:return self.error(e)
+        if self.closing or self.worker:return
+        self.preview_timer.stop()
+        self.browser.cancel()
+        self.enable(False);self.progress.setValue(0)
+        self.status.setText('按预览时的配置计算入瞳与出瞳功率…')
+        w=self.worker=Worker(c,'pupil',self)
+        w.tick.connect(self.progress_update);w.finished.connect(self.complete)
+        if self.browser.job is None:w.start()
+        else:self.waiting_worker=w
+    def inspect_pupil(self):
+        if self.worker or self.closing or self.mode==2 or not self.record:return
+        from litho.ui.imaging import pupil_energy_ui
+        report=self.record['result'].get('pupil_energy')
+        if report is not None:
+            pupil_energy_ui.show(self,self.record['c'],report)
     def orders(self):
         if self.worker or self.closing:return
         if self.record and not self.stale:
@@ -1216,7 +1261,7 @@ class Window(W.QMainWindow):
     def help(self):
         dlg=W.QDialog(self);dlg.setWindowTitle('使用说明与参考资料');dlg.resize(940,760)
         t=W.QTabWidget();W.QVBoxLayout(dlg).addWidget(t)
-        for name,file in [('使用说明','README.md'),('V2.25 研究功能','docs/RESEARCH_22.md'),
+        for name,file in [('使用说明','README.md'),(f'V{VERSION} 研究功能','docs/RESEARCH_22.md'),
                           ('掩模缺陷','docs/MASK_PHYSICS.md'),('制造规则','docs/MRC.md'),
                           ('逆向光刻','docs/ILT.md'),('全芯片分块','docs/CHIP_BATCH.md'),
                           ('RCWA 设置','docs/RCWA_21.md'),('工程差距','docs/ENGINEERING_GAPS.md'),
@@ -1248,6 +1293,7 @@ class Window(W.QMainWindow):
         self.stats_btn.setEnabled(ready and self.record is not None)
         self.drift_btn.setEnabled(ready and self.record is not None)
         self.budget_btn.setEnabled(ready and self.record is not None)
+        self.pupil_btn.setEnabled(ready and self.record is not None)
         self.view.compute.setEnabled(ready)
         self.view.setEnabled(not (self.refreshing or self.refresh_failed))
     def _browse_previous(self):
@@ -1368,6 +1414,11 @@ class Window(W.QMainWindow):
             if w.error:
                 self.status.setText('未完成，保留上次结果');self.error(w.error)
             elif w.output is None or w.stop.is_set():self.status.setText('任务已取消')
+            elif w.kind=='pupil':
+                from litho.ui.imaging import pupil_energy_ui
+                self.status.setText('已计算草稿瞳面功率，原曝光结果保持不变。')
+                if not self.closing:
+                    pupil_energy_ui.show(self,w.c,w.output,preview=True)
             elif w.kind=='budget':
                 self.record['result']['slit_optical']=w.output
                 msg=f"逐点衍射 · 焦面 {w.output['focus_nm']:+g} nm · "+slit_budget.brief(w.output)
@@ -1416,6 +1467,7 @@ class Window(W.QMainWindow):
         c=record['c'];r=record['result'];opt=record['opt']
         self.drift_btn.setVisible('centroid_nm' in r)
         self.budget_btn.setVisible('slit_budget' in r)
+        self.pupil_btn.setVisible(r.get('pupil_energy') is not None)
         self.integration.setText('本次结果  ·  '+slit_profile.integration_summary(c))
         self.integration.setToolTip('按生成这组结果时的配置显示。修改左侧设置后需要重新计算。\n'+
                                     (slit_profile.sampling_text(c.get('scan_count',5),c.get('slit_width',2.5))
@@ -1588,6 +1640,11 @@ class Window(W.QMainWindow):
         if self.closing and self.isVisible():self.close()
     def closeEvent(self,event):
         if self.tour is not None:self.tour.finish()
+        if not update_ui.shutdown(self):
+            self.closing=True
+            event.ignore()
+            C.QTimer.singleShot(150,self._finish_close)
+            return
         self._scan_timer.stop()
         from litho.ui.chip_batch import ChipBatchDialog
         active_batches = self.findChildren(ChipBatchDialog)
@@ -1663,6 +1720,9 @@ def smoke(q,w):
         'litho.ui.imaging.metrology_ui',
         'litho.optimization.fidelity',
         'litho.ui.imaging.orders_ui',
+        'litho.ui.imaging.pupil_energy_ui',
+        'litho.ui.update_ui',
+        'litho.scanning.moment_mirrors',
     ):
         importlib.import_module(module)
     for f in ['README.md','docs/references.md','docs/HANDBOOK.md','app.ico']:assert (ROOT/f).exists()
@@ -1683,6 +1743,11 @@ def smoke(q,w):
     panel.close()
     sampled = calculate(sample, 'single', lambda *_: None, lambda: False)
     assert abs(sampled['result']['cd'][0,0]-31.37634) < .01
+    from litho.core import updater
+    assert updater.version_key(VERSION)==updater.version_key('v'+VERSION)
+    energy=sampled['result']['pupil_energy']
+    assert energy['closure_error'] < 1e-8 and abs(energy['source_power']-1.) < 1e-10
+    assert np.allclose(energy['exit'],pupil_energy.calculate(sample,sampled['mask'])['exit'])
     for method in ('full', 'tiles', 'hybrid'):
         trial = dict(sample, rcwa_method=method, rcwa_tile_nm=64., rcwa_adaptive=True,
                      rcwa_order=8, compute_backend='gpu' if '--smoke-gpu' in sys.argv else 'cpu')
@@ -1735,7 +1800,9 @@ def smoke(q,w):
         panel.close();panel.deleteLater()
         simulation_host.shutdown()
     assert np.linalg.norm(wave_delta(sample, q=np.eye(30)[2]*10)) > .001
-    assert scan.run(sample)['image_etc']['changed_fields'] == 1
+    etc=scan.run(sample)['image_etc']
+    assert etc['changed_fields']==1 and etc['quality_weights']['msd']==sample['image_msd_weight']
+    assert np.isfinite(etc['optimized']['msd_rms_nm'])
     # A packaged calibration must survive a MAT round trip and reach ETC.
     import litho.scanning.objective_matrix as om
     import litho.scanning.objective_matrix_io as matrix_io

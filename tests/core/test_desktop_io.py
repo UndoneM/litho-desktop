@@ -14,6 +14,7 @@ from PySide6.QtGui import QImage
 import litho.core.config as config
 import litho.core.desktop_io as io
 import litho.core.project_io as project_io
+from litho.core.version import VERSION
 
 
 def running():
@@ -116,6 +117,22 @@ class DesktopIO(unittest.TestCase):
                 self.assertEqual(f[key].tobytes(), self.dev[key].tobytes())
             self.assertTrue(f["fortran"].flags.f_contiguous)
 
+    def test_pupil_energy_export(self):
+        from litho.imaging import pupil_energy
+        report = pupil_energy.calculate(self.c, self.rec["mask"])
+        report.update(closure_error=1.e-14, origin="exposure")
+        self.rec["result"]["pupil_energy"] = report
+        out = self.export()
+        self.check_progress()
+        meta = json.loads((out / "summary.json").read_bytes())["pupil_energy"]
+        self.assertEqual(meta["closure_error"], report["closure_error"])
+        self.assertNotIn("source", meta)
+        with np.load(out / meta["file"], allow_pickle=False) as data:
+            np.testing.assert_equal(data["axis"], report["axis"])
+            for k in ("source","entrance","exit"):
+                np.testing.assert_equal(data[k], report[k])
+                self.assertAlmostEqual(data[k].sum(), meta[k+"_power"])
+
     def test_export(self):
         out = self.export()
         self.check_progress()
@@ -124,7 +141,7 @@ class DesktopIO(unittest.TestCase):
         self.assertEqual({p.name for p in out.iterdir()}, {"window.csv", "arrays.npz",
                          "settings.json", "exposure.json", "summary.json", "overview.png", "run.log"})
         summary = json.loads((out / "summary.json").read_bytes())
-        self.assertEqual(summary, dict(version="2.25", mode="process", seconds=2.125,
+        self.assertEqual(summary, dict(version=VERSION, mode="process", seconds=2.125,
                          selected_focus_nm=1e5, selected_dose=29.3, best_indices=[1, 0],
                          limits_nm=[-1e5, 1e5], interpolated_nm=[-99999.99, 99999.9],
                          clipped=True, settings_sha256=hashlib.sha256((out / "settings.json").read_bytes()).hexdigest()))

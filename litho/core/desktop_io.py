@@ -1,4 +1,4 @@
-"""V2.25 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
+"""V2.26 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
 
 函数在调用线程同步执行。progress(fraction, message) 和 stop() 也在该线程调用。
 保存成功时原子替换所选配置，导出始终新建目录。提交之后不再响应取消。
@@ -18,6 +18,7 @@ import numpy as np
 import litho.imaging.layout as layout
 import litho.core.budget_export as budget_export
 import litho.core.project_io as project_io
+from litho.core.version import VERSION
 
 
 _CHUNK = 512 * 1024
@@ -188,7 +189,7 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         r, opt = record["result"], record["opt"]
         (stage / "run.log").write_text(record.get("log", ""), encoding="utf8")
         digest = _write_json(stage / "settings.json", record["original"], stop, fingerprint=True)
-        summary = dict(version="2.25", mode=record["kind"], settings_sha256=digest,
+        summary = dict(version=VERSION, mode=record["kind"], settings_sha256=digest,
                        seconds=record["seconds"], selected_focus_nm=focus, selected_dose=dose,
                        best_indices=[int(x) for x in r["best"]] if r["found"] else None,
                        limits_nm=r["limits"], interpolated_nm=r.get("limits_interp"),
@@ -202,6 +203,11 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
             summary["slit_budget"] = metrics
             _write_json(stage / "slit_budget.json", dict(selected_focus_nm=focus, **reports), stop)
             budget_export.write_tables(stage, reports, focus, lambda: _check(stop))
+        pupil = r.get("pupil_energy")
+        grids = ("axis", "source", "entrance", "exit")
+        if pupil is not None:
+            summary["pupil_energy"] = dict(
+                file="pupil_energy.npz", **{k:v for k,v in pupil.items() if k not in grids})
         _write_json(stage / "summary.json", summary, stop)
         _report(progress, stop, .13, "正在保存复算配置")
         exposure = layout.replay(record) if opt else dict(record["c"])
@@ -212,7 +218,12 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         arrays = dict(mask=record["mask"], goal=record["goal"], sraf=record["sraf"],
                       images=r["images"], focus_nm=r["focus"], dose=r["dose"],
                       selected_nm=focus, selected_dose=dose, **dev)
-        _write_npz(stage / "arrays.npz", arrays, progress, stop)
+        if pupil is None:
+            _write_npz(stage / "arrays.npz", arrays, progress, stop)
+        else:
+            _write_npz(stage / "arrays.npz", arrays, lambda f,m:progress(.25+(f-.25)*.85,m), stop)
+            _write_npz(stage / "pupil_energy.npz", {k:pupil[k] for k in grids},
+                       lambda f,m:progress(.76+(f-.25)*.15,m), stop)
         _report(progress, stop, .86, "正在保存计量与优化结果")
         _write_tables(stage, r, opt, stop)
         _report(progress, stop, .95, "正在保存界面截图")

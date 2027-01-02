@@ -1,14 +1,20 @@
-# 计算光刻研究工具 V2.25 · Windows
+# 计算光刻研究工具 V2.26 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.25 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.26 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
 
-## V2.25 光学虚化与套刻
+## 瞳面能量、成像 ETC 与检查更新
+
+- **曝光前**点「瞳面预览」看照明方向与功率，再点「当前快照精算」看传入和传出物镜的光。**曝光后**点结果栏的「瞳面能量」，可对照实际参与曝光的三张图。修改设置后仍保留原结果。[怎样读瞳面图](docs/RESEARCH_22.md#瞳面能量从哪里来)
+- **扫描曝光**在「模型设置 → 成像 ETC」分别设线宽、边缘、平均离焦和垂向虚化权重。用示例 33 观察抑制过缝波动时，平均焦面可能偏离零位。[权重与验证方法](docs/V2_MODELS.md#六读懂成像-etc)
+- **手动升级**点顶部「检查更新」查询 GitHub 正式版，按提示下载并确认启动安装向导。只有主动检查或下载时才会向 GitHub 请求版本或安装包，仿真数据留在本机。安装版默认沿用原目录。便携版用户可以另行安装，原解压目录不会被自动替换。
+
+## 光学虚化与套刻
 
 载入「32 光学虚化 五点波像差与扫描」，点「单焦面曝光 → 光学虚化」。先看各狭缝点的光强、XYZ 偏移、平均离焦与点间虚化，再选「逐点衍射复算」比较实际版图、波像差、镀膜等项的贡献。两种方法均可导出。[五点算例和测量定义](docs/RESEARCH_22.md#从五个缝内点看懂光学虚化)
 
@@ -52,7 +58,7 @@
 - **快速**使用标量衍射和几何阴影，可先检查版图、照明和焦面范围。
 - **工程**加入矢量偏振与六镜参考多层膜。支持逐源偏振和复 Jones 瞳。实测瞳优先。
 - **高精度**加入周期二值掩模 RCWA、六镜光程追迹、动态灵敏度及成像质量 ETC。先检查通光所需的最低阶数，再逐步增加阶数复算。每轴支持 ±1 至 ±20。高阶二维计算耗时显著增加，建议先用少量源点。
-- **扫描曝光**可以只按几何误差规划，也能用 CD、EPE 和离焦权重选择目标焦面。启用成像 ETC 后，几何残差可能变大。请同时比较两种目标，并用晶圆曝光复核。
+- **扫描曝光**可以只按几何误差规划，也能用 CD、EPE、平均离焦和垂向虚化权重选取补偿轨迹。启用成像 ETC 后，几何残差可能变大。请同时比较两种目标，并用晶圆曝光复核。
 
 [三档设置和复算步骤](docs/V2_MODELS.md) · [算法依据和验证边界](docs/V2_REFERENCES.md) · [交叉验证程序](tools/verify_v2.py)
 

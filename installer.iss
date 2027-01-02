@@ -1,5 +1,5 @@
 ﻿#define Product "计算光刻研究工具"
-#define Version "2.25"
+#define Version "2.26"
 #define ExeName Product + ".exe"
 
 [Setup]
@@ -10,7 +10,10 @@ AppVerName={#Product} V{#Version}
 VersionInfoVersion={#Version}.0.0
 VersionInfoProductName={#Product}
 PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\LithoDesktop-v225
+DefaultDirName={localappdata}\Programs\LithoDesktop-v226
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+AlwaysShowDirOnReadyPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupArchitecture=x64
@@ -31,8 +34,32 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "dist-v225\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist-v226\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{userprograms}\{#Product} V{#Version}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"
-Name: "{userdesktop}\{#Product} V{#Version}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userprograms}\{#Product}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"
+Name: "{userdesktop}\{#Product}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
+
+[Code]
+{ 安装完成后只清理指向本次安装目录的旧入口，保留用户改过目标的同名快捷方式。 }
+procedure RemoveOldShortcut(const LinkPath: String);
+var
+  Shell, Link: Variant;
+begin
+  if not FileExists(LinkPath) then Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(LinkPath);
+    if CompareText(Link.TargetPath, ExpandConstant('{app}\{#ExeName}')) = 0 then
+      if not DeleteFile(LinkPath) then Log('Cannot remove old shortcut: ' + LinkPath);
+  except
+    Log('Cannot inspect old shortcut: ' + GetExceptionMessage);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep <> ssPostInstall then Exit;
+  RemoveOldShortcut(ExpandConstant('{userprograms}\{#Product} V2.25.lnk'));
+  RemoveOldShortcut(ExpandConstant('{userdesktop}\{#Product} V2.25.lnk'));
+end;

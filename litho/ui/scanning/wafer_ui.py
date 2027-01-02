@@ -45,7 +45,7 @@ def _exposure_inputs(c, p, step):
         if c.get("ml_layers") is None:
             keys.update(("ml_pairs", "tuned_coatings"))
     if c.get("image_etc_on"):
-        keys.update("cd image_etc_span image_etc_steps image_cd_weight image_epe_weight image_focus_weight".split())
+        keys.update("cd image_etc_span image_etc_steps image_cd_weight image_epe_weight image_focus_weight image_msd_weight".split())
     if c.get("pattern") == "custom":
         keys.add("layout")
     if c.get("pattern") != "custom" or c.get("mask_reference"):

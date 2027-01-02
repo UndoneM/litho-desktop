@@ -175,7 +175,7 @@ class PrecisionReport(unittest.TestCase):
                          ml_substrate=[.98, .001], jones_on=False, jones_map=np.zeros((1, 1, 2, 2, 2)),
                          source_jones=[[[0, 0], [1, 0]]], image_etc_on=False, image_etc_steps=7,
                          image_etc_span=40, image_cd_weight=2., image_epe_weight=.5,
-                         image_focus_weight=.1).items():
+                         image_focus_weight=.1, image_msd_weight=.8).items():
             with self.subTest(k=k):
                 new = wafer_ui._exposure_inputs(dict(c, **{k: v}), p, .1)
                 self.assertFalse(wafer_ui._same_inputs(old, new))

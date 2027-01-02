@@ -68,6 +68,9 @@ def validate(c):
     import math
     if not isinstance(c,dict):raise ValueError('配置应为 JSON 对象')
     out={**defaults(),**precision.legacy_rcwa_defaults(c),**snapshot(c)}
+    # 已有工程显式保存过成像 ETC 设置时，不自动改变其评分权重。
+    if "image_msd_weight" not in c and "image_focus_weight" in c:
+        out["image_msd_weight"]=0.
     if "smo_mode" not in c and "smo_expand" in c:
         out["smo_mode"]="legacy" if c["smo_expand"] else "locked"
         if "epe_limit" not in c:out["epe_limit"]=0.

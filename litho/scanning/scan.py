@@ -458,7 +458,7 @@ def _check(cancel):
         raise InterruptedError("扫描已取消")
 
 
-def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
+def _fit(f, p, x, h, u, target, weights, cancel, designs=None, *, ratio=1.):
     """每个晶圆点按曝光时刻、狭缝权重直接进入六次样条的加权最小二乘。"""
     length = abs(f.exit-f.entry)
     k = max(1, ceil(length/p["segment_mm"]))
@@ -496,19 +496,28 @@ def _fit(f, p, x, h, u, target, weights, cancel, designs=None):
             sl = slice(first, first+chunk)
             w = root if root is not None else np.sqrt(weights[sl])
             # 同次规划的完整场仅方向不同。只缓存单块设计阵，避免大子采样常驻。
-            key = (f.entry, f.exit, k, m)
+            key = (f.entry, f.exit, k, m, ratio)
             cached = designs.get(key) if designs is not None and len(x) <= chunk else None
             if cached is None:
                 v = _evaluate(basis, u[sl])*w[..., None]
                 design = np.concatenate((v, v*x[sl, None, None], v*h[sl,:,None]), axis=2)
+                if ratio != 1:
+                    # 在 sqrt(w) 空间中分开每个晶圆点的均值和零均值分量。
+                    # 只缩放后者，避免在旧样本平方和上再次叠加一次 MSD²。
+                    mean = np.sum(design*w[...,None],axis=1,keepdims=True)
+                    design += (np.sqrt(ratio)-1.)*(design-mean*w[...,None])
                 design = design.reshape(-1, 3*m)
                 gram = design.T @ design
-                if designs is not None and len(x) <= chunk and len(designs) < 2:
+                if designs is not None and len(x) <= chunk and len(designs) < 4 and design.nbytes <= 12<<20:
                     designs[key] = design, gram
             else:
                 design, gram = cached
             system += gram
-            rhs += np.einsum("ij,i->j",design,(target[sl]*w).ravel())
+            rhs_target = target[sl]*w
+            if ratio != 1:
+                ave = np.sum(rhs_target*w,axis=1,keepdims=True)
+                rhs_target += (np.sqrt(ratio)-1.)*(rhs_target-ave*w)
+            rhs += np.einsum("ij,i->j",design,rhs_target.ravel())
         # 斜坡解析解 Z=a+b·y_scan, Sx=c, Sy=b。岭项以实测平面为基准，
         # 减小平滑为零时欠约束边缘控制点的漂移。
         physical_y = f.entry+(f.exit-f.entry)*u+h
@@ -593,7 +602,7 @@ def _signature(c,p):
     if c.get("image_etc_on"):
         # 焦面/剂量搜索、SMO 参数与曝光量化步长不参与固定剂量的局部查表。
         keys += ("image_etc_on image_etc_span image_etc_steps image_cd_weight image_epe_weight "
-                 "image_focus_weight pattern size n cd gap length count layout mask_reference "
+                 "image_focus_weight image_msd_weight pattern size n cd gap length count layout mask_reference "
                  "dose target polarization source source_points source_count outer inner pole radius "
                  "mask3d_on mask_height angle mask_axis jitter_on jitter apo_on apo_edge pupil_on "
                  "pupil_map flare_on flare flare_sigma oob_on oob resist_on blur threshold contrast "
@@ -759,8 +768,8 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         dz = deviation[i,use,None]
         local_x = lx[use]
 
-        def solve(goal=None):
-            # None 是原几何解。成像目标只改拟合右端，不改变几何高度、曝光设定或约束。
+        def solve(goal=None, *, ratio=1., mirror_seed=None):
+            # 保留原几何解。所有候选应用同一行程、速率和外拓约束后评分。
             if reuse:
                 curve,path,cmd = (planned[k][i] for k in ("curves","trajectory","commands"))
             else:
@@ -768,14 +777,20 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
                     target = dz + (optical if etc is not None else np.zeros_like(u))
                 else:
                     target = dz + optical - goal
+                if mirror_seed is not None:
+                    target = target + factor*_dynamic_z4(etc,mirror_seed,column,u)
                 curve,path = _fit(f,p,local_x,dy,u,target,point_weights,cancel,
-                                  designs if use.all() else None)
+                                  designs if use.all() else None,ratio=ratio)
                 cmd = None
             z,sx,sy = np.moveaxis(_evaluate(curve,u),-1,0)
             geom = dz-(z+sx*local_x[:,None]+sy*dy)
             effective = geom+optical
             if int(scheme)>=3:
-                if not reuse:
+                if mirror_seed is not None:
+                    from .moment_mirrors import refine
+                    cmd = refine(etc,mirror_seed,column,u,effective-goal,point_weights,
+                                 (path[-1,0]-path[0,0])/(len(path)-1),1.,ratio,cancel)
+                elif not reuse:
                     error = effective if goal is None else effective-goal
                     cmd = _dispatch(etc,error,column,u,path,point_weights,cancel)
                 effective += factor*_dynamic_z4(etc,cmd,column,u)
@@ -785,12 +800,22 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
         if objective is not None:
             goal = objective.target
             candidate = None
+            extra = []
             if goal is not None and scheme != "0" and len(column):
                 # 方案 2–4 的原拟合已含光学项，目标为零时不用重复求解。
                 different = goal != 0 if etc is not None else np.any(optical != goal)
                 if different:
                     candidate = solve(goal)
-            solution = objective.select(solution,candidate,point_weights)
+                if objective.msd_weight and np.any(np.count_nonzero(point_weights,axis=-1)>1):
+                    ratio = objective.ratio
+                    seed = candidate if candidate is not None else solution
+                    if ratio!=1.:
+                        seed = solve(goal,ratio=ratio)
+                        extra.append(seed)
+                    if int(scheme)>=3 and etc.dim:
+                        # 用当前镜组响应回代台面，再按同一点完整过缝样本修正镜组。
+                        extra.append(solve(goal,ratio=ratio,mirror_seed=seed.cmd))
+            solution = objective.select(solution,candidate,point_weights,extra)
             f.limited = solution.limited
         trajectory.append(solution.path)
         curves.append(solution.curve)
@@ -827,6 +852,11 @@ def run(c, progress=None, cancel=None, *, grid="plan", planned=None):
             summary += " · " + info["note"]
         if info.get("rcwa_report"):
             summary += " · " + info["rcwa_report"]
+        if info["valid"].any():
+            def change(key):
+                return " → ".join(f"{row[key]:.5g}" if np.isfinite(row[key]) else "—"
+                                  for row in (before,after))
+            summary += f" · MA 的 RMS {change('ma_rms_nm')} nm · MSD 的 RMS {change('msd_rms_nm')} nm"
     _log.info("%s",summary)
     report(1.,summary)
     return result

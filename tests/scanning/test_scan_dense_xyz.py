@@ -121,8 +121,8 @@ class DenseXYZTests(unittest.TestCase):
                       route="alternate", surface="poly", samples=7, pre=.5)
         original = scan._fit
 
-        def independent(*args):
-            return original(*args[:-1])
+        def independent(*args, **kwargs):
+            return original(*args[:-1], **kwargs)  # disable design cache, keep the MA/MSD ratio
 
         for sub in (1, 3):
             c = {"scan12c": dict(config, sub=sub)}

@@ -192,6 +192,8 @@ def _etc_result(report):
             f"{fmt(report, 'target_focus_nm')} nm · 采用成像解 {report.get('changed_fields', '—')} 场\n"
             f"17×65 规划（基线 → 最终） · 查表估计损失 {pair('loss')}\n"
             f"几何 NCEz RMS {pair('nce_rms_nm')} nm · 等效离焦 RMS {pair('focus_rms_nm')} nm"
+            + f"\n各点 MA 的 RMS {pair('ma_rms_nm')} nm · 垂向 MSD 的 RMS {pair('msd_rms_nm')} nm"
+            + f"\n仅一处受光、MSD 不可估的点 {report.get('unresolved_points', 0)} 个"
             + (f"\n{report['note']}" if report.get("note") else ""))
 
 
@@ -209,8 +211,9 @@ def _precision_report(c, code, spec, result=None, backend=""):
     if backend:
         lines.append(backend)
     if c.get("image_etc_on"):
-        lines.append(f"成像目标 · CD 偏差 / EPE / 离焦权重 {c.get('image_cd_weight', 1):g} / "
-                     f"{c.get('image_epe_weight', 1):g} / {c.get('image_focus_weight', .05):g} · "
+        lines.append(f"成像目标 · CD 偏差 / EPE / 平均离焦 MA / 垂向虚化 MSD 权重 {c.get('image_cd_weight', 1):g} / "
+                     f"{c.get('image_epe_weight', 1):g} / {c.get('image_focus_weight', .05):g} / "
+                     f"{c.get('image_msd_weight', 0.):g} · "
                      f"查表 ±{c.get('image_etc_span', 60):g} nm，{c.get('image_etc_steps', 9)} 点")
     if code == "0":
         lines.append("对照方案不施加补偿。")
