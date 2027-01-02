@@ -115,12 +115,21 @@ class UpdateDialog(Q.QDialog):
         self.action.setVisible(not busy and available)
         self.action.setEnabled(self.confirmation is None)
         self.action.setText("启动安装向导…" if self.path else "下载安装包")
+        self._fit_height()
+
+    def _fit_height(self):
+        # 长路径和摘要在小窗口验证期间会换行。为文本留出实际所需高度，
+        # 避免校验进度条出现时 Qt 把最后一行与 SHA-256 挤掉。
+        width = self.width() - self.layout().contentsMargins().left() - self.layout().contentsMargins().right()
+        self.details.setMinimumHeight(0 if self.details.isHidden() else
+                                      max(0, self.details.heightForWidth(width)))
+        self.layout().invalidate()
         self.setMinimumHeight(self.layout().totalHeightForWidth(self.width()))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
         if hasattr(self, "details"):
-            self.setMinimumHeight(self.layout().totalHeightForWidth(self.width()))
+            self._fit_height()
 
     def check(self):
         if self.job or self.confirmation:

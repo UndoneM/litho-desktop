@@ -1,5 +1,6 @@
-"""同一曝光条件下，逐项检查空间、照明和扫描离散误差。"""
+"""同一曝光条件下，逐项检查空间、照明、扫描采样或 RCWA 截断误差。"""
 from copy import deepcopy
+from functools import partial
 from threading import Event
 
 import numpy as np
@@ -8,11 +9,11 @@ from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QHeaderView, QLabel, QProgressBar,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QPushButton, QSpinBox, QTabBar, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from litho.core import precision
-from litho.imaging import compute_backend
+from litho.imaging import compute_backend, rcwa_compare
 import litho.imaging.layout as layout
 import litho.imaging.optics as optics
 import litho.imaging.resist as resist
@@ -126,6 +127,13 @@ def _preview(delta, peak):
     return np.rint(rgb).astype(np.uint8)
 
 
+def _thumbnail(delta, peak):
+    n = len(delta)
+    step = max(1, n // 256)
+    thumb = delta.reshape(n//step, step, -1, step).mean(axis=(1, 3))
+    return _preview(thumb, peak)
+
+
 def compare(c, progress=lambda fraction, message: None, cancel=lambda: False):
     """返回基准和三个单项结果。仅保留缩略图及可单独应用的配置差异。"""
     _check(cancel)
@@ -152,30 +160,56 @@ def compare(c, progress=lambda fraction, message: None, cancel=lambda: False):
             continue
         delta = _aligned(image, counts[0], base.get("compute_backend", "cpu")) - ref
         peak = float(np.max(np.abs(delta)))
-        step = max(1, counts[0] // 256)
-        thumb = delta.reshape(counts[0]//step, step, -1, step).mean(axis=(1, 3))
         row.update(change=change, cd=value, reason=reason, dcd=value-cd,
                    rms=float(np.sqrt(np.mean(delta**2))), peak=peak,
-                   preview=_preview(thumb, peak))
+                   preview=_thumbnail(delta, peak))
         del image, delta
     _check(cancel)
     progress(1., "对比完成")
     return rows
 
 
+def _exposure_point(parent, c):
+    """只借用当前结果的输入数组。求解前在工作线程快照，避免复制整套扫焦结果。"""
+    record = getattr(parent, "record", None)
+    point = getattr(parent, "displayed", None)
+    if (record and point is not None and not getattr(parent, "stale", False)
+            and not getattr(parent, "refreshing", False) and not getattr(parent, "refresh_failed", False)):
+        i, j = point
+        result = record["result"]
+        cfg = dict(record["c"], focus=float(result["focus"][i]), dose=float(result["dose"][j]))
+        inputs = dict(mask=record["mask"], target_mask=record["goal"], assist_mask=record.get("sraf"))
+        label = "优化结果 · 实际掩模和优化光源" if record.get("opt") is not None else "当前曝光结果 · 所选点"
+        return cfg, inputs, label
+    label = "当前设置 · 标称点" if not record else "当前设置 · 标称点（未使用上次结果）"
+    return c, {}, label
+
+
+def _order_rows(c, low, high, inputs, progress, cancel):
+    result = rcwa_compare.compare(c, low, high, **inputs, progress=progress, cancel=cancel)
+    base, trial = result["base"], result["trial"]
+    verdict = "判定变化" if result["changed"] else "判定未变"
+    transition = f"{verdict} · {base['status']} → {trial['status']}"
+    for name, row in (("基准", base), ("复核", trial)):
+        row.update(name=name, transition=transition)
+    trial.update({key: result[key] for key in ("dcd", "depe", "rms", "peak")})
+    trial["preview"] = _thumbnail(result["delta"], result["peak"])
+    return [base, trial]
+
+
 class _Worker(QThread):
     progress = Signal(float, str)
 
-    def __init__(self, parent, config):
+    def __init__(self, parent, job):
         super().__init__(parent)
-        self.config = config
+        self.job = job
         self.stop = Event()
         self.rows = []
         self.error = ""
 
     def run(self):
         try:
-            self.rows = compare(self.config, self.progress.emit, self.stop.is_set)
+            self.rows = self.job(self.progress.emit, self.stop.is_set)
         except InterruptedError:
             self.stop.set()
         except Exception as error:
@@ -190,7 +224,7 @@ class Editor(QDialog):
         self.closing = False
         self.rows = []
         self.setWindowTitle("数值收敛对比")
-        self.resize(910, 560)
+        self.resize(970, 600)
         self.setStyleSheet("""
             QDialog { background:#f2f8fc; }
             QLabel, QTableWidget, QPushButton, QProgressBar { color:#153452; font-size:14px; }
@@ -204,10 +238,30 @@ class Editor(QDialog):
         box = QVBoxLayout(self)
         box.setContentsMargins(22, 18, 22, 18)
         box.setSpacing(12)
-        box.addWidget(QLabel("<b>单项采样加密</b>　每次仅改变一项，保持版图、视场和曝光条件一致，关闭随机噪声。"))
-        self.table = QTableWidget(4, 7)
-        self.table.setHorizontalHeaderLabels(
-            ["方案", "网格边长", "光源点 / 扫描点", "CD (nm)", "ΔCD (nm)", "ΔI 均方根", "最大 |ΔI|"])
+        self.mode = QTabBar()
+        self.mode.addTab("单项采样加密")
+        self.mode.addTab("RCWA 增阶复核")
+        self.mode.setExpanding(False)
+        box.addWidget(self.mode)
+        self.heading = QLabel()
+        box.addWidget(self.heading)
+        self.point, self.inputs, self.origin = _exposure_point(parent, self.config)
+        self.orders = QWidget()
+        order_bar = QHBoxLayout(self.orders)
+        order_bar.setContentsMargins(0, 0, 0, 0)
+        self.low, self.high = QSpinBox(), QSpinBox()
+        h = self.point.get("rcwa_order", 3)
+        for label, spin, value in (("基准 h", self.low, h), ("复核 h", self.high, h+2)):
+            order_bar.addWidget(QLabel(label))
+            spin.setRange(1, precision.MAX_ORDER)
+            spin.setValue(value)
+            spin.setAccessibleName(label)
+            order_bar.addWidget(spin)
+        order_bar.addStretch()
+        policy = "自适应上限" if self.point.get("rcwa_adaptive") else "固定阶"
+        order_bar.addWidget(QLabel(f"配置为{policy} h={h}　·　复核只算两个固定阶，不改配置"))
+        box.addWidget(self.orders)
+        self.table = QTableWidget()
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -224,18 +278,23 @@ class Editor(QDialog):
         self.preview.setStyleSheet("background:#fff; border:1px solid #d5e5ee")
         panel.addWidget(self.preview)
         info = QVBoxLayout()
-        self.detail = QLabel("点击「开始对比」计算，选中加密行可查看差分图或采用该项设置。")
+        self.detail = QLabel()
         self.detail.setTextFormat(Qt.PlainText)
         self.detail.setWordWrap(True)
         info.addWidget(self.detail)
         target = c.get("target", "both") if c.get("pattern", "HV") == "HV" else "both"
-        info.addWidget(QLabel(
+        self.sampling_note = QLabel(
             f"离焦 {c.get('focus', 0)} nm　剂量 {c.get('dose', 40)} mJ/cm²　"
             f"CD 目标 {'全部' if target == 'both' else target}\n"
             "差值为加密值减基准值。CD 在各自网格测量，无法测量时显示「—」。\n"
             "光强按全亮场归一，在基准像素中心比较。蓝色为负，橙色为正。\n"
             "色标为 ±最大 |ΔI|（下限 10⁻¹²）。单次差值仅反映采样敏感性。\n"
-            "上限为 1024² 网格、512 个光源点、65 个扫描点，超预算项跳过。"))
+            "上限为 1024² 网格、512 个光源点、65 个扫描点，超预算项跳过。")
+        info.addWidget(self.sampling_note)
+        self.order_note = QLabel()
+        self.order_note.setTextFormat(Qt.PlainText)
+        self.order_note.setWordWrap(True)
+        info.addWidget(self.order_note)
         panel.addLayout(info, 1)
         box.addLayout(panel)
         controls = QHBoxLayout()
@@ -256,18 +315,89 @@ class Editor(QDialog):
         self.apply.clicked.connect(self.accept)
         self.close_button.clicked.connect(self.reject)
         self.table.itemSelectionChanged.connect(self._select)
+        self.mode.currentChanged.connect(self._setup)
+        for spin in (self.low, self.high):
+            spin.valueChanged.connect(self._setup)
+        self._setup()
+
+    def _setup(self):
+        review = self.mode.currentIndex() == 1
+        self.rows = []
+        self.table.clearSelection()
+        self.table.clearContents()
+        self._select()
+        self.bar.setValue(0)
+        self.orders.setVisible(review)
+        self.apply.setVisible(not review)
+        self.sampling_note.setVisible(not review)
+        self.order_note.setVisible(review)
+        self.start.setEnabled(True)
+        # 阶数框中按回车仅提交数值，避免 Qt 顺带触发耗时的默认按钮。
+        self.start.setAutoDefault(not review)
+        self.start.setDefault(not review)
+        self.close_button.setAutoDefault(not review)
+        self.start.setText("开始增阶复核" if review else "开始对比")
+        if not review:
+            self.heading.setText("每次仅改变一项，保持版图、视场和曝光条件一致，关闭随机噪声。")
+            self.table.setRowCount(4)
+            self.table.setColumnCount(7)
+            self.table.setHorizontalHeaderLabels(
+                ["方案", "网格边长", "光源点 / 扫描点", "CD (nm)", "ΔCD (nm)", "ΔI 均方根", "最大 |ΔI|"])
+            self.detail.setText("点击「开始对比」计算，选中加密行可查看差分图或采用该项设置。")
+            return
+        self.table.setRowCount(2)
+        self.table.setColumnCount(8)
+        c = self.point
+        pattern = (c.get("mask_reference") or {}).get("pattern", c.get("pattern", "HV"))
+        cd_label = "平均 CD (nm)" if pattern == "custom" else "最差 CD (nm)"
+        self.table.setHorizontalHeaderLabels(
+            ["固定阶", "工艺判定", cd_label, "ΔCD (nm)", "EPE (nm)", "ΔEPE (nm)", "ΔI 均方根", "最大 |ΔI|"])
+        direction = c.get("target", "both") if pattern == "HV" else pattern
+        direction = {"both": "H + V", "custom": "自绘全图", "dot": "圆点"}.get(direction, direction)
+        self.heading.setText(f"{self.origin}　·　按原设计计量 {direction}　·　离焦 {c.get('focus', 0):+.8g} nm"
+                             f"　·　剂量 {c.get('dose', 40):.9g} mJ/cm²")
+        self.order_note.setText("")
+        try:
+            low, high = self.low.value(), self.high.value()
+            plan = rcwa_compare.plan(c, low, high)
+            n, beams, scans = _counts(dict(c, rcwa_order=low))
+        except ValueError as error:
+            self.start.setEnabled(False)
+            self.detail.setText(str(error))
+            return
+        self.detail.setText(f"两次定阶成像 · {n}² 网格 · {beams} 个源 · {scans} 个扫描点 · "
+                            f"通光至少 h={plan['required']}。高阶、多源或多块可能耗时较长。")
+        limit = c.get("epe_limit", 0)
+        cd, tolerance = c.get("cd", 20), c.get("tolerance", .1)
+        if pattern == "custom":
+            bound = min(cd*tolerance, limit) if limit else cd*tolerance
+            criterion = f"自绘全图 EPE ≤ {bound:.5g} nm"
+        else:
+            criterion = f"CD 目标 {cd:g} nm ± {100*tolerance:.5g}%"
+            if limit:
+                criterion += f" · EPE ≤ {limit:g} nm"
+        self.order_note.setText(
+            f"{plan['scope']}。\n"
+            f"{criterion}。同一掩模和光源，关闭随机抽样，不扫焦、不搜索剂量。\n"
+            "差值为复核减基准。空中像按全亮场归一，蓝负橙正，色标为 ±最大 |ΔI|（下限 10⁻¹²）。\n"
+            "失印或不可测时显示「—」。工艺合格或两阶差值小，均不能确认数值收敛。")
 
     def _start(self):
-        if self.worker:
+        if self.worker or not self.start.isEnabled():
             return
         self.rows = []
         self.table.clearSelection()
         self.table.clearContents()
         self._select()
+        job = partial(compare, self.config)
+        if self.mode.currentIndex() == 1:
+            job = partial(_order_rows, self.point, self.low.value(), self.high.value(), self.inputs)
+        self.orders.setEnabled(False)
+        self.mode.setEnabled(False)
         self.start.setEnabled(False)
         self.close_button.setText("取消计算并关闭")
         self._progress(0, "正在准备对比")
-        self.worker = _Worker(self, self.config)
+        self.worker = _Worker(self, job)
         self.worker.progress.connect(self._progress)
         self.worker.finished.connect(self._finished)
         self.worker.start()
@@ -285,6 +415,8 @@ class Editor(QDialog):
         if self.closing:
             super().reject()
             return
+        self.mode.setEnabled(True)
+        self.orders.setEnabled(True)
         self.start.setEnabled(True)
         self.close_button.setText("关闭")
         if worker.error or not worker.rows:
@@ -293,13 +425,18 @@ class Editor(QDialog):
         self.rows = worker.rows
         chosen = None
         for i, row in enumerate(self.rows):
-            values = [row["name"]] + ["—"] * 6
-            if "counts" in row:
-                n, beams, scans = row["counts"]
-                values[1:3] = [str(n), f"{beams} / {scans}"]
-            for j, key in enumerate(("cd", "dcd", "rms", "peak"), 3):
-                if np.isfinite(row.get(key, np.nan)):
-                    values[j] = f"{row[key]:.6g}"
+            if "h" in row:
+                values = [f"{row['name']} h={row['h']}", row["status"]]
+                keys = ("cd", "dcd", "epe", "depe", "rms", "peak")
+            else:
+                values = [row["name"], "—", "—"]
+                if "counts" in row:
+                    n, beams, scans = row["counts"]
+                    values[1:3] = [str(n), f"{beams} / {scans}"]
+                keys = ("cd", "dcd", "rms", "peak")
+            for key in keys:
+                value = row.get(key, np.nan)
+                values.append(f"{value:.6g}" if np.isfinite(value) else "—")
             if row.get("skip"):
                 values[3] = "已跳过"
             elif i and chosen is None:
@@ -325,7 +462,10 @@ class Editor(QDialog):
             img = QImage(rgb.data, w, h, 3*w, QImage.Format_RGB888)
             self.preview.setPixmap(QPixmap.fromImage(img).scaled(
                 176, 176, Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        if row:
+        if "transition" in row:
+            notes = [f"h={r['h']} {r['reason']}" for r in self.rows if r["reason"]]
+            self.detail.setText("　".join([row["transition"], *notes]))
+        elif row:
             note = row.get("skip") or row.get("reason") or "选中加密方案可单独采用该项采样设置。"
             self.detail.setText(f"{row['name']}　{note}")
 

@@ -77,7 +77,7 @@ class PowerTests(unittest.TestCase):
                     actual = rows.out[my+rows.h, mx+rows.h]/op.clear
                     np.testing.assert_allclose(actual, (abs(vec*amp)**2).sum(axis=0), atol=1e-13)
 
-    def test_full_order_limit_and_early_adaptive_stop(self):
+    def test_full_order_limit_uniform_layer_is_analytic(self):
         c, mask = case(rcwa_order=precision.MAX_ORDER, tmm_on=False)
         mask.fill(1.)
         for adaptive in (False, True):
@@ -87,11 +87,10 @@ class PowerTests(unittest.TestCase):
                 rows = _rcwa_orders(data, 0, lambda: False)
                 self.assertEqual(rows.h, rows.info["order"])
                 self.assertEqual(len(rows), (2*rows.h+1)**2)
-                if adaptive:
-                    self.assertTrue(rows.info["converged"])
-                    self.assertLess(rows.h, c["rcwa_order"])
-                else:
-                    self.assertEqual(rows.h, 20)
+                self.assertIsNone(rows.info["converged"])
+                self.assertEqual(rows.info["checked"], 0)
+                self.assertEqual(rows.info["status"], "analytic")
+                self.assertEqual(rows.h, 20)
                 # 轴上 X 偏振入射的清场只含零级。
                 expected = (abs(rcwa.clear(c, 0., 0.)[:, 0])**2).sum()
                 self.assertAlmostEqual(rows.exit, expected)

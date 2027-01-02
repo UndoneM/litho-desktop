@@ -601,6 +601,9 @@ class Editor(Q.QDialog):
         work = f"{self.nsrc} 个正权源 · {scope}通光至少需 h = {required}"
         if h >= required:
             work += f" · 每幅掩模最多 {solves * blocks:,} 次严格求解"
+            if c["rcwa_adaptive"]:
+                from litho.imaging.rcwa_convergence import preflight, budget_text
+                work += "\n" + budget_text(preflight(c, self.beams, orders), self.nsrc)
         else:
             work += " · 当前阶数不足"
         reference = (2*3 + 1)**2
@@ -652,7 +655,7 @@ class Editor(Q.QDialog):
                 f"覆盖显著频谱峰，且主峰后连续两次有效增阶的通光复谱变化均 ≤ {c['rcwa_tol']:.4g} 才判收敛。"
                 "达到上限仍可能未收敛。")
         else:
-            self.convergence.setText("各光源均按固定阶 h 求解，只检查通光覆盖。请比较相邻阶结果，确认收敛后再用于优化。")
+            self.convergence.setText("固定阶只检查通光覆盖。运行后可在「RCWA 判定」查看源点，在「收敛检查」对比两阶实际成像。")
         self.method_note.setText(hint)
         try:
             self.required, message = self._rcwa_budget(c)

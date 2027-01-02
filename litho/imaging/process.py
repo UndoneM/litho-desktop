@@ -614,6 +614,10 @@ def run(c, mask, progress=lambda *_: None, cancel=lambda: False, target_mask=Non
     if guard is not None:result['sraf_peak']=ratios
     if rcwa_reports:
         result["rcwa_reports"] = rcwa_reports
+        from .rcwa_convergence import summarize
+        verdict = summarize(rcwa_reports)
+        if verdict is not None:
+            result["rcwa_convergence"] = verdict
     if pupil is not None:
         result["pupil_energy"] = pupil
     i, j = best[1]

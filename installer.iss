@@ -1,5 +1,5 @@
 ﻿#define Product "计算光刻研究工具"
-#define Version "2.26"
+#define Version "2.27"
 #define ExeName Product + ".exe"
 
 [Setup]
@@ -10,7 +10,7 @@ AppVerName={#Product} V{#Version}
 VersionInfoVersion={#Version}.0.0
 VersionInfoProductName={#Product}
 PrivilegesRequired=lowest
-DefaultDirName={localappdata}\Programs\LithoDesktop-v226
+DefaultDirName={localappdata}\Programs\LithoDesktop-v227
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
 AlwaysShowDirOnReadyPage=yes
@@ -34,7 +34,7 @@ Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; Flags: unchecked
 
 [Files]
-Source: "dist-v226\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist-v227\{#Product}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{userprograms}\{#Product}"; Filename: "{app}\{#ExeName}"; WorkingDir: "{app}"
@@ -62,4 +62,7 @@ begin
   if CurStep <> ssPostInstall then Exit;
   RemoveOldShortcut(ExpandConstant('{userprograms}\{#Product} V2.25.lnk'));
   RemoveOldShortcut(ExpandConstant('{userdesktop}\{#Product} V2.25.lnk'));
+  { 自 V2.26 起入口不带版本号。开始菜单和选中的桌面入口已由 [Icons] 覆盖。 }
+  if not WizardIsTaskSelected('desktopicon') then
+    RemoveOldShortcut(ExpandConstant('{userdesktop}\{#Product}.lnk'));
 end;

@@ -1,12 +1,18 @@
-# 计算光刻研究工具 V2.26 · Windows
+# 计算光刻研究工具 V2.27 · Windows
 
 [下载 Windows 安装包](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Setup-x64.exe) · [免安装 ZIP](https://github.com/UndoneM/litho-desktop/releases/latest/download/LithoDesktop-Windows-x64.zip)
 
-**V2.26 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
+**V2.27 的公开下载尚未签名。** 下载后可按发布页的 SHA-256 清单核对文件。参见 [Code signing policy](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md) 和[隐私说明](https://github.com/UndoneM/litho-desktop/blob/main/CODE_SIGNING.md#privacy-policy)。
 
 安装版按向导安装。免安装版解压后保留整个目录，双击「计算光刻研究工具.exe」启动。请保留同级的 `_internal` 文件夹。启动时只载入默认参数，点击「单焦面曝光」或「运行扫焦」后才开始计算。程序在本地运行，不连接或控制实机。
 
 **使用软件**　[三个主界面](#三个主界面) · [模型手册](docs/HANDBOOK.md) · [导入实测数据](docs/INPUT_API.md) · [交互式光学教程](https://undonem.github.io/zernike-optics/)
+
+## RCWA 结果可信到什么程度
+
+载入「34 RCWA 双光源收敛与成像复核」，点「单焦面曝光 → RCWA 判定」。先看未确认的照明权重，再选中具体光源，检查每次增阶后通光复谱的相对变化。切换到「收敛检查 → RCWA 增阶复核」，可在同一曝光点比较两个固定阶的空中像、CD、EPE 与合格判定。[双光源算例与判据](docs/RESEARCH_22.md#怎样判断-rcwa-阶数是否足够)
+
+顶部「示教」分别引导曝光成像、光源与掩模优化和扫描曝光。可以在运行前熟悉设置，也可以算完后再看，指引会根据当前结果变化。启动时不自动进入示教，按 Esc 可随时退出。
 
 ## 瞳面能量、成像 ETC 与检查更新
 

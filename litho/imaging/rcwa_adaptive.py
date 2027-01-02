@@ -132,14 +132,22 @@ def solve_adaptive(c, mask, sx, sy, cancel, solve_fixed):
             error = float(np.linalg.norm(current - previous) / scale)
             if effective and h > peak:
                 streak = streak + 1 if error <= tol else 0
-        history.append(dict(order=h, error=error, effective=effective and previous is not None))
+        history.append(dict(order=h, error=error, effective=effective and previous is not None,
+                            eligible=effective and previous is not None and h > peak, streak=streak))
         matrix = candidate
         previous = current
         if h >= guard and streak >= 2:
             reason = "converged"
             break
 
+    # 上限可能落在两个重复谐波之间。空增阶产生的近零变化不能替代有效比较。
+    eligible = [r for r in history if r["eligible"]]
+    floor = max(1, required, peak)
+    for _ in range(2):
+        floor = min((floor//step + 1)*step for step in steps)
     info = dict(order=history[-1]["order"], error=history[-1]["error"], history=history,
+                valid_steps=len(eligible), effective_error=eligible[-1]["error"] if eligible else None,
+                minimum_limit=max(floor, guard), streak=streak,
                 converged=reason == "converged", reason=reason, required_order=required,
                 peak_order=peak, guard_order=guard, **failure)
     if reason == "order_limit":

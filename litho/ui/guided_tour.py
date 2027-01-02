@@ -51,14 +51,24 @@ class Guide(W.QWidget):
         super().__init__(host)
         self.host = host
         self.steps = (tour_imaging, tour_optimization, tour_scan)[host.mode].steps(host)
+        self.steps.append((
+            '先保存工作，再检查更新',
+            '示教只介绍入口，不会联网。退出后手动点「检查更新」才会查询 GitHub 正式版。'
+            '下载后会核对大小和 SHA-256。先保存配置并确认来源，再决定是否启动安装向导。便携版需另选安装目录。',
+            host.update_btn,
+        ))
         self.topic = host.nav.tabText(host.mode)
         self.index = -1
         self.spot = C.QRect()
         self._ended = False
         self._scrolls = {}
         self._tabs = {}
+        self._comparison_extras = []
         self._folds = {}
         self._anchors = set()
+        self._focus = host.focusWidget()
+        self._player = host.plan.mirror_player if host.mode == 2 else None
+        self._resume = self._player is not None and self._player.timer.isActive()
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName(self.topic + '示教')
         self.setAttribute(Qt.WA_NoMousePropagation)
@@ -129,6 +139,8 @@ class Guide(W.QWidget):
         layout.addLayout(footer)
 
     def begin(self):
+        if self._resume:
+            self._player.pause()
         self.setGeometry(self.host.rect())
         self.show()
         self.raise_()
@@ -186,8 +198,15 @@ class Guide(W.QWidget):
             if not isinstance(tabs, W.QTabWidget):
                 continue
             for i in range(tabs.count()):
-                if tabs.widget(i) in ancestors:
+                if tabs.widget(i) in ancestors and tabs.isTabVisible(i) and tabs.isTabEnabled(i):
                     self._tabs.setdefault(tabs, tabs.currentIndex())
+                    if tabs is self.host.tabs and i == 2 and tabs.currentIndex() != i:
+                        # comparison_mode normally makes room for the gallery.
+                        # Hide only the rows we can restore without emitting a tab change.
+                        for row in (self.host.stats_box, self.host.browse, self.host.summary):
+                            if not row.isHidden():
+                                self._comparison_extras.append(row)
+                                row.hide()
                     _tab(tabs, i)
                     break
         for button, panel in self.host.settings.sections:
@@ -201,6 +220,12 @@ class Guide(W.QWidget):
     def reposition(self):
         if self._ended or self.index < 0:
             return
+        if not self.target.isVisible():
+            # A report can disappear between steps. Highlight the action
+            # that produces results without forcing any control to appear.
+            w = self.host
+            fallback = w.scanTabs.tabBar() if w.mode == 2 else (w.once, w.opt)[w.mode]
+            self._reveal(fallback if fallback.isVisible() else w.tour_btn)
         for area in self.areas:
             layout = area.widget().layout()
             if layout:
@@ -217,8 +242,6 @@ class Guide(W.QWidget):
             rect = rect.united(_rect(self.field_label, self.host))
         for area in self.areas:
             rect = rect.intersected(_rect(area.viewport(), self.host))
-        if not self.target.isVisible():
-            rect = C.QRect()
         if not rect.isEmpty():
             rect = rect.adjusted(-5, -5, 5, 5).intersected(self.rect().adjusted(3, 3, -3, -3))
         self.spot = rect
@@ -229,9 +252,15 @@ class Guide(W.QWidget):
         r = self.spot
         margin, gap = 18, 21
         width = min(484, self.width()-2*margin)
+        # A wide central control can leave no space above or below. A narrower
+        # card often fits alongside it, even with the log dock open.
+        side = max(r.left(), self.width()-r.right()-1) - margin - gap
+        vertical = max(r.top(), self.height()-r.bottom()-1) - margin - gap
+        layout = self.card.layout()
+        if layout.minimumSize().width() <= side < width and vertical < layout.totalHeightForWidth(width):
+            width = side
         self.card.setFixedWidth(width)
-        height = self.card.layout().totalHeightForWidth(width)
-        height = max(height, self.card.minimumSizeHint().height())
+        height = max(layout.totalHeightForWidth(width), self.card.minimumSizeHint().height())
         cx, cy = r.center().x(), r.center().y()
         def clamp(x, y):
             return C.QRect(max(margin, min(x, self.width()-margin-width)),
@@ -261,16 +290,20 @@ class Guide(W.QWidget):
         p.end()
 
     def eventFilter(self, obj, event):
+        kind = event.type()
+        # Even a signal-blocked tab change sends Show. The embedded plan's
+        # showEvent normally revalidates (and can discard) a saved plan.
+        if kind == C.QEvent.Show and obj is self.host.plan:
+            return True
         if self._ended:
             return False
-        kind = event.type()
         if obj is self.host:
             if kind == C.QEvent.Resize:
                 self.setGeometry(self.host.rect())
                 self.layout_timer.start(0)
             elif kind == C.QEvent.WindowDeactivate:
                 self.auto.setChecked(False)
-        if kind in (C.QEvent.Move, C.QEvent.Resize) and obj in self._anchors:
+        if kind in (C.QEvent.Move, C.QEvent.Resize, C.QEvent.Hide) and obj in self._anchors:
             self.layout_timer.start(0)
         if kind == C.QEvent.KeyPress and isinstance(obj, W.QWidget) and obj.window() is self.host:
             key = event.key()
@@ -297,14 +330,21 @@ class Guide(W.QWidget):
             return True
         return False
 
+    def closeEvent(self, event):
+        self.finish()
+        event.accept()
+
     def finish(self):
         if self._ended:
             return
         self._ended = True
         self.auto_timer.stop()
         self.layout_timer.stop()
-        W.QApplication.instance().removeEventFilter(self)
         try:
+            for row in self._comparison_extras:
+                row.show()
+            if self._comparison_extras:
+                self.host.tabs.parentWidget().layout().activate()
             for tabs, i in reversed(self._tabs.items()):
                 _tab(tabs, i)
             for button, state in self._folds.items():
@@ -314,7 +354,13 @@ class Guide(W.QWidget):
             for sb, value in self._scrolls.items():
                 sb.setValue(value)
         finally:
+            W.QApplication.instance().removeEventFilter(self)
+            if self._resume and not self._player.timer.isActive():
+                self._player.toggle()
             self.host.tour = None
             self.hide()
-            self.host.tour_btn.setFocus()
+            focus = self._focus
+            if focus is None or not focus.isVisible() or not focus.isEnabled():
+                focus = self.host.tour_btn
+            focus.setFocus()
             self.deleteLater()

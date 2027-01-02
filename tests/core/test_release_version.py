@@ -47,7 +47,7 @@ class ReleaseVersion(unittest.TestCase):
     def test_upgrade_reuses_registered_installation(self):
         installer = (release.ROOT / "installer.iss").read_text("utf-8-sig")
         setup = installer.split("[Setup]", 1)[1].split("\n[", 1)[0].splitlines()
-        # V2.25 按当前用户以 64 位模式登记。升级须保留同一安装标识和模式。
+        # V2.25 和 V2.26 按当前用户以 64 位模式登记。升级须保留同一安装标识和模式。
         for field in ("AppId={{1EED47D0-101A-4B9E-8AE4-460EE471C321}",
                       "PrivilegesRequired=lowest", "ArchitecturesInstallIn64BitMode=x64compatible",
                       "UsePreviousAppDir=yes", "UsePreviousTasks=yes", "AlwaysShowDirOnReadyPage=yes"):
@@ -69,7 +69,11 @@ class ReleaseVersion(unittest.TestCase):
         self.assertCountEqual(re.findall(r"RemoveOldShortcut\(ExpandConstant\('([^']+)'\)\)", code), [
             r"{userprograms}\{#Product} V2.25.lnk",
             r"{userdesktop}\{#Product} V2.25.lnk",
+            r"{userdesktop}\{#Product}.lnk",
         ])
+        self.assertIn("if not WizardIsTaskSelected('desktopicon') then "
+                      r"RemoveOldShortcut(ExpandConstant('{userdesktop}\{#Product}.lnk'));",
+                      " ".join(code.split()))
         self.assertIn(r"if CompareText(Link.TargetPath, ExpandConstant('{app}\{#ExeName}')) = 0 then "
                       "if not DeleteFile(LinkPath)", " ".join(code.split()))
         self.assertNotRegex(installer, r'(?im)^Type:.*\{user(?:desktop|programs)\}')
@@ -85,13 +89,23 @@ class ReleaseVersion(unittest.TestCase):
         self.assertEqual(source.count("setWindowTitle(APP_TITLE"), 2)
 
     def test_old_version_markers(self):
-        for number in ("1.95", "1.96", "2.0", "2.1", "2.2", "2.21", "2.22", "2.23", "2.24", "2.25"):
+        for number in ("1.95", "1.96", "2.0", "2.1", "2.2", "2.21", "2.22", "2.23", "2.24", "2.25", "2.26"):
             for version in (f"V{number}", f"v{number}"):
                 with self.subTest(version=version):
                     self.assertIsNotNone(release.OLD_VERSION.search(f"{release.APP.name} {version} · Windows"))
-        for version in (f"V{VERSION}", "V2.250", "V2.25.1", "V2.25a", "XV2.25"):
+        for version in (f"V{VERSION}", "V2.260", "V2.26.1", "V2.26a", "XV2.26"):
             with self.subTest(version=version):
                 self.assertIsNone(release.OLD_VERSION.search(version))
+
+    def test_release_document_versions(self):
+        for name in ("README.md", "THIRD_PARTY.md", "docs/HANDBOOK.md", "docs/ENGINEERING_GAPS.md",
+                     "docs/RESEARCH_22.md", "docs/V2_MODELS.md", "docs/SCAN_API.md",
+                     "CODE_SIGNING.md", "signing/README.md"):
+            with self.subTest(file=name):
+                lines = (release.ROOT / name).read_text("utf-8-sig").splitlines()
+                header = "\n".join(lines[:3])
+                self.assertIn(f"V{VERSION}", header)
+                self.assertIsNone(release.OLD_VERSION.search(header))
 
     def test_distribution_names(self):
         root = release.ROOT

@@ -157,6 +157,10 @@ def _rcwa_details(c):
         coverage = "局部" if local else "全域"
         lines.append(f"{coverage}通光所需阶数 ±{need}" +
                      ("（当前阶数不足）" if need > settings["rcwa_order"] else ""))
+        if adaptive and need <= settings["rcwa_order"]:
+            from litho.imaging import source, rcwa_convergence
+            beams = source.samples(c)
+            lines.append(rcwa_convergence.budget_text(rcwa_convergence.preflight(c, beams), len(beams)))
     except (ImportError, ValueError, ArithmeticError) as exc:
         lines.append(f"无法估算通光阶数（{exc}）")
     return lines

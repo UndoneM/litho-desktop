@@ -1,4 +1,4 @@
-"""V2.26 本地发布工具。默认只检查输入，不构建或上传。"""
+"""V2.27 本地发布工具。默认只检查输入，不构建或上传。"""
 import argparse
 import json
 import os
@@ -12,10 +12,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from litho.core.version import VERSION
 from tools import collect_licenses as licenses
 
-OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])(?:V1\.(?:95|96)|V2\.(?:[012]|21|22|23|24|25))(?![A-Za-z0-9]|\.\d)", re.I)
+OLD_VERSION = re.compile(r"(?<![A-Za-z0-9])(?:V1\.(?:95|96)|V2\.(?:[012]|21|22|23|24|25|26))(?![A-Za-z0-9]|\.\d)", re.I)
 ROOT = licenses.ROOT
 APP = licenses.APP
-WORK = ROOT / "tmp/v226"
+WORK = ROOT / "tmp/v227"
 OUTPUT = ROOT.parent / f"计算光刻研究工具-{VERSION}"
 HELP = ("README.md", "docs/HANDBOOK.md", "docs/references.md", "docs/AUDIT.md",
         "docs/V2_REFERENCES.md", "docs/V2_MODELS.md", "docs/ENGINEERING_GAPS.md", "docs/RCWA_21.md",
@@ -75,6 +75,9 @@ def examples():
             image_focus_weight=1., image_msd_weight=20.,
             scan12c=dict(extent="single", surface="flat", scheme="3", mode="z",
                          samples=3, profile="flat", sag=0., slit=2.5)),
+        "34 RCWA 双光源收敛与成像复核": dict(benchmark, compute_backend="cpu", rcwa_order=10,
+            rcwa_adaptive=True, rcwa_tol=.01, source="custom", source_count=2,
+            source_points=[[0.,0.,1.],[.8,0.,3.]], rcwa_workers=2),
         f"22 V{VERSION} 高精度小窗口": benchmark,
         f"23 V{VERSION} RCWA 全域自适应": dict(cell, rcwa_method="full", rcwa_tol=.01,
                                        **precision.RCWA_PRESET),
@@ -201,7 +204,7 @@ def main():
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     os.environ["PYQTGRAPH_QT_LIB"] = "PySide6"
     os.environ["QT_API"] = "pyside6"
-    if APP != ROOT / "dist-v226/计算光刻研究工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
+    if APP != ROOT / "dist-v227/计算光刻研究工具" or licenses.WORK != WORK / "build/work/LithoDesktop":
         raise SystemExit(f"许可收集目录与 V{VERSION} 构建目录不一致")
     WORK.mkdir(parents=True, exist_ok=True)
     for key in ("TEMP", "TMP", "TMPDIR"):

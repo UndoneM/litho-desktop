@@ -8,7 +8,7 @@ from threading import Lock
 import numpy as np
 
 from litho.core import precision
-from litho.imaging import jones
+from litho.imaging import jones, rcwa_convergence
 from litho.imaging.compute_backend import cached_response
 from litho.imaging.rcwa_linalg import capture_backends
 
@@ -36,7 +36,9 @@ def _solve(c, mask, sx, sy, cancel):
     method = c.get("rcwa_method", "full")
     adaptive = c.get("rcwa_adaptive", False)
     stats = dict(order=0, min_order=precision.MAX_ORDER, checked=0, failed=0, reused=0,
-                 error=None, converged=None, method=method, adaptive=adaptive)
+                 error=None, effective_error=None, causes={}, converged=None, method=method, adaptive=adaptive,
+                 limit=int(c.get("rcwa_order", 3)), tolerance=float(c.get("rcwa_tol", .01)),
+                 required_order=int(precision.solver_orders(c, [[sx, sy]])[0]))
     # 仅在同一照明点、同一物理尺寸、加窗前按块复用。最多约 27 MiB。
     repeated = OrderedDict()
 
@@ -48,11 +50,16 @@ def _solve(c, mask, sx, sy, cancel):
                 repeated.move_to_end(key)
                 stats["reused"] += 1
                 return repeated[key]
-        if adaptive:
+        # 纯均匀层由解析解给出，不把重复的零差异当作增阶证据。
+        uniform = (not cfg.get("mask_height", 60.) or
+                   (cfg.get("absorber_n", .95) == 1. and cfg.get("absorber_k", .03) == 0.) or
+                   not patch.any() or patch.all())
+        if adaptive and not uniform:
             matrix, record = solve_adaptive(cfg, patch, u, v, stop, rcwa.solve)
             if record["reason"] == "insufficient_coverage":
                 raise ValueError("局部 RCWA 未覆盖通光级次，请检查分区和阶数。")
             stats["checked"] += 1
+            rcwa_convergence.add_check(stats, record)
             if not record["converged"]:
                 stats["failed"] += 1
             if record["error"] is not None:
@@ -89,6 +96,7 @@ def _solve(c, mask, sx, sy, cancel):
         matrix = apply_defect(c, mask, sx, sy, matrix, cancel)
         stats["buried_defect"] = "local multilayer correction"
     stats["spectrum_order"] = matrix.shape[0] // 2
+    rcwa_convergence.label(stats)
     rcwa._check(cancel)
     return matrix, stats
 
@@ -124,14 +132,18 @@ def format_reports(reports):
     if method != "full":
         parts.append(f"每源局部 RCWA {rows[0]['strict_tiles']}/{rows[0]['total_tiles']} 块")
         parts.append(f"重复块累计复用 {sum(r['reused'] for r in rows)} 次")
+    verdict = rcwa_convergence.summarize(reports)
+    if verdict:
+        parts.append(verdict["headline"])
     if rows[0]["adaptive"]:
         checked = sum(r["checked"] for r in rows)
         failed = sum(r["failed"] for r in rows)
-        errors = [r["error"] for r in rows if r["error"] is not None]
+        errors = [r["effective_error"] for r in rows if r.get("effective_error") is not None]
         if checked:
-            parts.append(f"{failed}/{checked} 次未确认收敛" if failed else "通光复谱连续两次达标")
+            if not verdict or method != "full":
+                parts.append(f"{failed}/{checked} 次未确认收敛" if failed else "通光复谱连续两次达标")
             if errors:
-                parts.append(f"最大末次相对变化 {max(errors):.3%}")
+                parts.append(f"最大末次有效相对变化 {max(errors):.3%}")
             if any(r.get("message") for r in rows):
                 parts.append("有数值求解失败，保留最后有效阶")
     parts.extend(sorted({r["backend"] for r in rows}))
@@ -239,7 +251,12 @@ class Electromagnetic:
             _check(self.cancel)
             matrix, details = self.response(index, self.cancel) if take is None else take(index)
             _check(self.cancel)
-            self.reports[int(index)] = json.loads(details.tobytes())
+            if int(index) not in self.reports:
+                # 命中缓存后重新绑定当前曝光的源权重。不同 SMO 候选可共享复谱。
+                row = json.loads(details.tobytes())
+                row.update(sx=float(sx), sy=float(sy), weight=float(self.beams[index, 2]),
+                           source_count=len(self.beams))
+                self.reports[int(index)] = row
             if self.on_source is not None and slit_pos is None:
                 self.on_source(index, len(self.beams), self.reports[int(index)])
                 _check(self.cancel)

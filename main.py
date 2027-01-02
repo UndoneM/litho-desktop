@@ -722,8 +722,11 @@ class Window(W.QMainWindow):
         self.pupil_btn=button('瞳面能量',self.inspect_pupil)
         self.pupil_btn.setToolTip('查看本次曝光实际使用的照明、掩模衍射和投影瞳功率。')
         self.pupil_btn.hide()
+        self.rcwa_btn=button('RCWA 判定',self.inspect_rcwa)
+        self.rcwa_btn.setAccessibleName('RCWA 判定')
+        self.rcwa_btn.hide()
         strip=W.QHBoxLayout()
-        strip.addWidget(self.integration,1);strip.addWidget(self.pupil_btn)
+        strip.addWidget(self.integration,1);strip.addWidget(self.rcwa_btn);strip.addWidget(self.pupil_btn)
         strip.addWidget(self.drift_btn);strip.addWidget(self.budget_btn)
         panel.addLayout(strip)
         self.tabs=W.QTabWidget();panel.addWidget(self.tabs,1)
@@ -1032,7 +1035,7 @@ class Window(W.QMainWindow):
     def display(self,ready):
         self.empty.setVisible(not ready)
         if not ready:
-            self.drift_btn.hide();self.budget_btn.hide();self.pupil_btn.hide()
+            self.drift_btn.hide();self.budget_btn.hide();self.pupil_btn.hide();self.rcwa_btn.hide()
         for w in (self.tabs,self.stats_box,self.integration,self.summary,self.browse):w.setVisible(ready)
     def mark(self):
         self._revision+=1
@@ -1228,6 +1231,12 @@ class Window(W.QMainWindow):
         w.tick.connect(self.progress_update);w.finished.connect(self.complete)
         if self.browser.job is None:w.start()
         else:self.waiting_worker=w
+    def inspect_rcwa(self):
+        if self.worker or self.closing or self.mode==2 or not self.record:return
+        from litho.ui.imaging import rcwa_status_ui
+        r=self.record["result"]
+        if r.get("rcwa_convergence"):
+            rcwa_status_ui.show(self,r["rcwa_reports"],r["rcwa_convergence"])
     def inspect_pupil(self):
         if self.worker or self.closing or self.mode==2 or not self.record:return
         from litho.ui.imaging import pupil_energy_ui
@@ -1294,6 +1303,7 @@ class Window(W.QMainWindow):
         self.drift_btn.setEnabled(ready and self.record is not None)
         self.budget_btn.setEnabled(ready and self.record is not None)
         self.pupil_btn.setEnabled(ready and self.record is not None)
+        self.rcwa_btn.setEnabled(ready and self.record is not None)
         self.view.compute.setEnabled(ready)
         self.view.setEnabled(not (self.refreshing or self.refresh_failed))
     def _browse_previous(self):
@@ -1468,6 +1478,15 @@ class Window(W.QMainWindow):
         self.drift_btn.setVisible('centroid_nm' in r)
         self.budget_btn.setVisible('slit_budget' in r)
         self.pupil_btn.setVisible(r.get('pupil_energy') is not None)
+        verdict=r.get('rcwa_convergence')
+        self.rcwa_btn.setVisible(bool(verdict))
+        if verdict:
+            color,bg,edge={'confirmed':('#006762','#e0f1ef','#83bdb5'),
+                'unchecked':('#33546b','#edf4fa','#afc4d4'),
+                'unconfirmed':('#814405','#fff2d8','#e2b967')}[verdict['status']]
+            self.rcwa_btn.setStyleSheet(f'QPushButton{{background:{bg};color:{color};border:1px solid {edge};font-weight:600}} '
+                f'QPushButton:hover{{border-color:{color}}} QPushButton:disabled{{color:#718d8c}}')
+            self.rcwa_btn.setToolTip(verdict["headline"]+'\n'+verdict["advice"]+'\n点击查看本次曝光各光源的判定和增阶记录。')
         self.integration.setText('本次结果  ·  '+slit_profile.integration_summary(c))
         self.integration.setToolTip('按生成这组结果时的配置显示。修改左侧设置后需要重新计算。\n'+
                                     (slit_profile.sampling_text(c.get('scan_count',5),c.get('slit_width',2.5))
@@ -1476,10 +1495,15 @@ class Window(W.QMainWindow):
             from litho.imaging.em_response import format_reports
             reports=r['rcwa_reports']
             label=precision.RCWA_METHODS[c.get('rcwa_method','full')]
-            if any(row['failed'] for row in reports.values()):
+            if verdict and verdict['status']=='unconfirmed':
+                from litho.imaging.rcwa_convergence import percentage
+                label+=' · 未确认收敛的照明权重 '+percentage(verdict['unconfirmed_weight'])
+            elif verdict and verdict['status']=='unchecked':
+                label+=' · 未做增阶判定'
+            elif any(row['failed'] for row in reports.values()):
                 label+=' · 未确认收敛'
             elif any(row['checked'] for row in reports.values()):
-                label+=' · 复谱变化达标'
+                label+=' · '+('局部' if c.get('rcwa_method','full')!='full' else '')+'复谱变化达标'
             self.integration.setText(self.integration.text()+'  ·  RCWA '+label)
             self.integration.setToolTip(self.integration.toolTip()+'\n'+format_reports(reports))
         self.tabs.setTabEnabled(2,opt is not None)
@@ -1721,6 +1745,7 @@ def smoke(q,w):
         'litho.optimization.fidelity',
         'litho.ui.imaging.orders_ui',
         'litho.ui.imaging.pupil_energy_ui',
+        'litho.ui.imaging.rcwa_status_ui',
         'litho.ui.update_ui',
         'litho.scanning.moment_mirrors',
     ):
@@ -1746,6 +1771,13 @@ def smoke(q,w):
     from litho.core import updater
     assert updater.version_key(VERSION)==updater.version_key('v'+VERSION)
     energy=sampled['result']['pupil_energy']
+    assert sampled['result']['rcwa_convergence']['status']=='unchecked'
+    from litho.imaging import rcwa_compare
+    review=rcwa_compare.compare(sample,3,5)
+    assert review["changed"] and abs(review["dcd"]-.77999)<.01
+    from litho.ui.imaging.rcwa_status_ui import RcwaDialog
+    inspector=RcwaDialog(w,sampled['result']['rcwa_reports'],sampled['result']['rcwa_convergence'])
+    inspector.close();inspector.deleteLater()
     assert energy['closure_error'] < 1e-8 and abs(energy['source_power']-1.) < 1e-10
     assert np.allclose(energy['exit'],pupil_energy.calculate(sample,sampled['mask'])['exit'])
     for method in ('full', 'tiles', 'hybrid'):
@@ -1753,6 +1785,8 @@ def smoke(q,w):
                      rcwa_order=8, compute_backend='gpu' if '--smoke-gpu' in sys.argv else 'cpu')
         result = calculate(trial, 'single', lambda *_: None, lambda: False)['result']
         detail = result['rcwa_reports'][0]
+        assert result['rcwa_convergence']['source_count']==1 and detail['weight']==1.
+        assert detail['status'] in ('confirmed','unconfirmed')
         assert detail['method'] == method and detail['checked'] > 0
         assert np.isfinite(result['images']).all()
         if '--smoke-gpu' in sys.argv:

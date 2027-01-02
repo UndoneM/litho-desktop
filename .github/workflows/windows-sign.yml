@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 125
     env:
-      PYTHONPATH: ${{ github.workspace }}/tmp/v226/verifier
+      PYTHONPATH: ${{ github.workspace }}/tmp/v227/verifier
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
       QT_QPA_PLATFORM: offscreen
@@ -47,7 +47,7 @@ jobs:
           ./signing/stage.ps1 -Stage App
       - name: Check the independent signature verifier before any approval
         run: |
-          python -m pip install --only-binary=:all: --target tmp/v226/verifier lief==1.0.0
+          python -m pip install --only-binary=:all: --target tmp/v227/verifier lief==1.0.0
           if ($LASTEXITCODE) { throw 'Failed to install the independent signature checker.' }
           python -B ./signing/check_verifier.py
           if ($LASTEXITCODE) { throw 'Failed to validate the signature checker.' }
@@ -57,7 +57,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-app-${{ github.run_attempt }}
-          path: tmp/v226/signing-input/App/
+          path: tmp/v227/signing-input/App/
           if-no-files-found: error
           retention-days: 1
       - name: Approve app and GDS helper in SignPath
@@ -72,13 +72,13 @@ jobs:
           github-artifact-id: ${{ steps.app.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 2700
-          output-artifact-directory: tmp/v226/signed-app
+          output-artifact-directory: tmp/v227/signed-app
       - name: Verify the signed files before packaging
         if: inputs.sign
         env:
           PIN: ${{ vars.SIGNPATH_CERT_SHA256 }}
         run: |
-          ./signing/accept-signed.ps1 -Stage App -SignedDirectory tmp/v226/signed-app -CertificateSha256 $env:PIN
+          ./signing/accept-signed.ps1 -Stage App -SignedDirectory tmp/v227/signed-app -CertificateSha256 $env:PIN
       - name: Compile installer with the checked application
         run: |
           ./build-installer.ps1
@@ -95,7 +95,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-setup-${{ github.run_attempt }}
-          path: tmp/v226/signing-input/Setup/
+          path: tmp/v227/signing-input/Setup/
           if-no-files-found: error
           retention-days: 1
       - name: Approve installer in SignPath
@@ -110,13 +110,13 @@ jobs:
           github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
           wait-for-completion: true
           wait-for-completion-timeout-in-seconds: 2700
-          output-artifact-directory: tmp/v226/signed-setup
+          output-artifact-directory: tmp/v227/signed-setup
       - name: Verify installer, zip the signed application and hash the final files
         if: inputs.sign
         env:
           PIN: ${{ vars.SIGNPATH_CERT_SHA256 }}
         run: |
-          ./signing/accept-signed.ps1 -Stage Setup -SignedDirectory tmp/v226/signed-setup -CertificateSha256 $env:PIN
+          ./signing/accept-signed.ps1 -Stage Setup -SignedDirectory tmp/v227/signed-setup -CertificateSha256 $env:PIN
           python -B package_release.py --zip
           if ($LASTEXITCODE) { throw 'Portable ZIP verification failed.' }
           ./signing/stage.ps1 -Stage Final -CertificateSha256 $env:PIN
@@ -125,7 +125,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-windows-${{ github.sha }}-${{ github.run_attempt }}
-          path: tmp/v226/signing-input/Final/
+          path: tmp/v227/signing-input/Final/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

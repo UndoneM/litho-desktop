@@ -1,4 +1,4 @@
-"""V2.26 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
+"""V2.27 桌面后台文件操作。调用方持有只读快照并在 GUI 线程取得 QImage。
 
 函数在调用线程同步执行。progress(fraction, message) 和 stop() 也在该线程调用。
 保存成功时原子替换所选配置，导出始终新建目录。提交之后不再响应取消。
@@ -197,6 +197,18 @@ def export_results(folder, record, dev, focus, dose, image, progress, stop):
         if r.get("rcwa_reports"):
             summary["rcwa"] = "rcwa.json"
             _write_json(stage / "rcwa.json", r["rcwa_reports"], stop)
+            if r.get("rcwa_convergence"):
+                summary["rcwa_convergence"] = r["rcwa_convergence"]
+                with (stage / "rcwa_sources.csv").open("w", encoding="utf-8-sig", newline="") as stream:
+                    table = csv.writer(stream)
+                    fields = ("sx", "sy", "weight", "status", "cause", "required_order",
+                              "order", "min_order", "limit", "tolerance", "effective_error",
+                              "guard_order", "minimum_limit", "checked", "failed", "reused",
+                              "strict_tiles", "total_tiles", "method", "backend")
+                    table.writerow(("source_number", "json_index", *fields))
+                    for i, row in r["rcwa_reports"].items():
+                        _check(stop)
+                        table.writerow((int(i)+1, i, *(row.get(k) for k in fields)))
         reports, metrics = budget_export.prepare(r, focus)
         if reports:
             _report(progress, stop, .08, "正在导出狭缝积分预算")

@@ -346,13 +346,21 @@ def _rcwa_summary(result):
                  f" · 严格块 {info['strict_tiles']}/{info['total_tiles']}"
                  f" · 全域合成谱 ±{result.h} 级")
     state = {True: "已收敛", False: "未收敛", None: "未判定收敛"}[info["converged"]]
+    if "status" in info:
+        state = {"confirmed":"通光复谱达标", "unconfirmed":"未确认收敛",
+                 "fixed":"固定阶未判定", "analytic":"均匀层解析解"}[info["status"]]
+        if info["status"]=="unconfirmed":
+            state += "（" + info["cause"] + "）"
     if info.get("failed") and method != "full":
-        state += f" {info['failed']}/{info['strict_tiles']} 块"
+        state += f" {info['failed']}/{info['checked']} 次独立求解"
     if info.get("message"):
         state += "（求解失败，保留最后有效阶）"
     mode = "自适应" if info["adaptive"] else "手动"
     error = ""
-    if info["error"] is not None:
+    if "effective_error" in info:
+        if info["effective_error"] is not None:
+            error = f" · 末次有效复谱变化 {info['effective_error']:.3%}"
+    elif info["error"] is not None:
         label = "相对误差估计" if method == "full" else "局部最大相对误差估计"
         error = f" · {label} {info['error']:.4g}"
     return f"{scope} · {mode} · {state}{error} · 后端 {info['backend']}"
@@ -451,7 +459,8 @@ class RcwaPanel(_Panel):
         result = self.result
         source = (self.key+1, *self.data.op.beams[self.key])
         keys = ("method", "order", "adaptive", "converged", "error", "backend",
-                "strict_tiles", "total_tiles", "min_order", "failed")
+                "strict_tiles", "total_tiles", "min_order", "failed", "checked", "status", "cause",
+                "effective_error", "minimum_limit")
         metadata = tuple(result.info.get(k) for k in keys)
         header = ("source", "sx", "sy", "weight", "mx", "my", "u", "v", "propagating",
                   "in_disk", "reflected_x", "reflected_y", "reflected_total", "exit",
